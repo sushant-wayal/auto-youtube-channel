@@ -55,6 +55,8 @@ export class ClipsRenderService {
     const redis = new Redis(process.env.REDIS_URL!);
 
     try {
+      await this.pruneStaleSceneUrls(redis);
+
       for (let i = 0; i < this.scenes.length; i++) {
         const scene = this.scenes[i];
         // Version the cache and include the render mode. Older AI runs could
@@ -76,10 +78,7 @@ export class ClipsRenderService {
           } catch {
             perSceneSoundEvents.push([]);
           }
-          if (!this.isShort) {
-            await redis.rpush('pipeline:status:sceneUrls', cached.url);
-            await redis.expire('pipeline:status:sceneUrls', 86400 * 7);
-          }
+          await this.recordSceneUrl(redis, scene.id, cached.url);
           continue;
         }
 
@@ -147,10 +146,7 @@ export class ClipsRenderService {
           soundEvents: JSON.stringify(soundEvents),
         });
         await redis.expire(cacheKey, 86400); // 1 day expiration for safety
-        if (!this.isShort) {
-          await redis.rpush('pipeline:status:sceneUrls', result.secureUrl);
-          await redis.expire('pipeline:status:sceneUrls', 86400 * 7);
-        }
+        await this.recordSceneUrl(redis, scene.id, result.secureUrl);
       }
 
       fs.rmSync(outputDir, { recursive: true, force: true });
@@ -166,6 +162,43 @@ export class ClipsRenderService {
     }
 
     return { urls, timings, animationStopTimes, perSceneSoundEvents };
+  }
+
+  private async pruneStaleSceneUrls(redis: Redis): Promise<void> {
+    if (this.isShort) return;
+    const key = 'pipeline:status:sceneUrls';
+    const existing = await redis.lrange(key, 0, -1);
+    const currentRunUrls = existing.filter(u => u.includes(this.jobId));
+    if (currentRunUrls.length === existing.length) return;
+    await redis.del(key);
+    if (currentRunUrls.length > 0) {
+      await redis.rpush(key, ...currentRunUrls);
+      await redis.expire(key, 86400 * 7);
+    }
+  }
+
+  private async recordSceneUrl(redis: Redis, sceneId: string, url: string): Promise<void> {
+    if (this.isShort) return;
+    const key = 'pipeline:status:sceneUrls';
+    const existing = await redis.lrange(key, 0, -1);
+    if (existing.includes(url)) {
+      await redis.expire(key, 86400 * 7);
+      return;
+    }
+    // Match exact public_id boundary so e.g. scene-1 does not match scene-10
+    const marker = `${this.jobId}_scene_${sceneId}`;
+    const matchIdx = existing.findIndex(u => {
+      const pos = u.indexOf(marker);
+      if (pos === -1) return false;
+      const next = u[pos + marker.length];
+      return next === undefined || next === '.' || next === '?';
+    });
+    if (matchIdx !== -1) {
+      await redis.lset(key, matchIdx, url);
+    } else {
+      await redis.rpush(key, url);
+    }
+    await redis.expire(key, 86400 * 7);
   }
 
   private async generateAiSceneHtml(

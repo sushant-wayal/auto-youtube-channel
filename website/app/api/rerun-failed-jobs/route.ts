@@ -119,9 +119,7 @@ export async function POST(req: NextRequest) {
                     if (jobName === 'generateVoiceover') {
                         await redis.del('pipeline:status:voiceoverUrls');
                     }
-                    if (jobName === 'renderScenes') {
-                        await redis.del('pipeline:status:sceneUrls');
-                    }
+                    // Keep sceneUrls on rerun: renderScenes reuses cached scenes from the partial run.
                 }
             }
 
