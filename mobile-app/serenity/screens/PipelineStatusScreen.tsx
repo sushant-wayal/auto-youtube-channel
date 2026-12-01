@@ -455,20 +455,13 @@ export default function PipelineStatusScreen() {
     const currentVoAudioUrl = voUrls[safeVoScene] || '';
 
     // Deduplicate shorts by shortIndex so rerun updates the existing short entry
+    const isShortDone = (s: ShortResult) => s.status !== 'failure' && (s.status === 'success' || Boolean(s.youtubeId || s.videoUrl));
     const uniqueShortsMap = new Map<number, ShortResult>();
     for (const s of (activeData.shorts || [])) {
         const idx = s.shortIndex ?? 0;
         const existing = uniqueShortsMap.get(idx);
-        if (!existing) {
+        if (!existing || !isShortDone(existing) || isShortDone(s)) {
             uniqueShortsMap.set(idx, s);
-        } else {
-            if (existing.status === 'failure' && s.status !== 'failure') {
-                uniqueShortsMap.set(idx, s);
-            } else if (existing.status !== 'failure' && s.status === 'failure') {
-                // keep success
-            } else {
-                uniqueShortsMap.set(idx, s);
-            }
         }
     }
     const rawShortsList = Array.from(uniqueShortsMap.values()).sort((a, b) => (a.shortIndex ?? 0) - (b.shortIndex ?? 0));
@@ -482,9 +475,11 @@ export default function PipelineStatusScreen() {
             shortId: `short-${idx}`,
             youtubeId: '',
             caption: shortCaptions[idx] || '',
+            status: activeData.jobs?.shortsProcessing === 'running' ? 'running' : undefined,
         }));
     const succeededShortsCount = shortsList.filter(s => s.status !== 'failure' && (s.youtubeId || s.videoUrl)).length;
     const failedShortsCount = shortsList.filter(s => s.status === 'failure').length;
+    const runningShortsCount = shortsList.filter(s => s.status === 'running').length;
     const activeShort = shortsList[selectedShortIndex] || shortsList[0];
     const actualShortIndex = activeShort?.shortIndex ?? selectedShortIndex;
     const activeHook = (shortHooks && shortHooks[actualShortIndex]) || (activeShort ? `Short #${actualShortIndex + 1}` : '');
@@ -1609,9 +1604,11 @@ export default function PipelineStatusScreen() {
                                         <Text style={styles.stepTitleText}>08. Shorts Packaging</Text>
                                         <Text style={styles.stepSubtitle}>
                                             {shortsList.length > 0
-                                                ? failedShortsCount > 0
-                                                    ? `${succeededShortsCount} of ${shortsList.length} Shorts Scheduled (${failedShortsCount} Failed)`
-                                                    : `${succeededShortsCount} of ${shortsList.length} Shorts Scheduled`
+                                                ? failedShortsCount > 0 && runningShortsCount > 0
+                                                    ? `${succeededShortsCount} of ${shortsList.length} Shorts Scheduled (${runningShortsCount} Running, ${failedShortsCount} Failed)`
+                                                    : failedShortsCount > 0
+                                                        ? `${succeededShortsCount} of ${shortsList.length} Shorts Scheduled (${failedShortsCount} Failed)`
+                                                        : `${succeededShortsCount} of ${shortsList.length} Shorts Scheduled`
                                                 : activeData.jobs?.shortsProcessing === 'running'
                                                     ? 'Generating derivative shorts...'
                                                     : 'Shorts processing'}

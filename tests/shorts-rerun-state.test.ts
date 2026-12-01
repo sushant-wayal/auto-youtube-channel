@@ -1,4 +1,5 @@
 import assert from 'assert';
+import { deduplicateShorts, resolveShortsState } from '../website/lib/shorts-status';
 
 /**
  * Unit and Integration Tests for Shorts Rerun State Updates
@@ -305,6 +306,99 @@ async function testRerunFailedJobsReset() {
     console.log('   ✅ Passed: Failed short reset to running with cleared error.');
 }
 
+async function testPartialShortsFailureKeepsIncompleteRunning() {
+    console.log('🧪 Test 4: one failed short does not mark incomplete shorts or aggregate job as failed...');
+
+    const videoId = 'test-vid-partial';
+    const shortHooks = ['Hook 1', 'Hook 2', 'Hook 3'];
+    const shortCaptions = ['Cap 1', 'Cap 2', 'Cap 3'];
+    const now = Date.now();
+
+    // Case A: jobs.shortsProcessing is 'running'; Short 1 failed, Short 0 & Short 2 not completed yet
+    const parsedA = [
+        { shortIndex: 0, shortId: `${videoId}-short-0`, status: 'running' },
+        { shortIndex: 1, shortId: `${videoId}-short-1`, status: 'failure', error: 'TTS failed' },
+    ];
+    const dedupA = deduplicateShorts(parsedA);
+    const resA = resolveShortsState({
+        rawJobStatus: 'running',
+        overallStatus: 'running',
+        generateScriptStatus: 'success',
+        hasScriptData: true,
+        ranAt: new Date(now - 5 * 60 * 1000).toISOString(),
+        videoId,
+        shorts: dedupA.shorts,
+        shortsByIndex: dedupA.shortsByIndex,
+        expectedShortsCount: 3,
+        shortHooks,
+        shortCaptions,
+        parsedScriptData: null,
+        nowMs: now,
+    });
+
+    assert.strictEqual(resA.computedShortsProcessing, 'running', 'Aggregate shortsProcessing must stay running while shorts are incomplete');
+    assert.strictEqual(resA.enhancedShorts[0].status, 'running', 'Short 0 (explicit running) must show running');
+    assert.strictEqual(resA.enhancedShorts[1].status, 'failure', 'Short 1 (failed) must show failure');
+    assert.strictEqual(resA.enhancedShorts[2].status, 'running', 'Short 2 (not started/written yet) must show running, not failure');
+
+    // Case B: jobs.shortsProcessing is null/pending (e.g. fallback), Short 0 succeeded, Short 1 failed, Short 2 still running
+    const parsedB = [
+        { shortIndex: 0, shortId: `${videoId}-short-0`, status: 'success', youtubeId: 'yt-0', videoUrl: 'https://cdn/0.mp4' },
+        { shortIndex: 1, shortId: `${videoId}-short-1`, status: 'failure', error: 'Render failed' },
+    ];
+    const dedupB = deduplicateShorts(parsedB);
+    const resB = resolveShortsState({
+        rawJobStatus: null,
+        overallStatus: 'running',
+        generateScriptStatus: 'success',
+        hasScriptData: true,
+        ranAt: new Date(now - 15 * 60 * 1000).toISOString(),
+        videoId,
+        shorts: dedupB.shorts,
+        shortsByIndex: dedupB.shortsByIndex,
+        expectedShortsCount: 3,
+        shortHooks,
+        shortCaptions,
+        parsedScriptData: null,
+        nowMs: now,
+    });
+
+    assert.strictEqual(resB.computedShortsProcessing, 'running', 'Aggregate shortsProcessing must stay running even past 10m while overall is running and Short 2 is incomplete');
+    assert.strictEqual(resB.enhancedShorts[0].status, 'success', 'Short 0 must show success');
+    assert.strictEqual(resB.enhancedShorts[1].status, 'failure', 'Short 1 must show failure');
+    assert.strictEqual(resB.enhancedShorts[2].status, 'running', 'Short 2 must show running');
+
+    // Case C: Duplicate entries where Short 1 transitioned from running -> failure
+    const dedupTransition = deduplicateShorts([
+        { shortIndex: 1, status: 'running' },
+        { shortIndex: 1, status: 'failure', error: 'FFmpeg error' },
+    ]);
+    assert.strictEqual(dedupTransition.shorts[0].status, 'failure', 'Failure must supersede running in deduplication');
+
+    // Case D: Once shorts-status-update marks shortsProcessing = 'failure', missing/stuck slots resolve to failure
+    const resD = resolveShortsState({
+        rawJobStatus: 'failure',
+        overallStatus: 'failure',
+        generateScriptStatus: 'success',
+        hasScriptData: true,
+        ranAt: new Date(now - 20 * 60 * 1000).toISOString(),
+        videoId,
+        shorts: dedupB.shorts,
+        shortsByIndex: dedupB.shortsByIndex,
+        expectedShortsCount: 3,
+        shortHooks,
+        shortCaptions,
+        parsedScriptData: null,
+        nowMs: now,
+    });
+    assert.strictEqual(resD.computedShortsProcessing, 'failure');
+    assert.strictEqual(resD.enhancedShorts[0].status, 'success');
+    assert.strictEqual(resD.enhancedShorts[1].status, 'failure');
+    assert.strictEqual(resD.enhancedShorts[2].status, 'failure', 'Incomplete slot becomes failure once aggregate shortsProcessing finishes as failure');
+
+    console.log('   ✅ Passed: Running shorts remain running and failed shorts show failed.');
+}
+
 async function main() {
     console.log('\n======================================================');
     console.log('🚀 RUNNING SHORTS RERUN STATE VERIFICATION TESTS');
@@ -313,6 +407,7 @@ async function main() {
     await testSaveOrUpdateShortInRedis();
     await testPipelineStatusDeduplication();
     await testRerunFailedJobsReset();
+    await testPartialShortsFailureKeepsIncompleteRunning();
 
     console.log('\n🎉 ALL SHORTS RERUN UNIT AND INTEGRATION TESTS PASSED!\n');
 }

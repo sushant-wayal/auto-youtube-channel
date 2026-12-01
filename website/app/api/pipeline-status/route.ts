@@ -1,5 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server';
 import Redis from 'ioredis';
+import { deduplicateShorts, resolveShortsState } from '@/lib/shorts-status';
 
 // Never cache this route — mobile app needs fresh data on every poll
 export const dynamic = 'force-dynamic';
@@ -322,27 +323,8 @@ export async function GET() {
             try { return JSON.parse(s); } catch { return null; }
         }).filter(Boolean);
 
-        // Deduplicate shorts by shortIndex. If multiple entries exist for the same shortIndex (e.g. after a rerun),
-        // update the existing entry state with the latest/successful short instead of creating new entries.
-        const shortsByIndex = new Map<number, any>();
-        for (const s of parsedShorts) {
-            const idx = s.shortIndex;
-            if (idx === undefined || idx === null) continue;
-            const existing = shortsByIndex.get(idx);
-            if (!existing) {
-                shortsByIndex.set(idx, s);
-            } else {
-                // Prefer success over failure; if both have the same status, take the later entry
-                if (existing.status === 'failure' && s.status !== 'failure') {
-                    shortsByIndex.set(idx, s);
-                } else if (existing.status !== 'failure' && s.status === 'failure') {
-                    // keep existing success
-                } else {
-                    shortsByIndex.set(idx, s);
-                }
-            }
-        }
-        const shorts = Array.from(shortsByIndex.values()).sort((a: any, b: any) => (a.shortIndex ?? 0) - (b.shortIndex ?? 0));
+        // Deduplicate shorts by shortIndex so reruns update existing entries rather than creating duplicates.
+        const { shorts, shortsByIndex } = deduplicateShorts(parsedShorts);
 
         // Self-heal Redis list if legacy duplicate entries were present
         if (shortsRaw.length > shorts.length && metadata.videoId) {
@@ -386,89 +368,28 @@ export async function GET() {
 
         const expectedShortsCount = shortHooks.length || (parsedScriptData?.script?.shorts || parsedScriptData?.shorts)?.length || 0;
 
-        let computedShortsProcessing = jobs.shortsProcessing ?? null;
-        if (!computedShortsProcessing || computedShortsProcessing === 'pending') {
-            if (expectedShortsCount > 0 && metadata.scriptData) {
-                if (shorts.length === 0) {
-                    if (jobs.generateScript === 'success') {
-                        computedShortsProcessing = 'running';
-                    }
-                } else if (shorts.length >= expectedShortsCount) {
-                    const hasFailed = shorts.some(s => s.status === 'failure' || (!s.youtubeId && !s.videoUrl));
-                    computedShortsProcessing = hasFailed ? 'failure' : 'success';
-                } else {
-                    const hasExplicitFailure = shorts.some(s => s.status === 'failure');
-                    if (hasExplicitFailure) {
-                        computedShortsProcessing = 'failure';
-                    } else {
-                        const ranAtTime = metadata.ranAt ? new Date(metadata.ranAt).getTime() : 0;
-                        const ageMinutes = ranAtTime > 0 ? (Date.now() - ranAtTime) / (60 * 1000) : 0;
-                        if (ageMinutes > 10 || overall === 'success' || jobs.uploadYoutube === 'success' || jobs.assembleLongForm === 'success') {
-                            computedShortsProcessing = 'failure';
-                        } else {
-                            computedShortsProcessing = 'running';
-                        }
-                    }
-                }
-
-                if (computedShortsProcessing && computedShortsProcessing !== jobs.shortsProcessing) {
-                    redis.hset('pipeline:status:jobs', 'shortsProcessing', computedShortsProcessing).catch(() => {});
-                }
-            }
-        }
-
-        const totalShortsSlots = expectedShortsCount > 0
-            ? expectedShortsCount
-            : (shorts.length > 0 ? Math.max(...shorts.map((s: any) => (s.shortIndex ?? 0) + 1)) : 0);
-        const enhancedShorts = Array.from({ length: totalShortsSlots }, (_, idx) => {
-            const existing = shortsByIndex.get(idx);
-            const caption = existing?.caption || shortCaptions[idx] || parsedScriptData?.shorts?.[idx]?.instagramCaption || parsedScriptData?.script?.shorts?.[idx]?.instagramCaption || '';
-            const hook = shortHooks[idx] || parsedScriptData?.shorts?.[idx]?.hook || parsedScriptData?.script?.shorts?.[idx]?.hook || '';
-
-            if (existing && (existing.youtubeId || existing.videoUrl)) {
-                return {
-                    ...existing,
-                    shortIndex: idx,
-                    status: existing.status || 'success',
-                    caption,
-                    hook,
-                };
-            }
-
-            if (existing && existing.status === 'failure') {
-                return {
-                    ...existing,
-                    shortIndex: idx,
-                    status: 'failure',
-                    error: existing.error || 'Short processing failed',
-                    caption,
-                    hook,
-                };
-            }
-
-            if (existing && existing.status === 'running') {
-                return {
-                    ...existing,
-                    shortIndex: idx,
-                    status: 'running',
-                    caption,
-                    hook,
-                };
-            }
-
-            // Missing short slot (e.g. 1 short failed without writing to Redis)
-            const isFinished = computedShortsProcessing === 'failure' || computedShortsProcessing === 'success';
-            return {
-                shortIndex: idx,
-                shortId: `${metadata.videoId || 'video'}-short-${idx}`,
-                youtubeId: '',
-                videoUrl: '',
-                status: isFinished ? 'failure' : (computedShortsProcessing === 'running' ? 'running' : 'pending'),
-                error: isFinished ? 'Short generation failed during processing' : undefined,
-                caption,
-                hook,
-            };
+        const {
+            computedShortsProcessing,
+            shouldPersistJobStatus,
+            enhancedShorts,
+        } = resolveShortsState({
+            rawJobStatus: jobs.shortsProcessing ?? null,
+            overallStatus: overall,
+            generateScriptStatus: jobs.generateScript ?? null,
+            hasScriptData: Boolean(metadata.scriptData),
+            ranAt: metadata.ranAt ?? null,
+            videoId: metadata.videoId ?? null,
+            shorts,
+            shortsByIndex,
+            expectedShortsCount,
+            shortHooks,
+            shortCaptions,
+            parsedScriptData,
         });
+
+        if (shouldPersistJobStatus && computedShortsProcessing) {
+            redis.hset('pipeline:status:jobs', 'shortsProcessing', computedShortsProcessing).catch(() => {});
+        }
 
         const effectiveJobs = {
             ...jobs,

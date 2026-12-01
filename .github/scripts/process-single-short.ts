@@ -230,18 +230,6 @@ async function processSingleShort(videoId: string, shortIndex: number, scriptDat
 
     console.error(`✅ Short ${shortIndex + 1} done: https://youtube.com/watch?v=${youtubeId} (Rank ${shortsRank + 1} – ${shortsTime} IST)`);
 
-    // Mark shortsProcessing job status as running
-    if (process.env.REDIS_URL) {
-        try {
-            const redis = new Redis(process.env.REDIS_URL);
-            await redis.hset('pipeline:status:jobs', 'shortsProcessing', 'running');
-            await redis.expire('pipeline:status:jobs', 60 * 60 * 24 * 7);
-            await redis.quit();
-        } catch (e) {
-            console.error('⚠️ Could not set shortsProcessing to running:', e);
-        }
-    }
-
     const result = {
         shortIndex,
         shortId,
@@ -291,6 +279,23 @@ async function processSingleShort(videoId: string, shortIndex: number, scriptDat
             throw new Error(`Invalid SHORT_INDEX: "${shortIndexStr}"`);
         }
 
+        // Record this short as running without overwriting sibling shorts' completion state
+        if (process.env.REDIS_URL) {
+            try {
+                const redis = new Redis(process.env.REDIS_URL);
+                await saveOrUpdateShortInRedis(redis, videoId, {
+                    shortIndex,
+                    shortId: `${videoId}-short-${shortIndex}`,
+                    status: 'running',
+                });
+                await redis.hset('pipeline:status:jobs', 'shortsProcessing', 'running');
+                await redis.expire('pipeline:status:jobs', 60 * 60 * 24 * 7);
+                await redis.quit();
+            } catch (e) {
+                console.error('⚠️ Could not mark short as running in Redis:', e);
+            }
+        }
+
         const result = await processSingleShort(videoId, shortIndex, scriptData);
         console.log(JSON.stringify(result, null, 2));
         process.exit(0);
@@ -311,8 +316,8 @@ async function processSingleShort(videoId: string, shortIndex: number, scriptDat
                     };
                     await saveOrUpdateShortInRedis(redis, videoId, failureResult);
                 }
-                await redis.hset('pipeline:status:jobs', 'shortsProcessing', 'failure');
-                await redis.expire('pipeline:status:jobs', 60 * 60 * 24 * 7);
+                // Do not set jobs.shortsProcessing to 'failure' here: sibling shorts may still be running.
+                // shorts-status-update sets the aggregate job status after all matrix jobs finish.
                 await redis.quit();
                 console.error(`⚠️ Recorded failure for short ${shortIndex} to Redis`);
             } catch (redisErr) {

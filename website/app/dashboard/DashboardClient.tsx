@@ -3,6 +3,7 @@
 import React, { useEffect, useState, useCallback } from 'react';
 import CommentReplySection from './CommentReplySection';
 import ChannelSettingsSection from './ChannelSettingsSection';
+import { deduplicateShorts } from '@/lib/shorts-status';
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
 import { Button } from '@/components/ui/button';
 import { Label } from '@/components/ui/label';
@@ -359,22 +360,7 @@ function ShortsOutput({ shorts, shortHooks }: { shorts?: ShortResult[]; shortHoo
     }
 
     // Deduplicate shorts by shortIndex so rerun updates the existing short entry
-    const uniqueMap = new Map<number, ShortResult>();
-    for (const s of shorts) {
-        const existing = uniqueMap.get(s.shortIndex);
-        if (!existing) {
-            uniqueMap.set(s.shortIndex, s);
-        } else {
-            if (existing.status === 'failure' && s.status !== 'failure') {
-                uniqueMap.set(s.shortIndex, s);
-            } else if (existing.status !== 'failure' && s.status === 'failure') {
-                // keep existing success
-            } else {
-                uniqueMap.set(s.shortIndex, s);
-            }
-        }
-    }
-    const deduplicatedShorts = Array.from(uniqueMap.values()).sort((a, b) => a.shortIndex - b.shortIndex);
+    const { shorts: deduplicatedShorts } = deduplicateShorts(shorts);
 
     return (
         <div className="space-y-2">
