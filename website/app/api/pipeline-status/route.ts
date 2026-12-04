@@ -246,7 +246,9 @@ export async function POST(req: NextRequest) {
     }
 }
 
-// GET /api/pipeline-status  — polled by the mobile app
+const NO_STORE_HEADERS = { 'Cache-Control': 'no-store' };
+
+// GET /api/pipeline-status  — polled by the dashboard and mobile app
 export async function GET() {
     let redis: Redis | null = null;
     try {
@@ -258,7 +260,7 @@ export async function GET() {
         if (!overall) {
             const raw = await redis.get(PIPELINE_STATUS_KEY);
             if (!raw) {
-                return NextResponse.json({ ok: true, status: null });
+                return NextResponse.json({ ok: true, status: null }, { headers: NO_STORE_HEADERS });
             }
             const parsed = JSON.parse(raw);
             if (parsed && Array.isArray(parsed.shorts) && Array.isArray(parsed.shortCaptions)) {
@@ -267,7 +269,7 @@ export async function GET() {
                     caption: s.caption || parsed.shortCaptions[s.shortIndex ?? idx] || '',
                 }));
             }
-            return NextResponse.json({ ok: true, status: parsed });
+            return NextResponse.json({ ok: true, status: parsed }, { headers: NO_STORE_HEADERS });
         }
 
         const metadata = await redis.hgetall('pipeline:status:metadata');
@@ -465,10 +467,10 @@ export async function GET() {
             },
         };
 
-        return NextResponse.json({ ok: true, status });
+        return NextResponse.json({ ok: true, status }, { headers: NO_STORE_HEADERS });
     } catch (err: any) {
         console.error('[pipeline-status] Error:', err);
-        return NextResponse.json({ ok: false, error: err.message }, { status: 500 });
+        return NextResponse.json({ ok: false, error: err.message }, { status: 500, headers: NO_STORE_HEADERS });
     } finally {
         await redis?.quit();
     }

@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useEffect, useState, useCallback } from 'react';
+import React, { useEffect, useState, useCallback, useRef } from 'react';
 import CommentReplySection from './CommentReplySection';
 import ChannelSettingsSection from './ChannelSettingsSection';
 import { deduplicateShorts } from '@/lib/shorts-status';
@@ -428,19 +428,27 @@ function PipelineSection() {
     const [error, setError] = useState<string | null>(null);
     const [rerunning, setRerunning] = useState(false);
     const [rerunMsg, setRerunMsg] = useState<{ type: 'error' | 'success' | 'info'; text: string } | null>(null);
+    const inFlightRef = useRef(false);
 
-    const load = useCallback(async () => {
-        setError(null);
+    const load = useCallback(async (isBackground = false) => {
+        if (isBackground && inFlightRef.current) return;
+        inFlightRef.current = true;
+        if (!isBackground) setError(null);
         try {
-            const res = await fetch('/api/pipeline-status');
+            const res = await fetch('/api/pipeline-status', { cache: 'no-store' });
             const data = await res.json();
             if (data.ok) {
                 setStatus(data.status ?? null);
-            } else {
+                setError(null);
+            } else if (!isBackground) {
                 setError(data.error ?? 'Failed to load pipeline status');
             }
         } catch (err: any) {
-            setError(String(err));
+            if (!isBackground) {
+                setError(String(err));
+            }
+        } finally {
+            inFlightRef.current = false;
         }
     }, []);
 
@@ -458,7 +466,7 @@ function PipelineSection() {
                 setRerunMsg({ type: 'success', text: data.message || 'Failed jobs re-queued successfully!' });
                 await load();
                 setTimeout(() => {
-                    load();
+                    load(true);
                 }, 2500);
             } else {
                 setRerunMsg({ type: 'error', text: data.error || 'Failed to trigger rerun' });
@@ -486,10 +494,44 @@ function PipelineSection() {
     const runningJobsCount = Object.values(jobsRecord).filter(v => v === 'running').length;
     const failedJobsCount = Object.values(jobsRecord).filter(v => v === 'failure').length;
 
+    const hasActiveRun = Boolean(status && (status.overallStatus === 'running' || runningJobsCount > 0));
     const isPipelineFailedState = Boolean(status && (status.overallStatus === 'failure' || failedJobsCount > 0));
     const isPipelineFailed = Boolean(isPipelineFailedState && completedJobsCount < 8);
-    const isRunning = Boolean(status && !isPipelineFailedState && (status.overallStatus === 'running' || runningJobsCount > 0));
+    const isRunning = Boolean(status && !isPipelineFailedState && hasActiveRun);
     const isSuccess = Boolean(status && !isPipelineFailedState && !isRunning && status.overallStatus === 'success');
+
+    useEffect(() => {
+        let timerId: ReturnType<typeof setTimeout> | null = null;
+        let cancelled = false;
+        const pollMs = hasActiveRun ? 3000 : 10000;
+
+        const scheduleNext = () => {
+            if (cancelled || document.hidden) return;
+            timerId = setTimeout(async () => {
+                await load(true);
+                scheduleNext();
+            }, pollMs);
+        };
+
+        const handleVisibilityChange = () => {
+            if (timerId) {
+                clearTimeout(timerId);
+                timerId = null;
+            }
+            if (!document.hidden && !cancelled) {
+                load(true).then(scheduleNext);
+            }
+        };
+
+        scheduleNext();
+        document.addEventListener('visibilitychange', handleVisibilityChange);
+
+        return () => {
+            cancelled = true;
+            if (timerId) clearTimeout(timerId);
+            document.removeEventListener('visibilitychange', handleVisibilityChange);
+        };
+    }, [hasActiveRun, load]);
 
     const jobItems = status ? [
         {
@@ -611,7 +653,13 @@ function PipelineSection() {
             <CardHeader>
                 <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
                     <div>
-                        <CardTitle className="text-lg font-bold">Pipeline Status</CardTitle>
+                        <div className="flex items-center gap-2">
+                            <CardTitle className="text-lg font-bold">Pipeline Status</CardTitle>
+                            <span className="inline-flex items-center gap-1.5 text-[11px] font-medium text-emerald-700 bg-emerald-50 border border-emerald-200 rounded-full px-2 py-0.5">
+                                <span className="w-1.5 h-1.5 rounded-full bg-emerald-500 animate-pulse" />
+                                Live
+                            </span>
+                        </div>
                         <CardDescription>Latest video generation pipeline run</CardDescription>
                     </div>
                     <div className="flex items-center gap-2">
