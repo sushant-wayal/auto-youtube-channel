@@ -1,8 +1,10 @@
-import { ClipsRenderService } from './lib/actios-to-clips';
+import { ClipsRenderService, SceneRenderProgressEvent } from './lib/actios-to-clips';
 import { SceneIR } from './types';
 import { config, validateConfig } from '../../../shared/config';
 import type { SoundEvent } from '../../video-assembler/src/lib/assests/sfx-mixer';
 import path from 'path';
+
+export type { SceneRenderProgressEvent };
 
 /**
  * Pure function: renders scenes to video clips and uploads to Cloudinary
@@ -14,11 +16,13 @@ import path from 'path';
 export async function renderScenes({
     scenes,
     isShort = false,
-    videoId
+    videoId,
+    onProgress,
 }: {
     scenes: SceneIR[];
     isShort?: boolean;
     videoId: string;
+    onProgress?: (event: SceneRenderProgressEvent) => void | Promise<void>;
 }): Promise<{ urls: string[]; timings: number[]; animationStopTimes: number[]; perSceneSoundEvents: SoundEvent[][] }> {
     const renderMethod = config.sceneRendering.method === 'ai' ? 'ai' : 'code';
     validateConfig(renderMethod === 'ai' ? ['cloudinary', 'website'] : ['cloudinary']);
@@ -29,6 +33,7 @@ export async function renderScenes({
         renderMethod,
         isShort,
         websiteDomain: config.website.domain,
+        onProgress,
     });
     return service.renderScenes(width, height, fps, outputDir);
 }

@@ -19,6 +19,7 @@ export interface FFmpegOptions {
     output: string;
     args: string[];
     overwrite?: boolean;
+    onProgress?: (outTimeMs: number) => void;
 }
 
 /**
@@ -44,15 +45,31 @@ export async function runFFmpeg(
         }
 
         args.push(...options.args);
+        if (options.onProgress) {
+            args.push("-progress", "pipe:1", "-nostats");
+        }
         args.push(options.output);
 
         const ffmpeg = spawn(ffmpegPath, args);
 
     let stdout = "";
     let stderr = "";
+    let progressBuf = "";
 
     ffmpeg.stdout.on("data", d => {
-      stdout += d.toString();
+      const text = d.toString();
+      stdout += text;
+      if (options.onProgress) {
+        progressBuf += text;
+        const lines = progressBuf.split(/\r?\n/);
+        progressBuf = lines.pop() || "";
+        for (const line of lines) {
+          const match = line.match(/^out_time_(?:us|ms)=(\d+)/);
+          if (match) {
+            options.onProgress(Number(match[1]) / 1000);
+          }
+        }
+      }
     });
 
     ffmpeg.stderr.on("data", d => {

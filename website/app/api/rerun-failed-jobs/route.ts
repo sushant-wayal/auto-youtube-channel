@@ -36,9 +36,10 @@ export async function POST(req: NextRequest) {
     try {
         redis = getRedisClient();
 
-        // 1. If runId wasn't provided in the request, try Redis metadata
+        // 1. If runId wasn't provided in the request, try Redis active run or metadata
         if (!targetRunId && redis) {
-            const savedRunId = await redis.hget('pipeline:status:metadata', 'runId');
+            const activeRunId = await redis.get('pipeline:active_run_id');
+            const savedRunId = activeRunId || (await redis.hget('pipeline:status:metadata', 'runId'));
             if (savedRunId) {
                 targetRunId = savedRunId;
             }
@@ -107,24 +108,71 @@ export async function POST(req: NextRequest) {
             );
         }
 
-        // 4. Update Redis status to 'running' so UI immediately reflects the rerun
+        // 4. Update Redis status to 'running' while preserving verified checkpoints & completed work
         if (redis) {
+            const runIdStr = String(targetRunId);
+            await redis.set('pipeline:active_run_id', runIdStr, 'EX', 60 * 60 * 24 * 7);
             await redis.set('pipeline:status:overall', 'running', 'EX', 60 * 60 * 24 * 7);
 
-            // Reset failed jobs to 'running'
+            const currentAttempt = parseInt((await redis.hget(`pipeline:run:${runIdStr}:meta`, 'attempt')) || '1', 10) || 1;
+            const nextAttempt = currentAttempt + 1;
+            await redis.hset(`pipeline:run:${runIdStr}:meta`, {
+                overallStatus: 'running',
+                attempt: String(nextAttempt),
+                updatedAt: new Date().toISOString(),
+            });
+            await redis.expire(`pipeline:run:${runIdStr}:meta`, 60 * 60 * 24 * 7);
+
+            // Reset failed/blocked stage records while preserving verifiedPct and checkpoints
+            const runStages = await redis.hgetall(`pipeline:run:${runIdStr}:stages`);
+            for (const [stageId, raw] of Object.entries(runStages)) {
+                try {
+                    const parsed = JSON.parse(raw);
+                    if (parsed.status === 'failure' || parsed.status === 'blocked' || parsed.status === 'cancelled') {
+                        parsed.status = 'running';
+                        parsed.attempt = nextAttempt;
+                        parsed.seq = Date.now();
+                        parsed.error = undefined;
+                        parsed.phaseStartedAt = undefined;
+                        parsed.expectedPhaseDurationMs = undefined;
+                        parsed.currentActivity = `Retrying ${stageId} (attempt ${nextAttempt}) from last checkpoint...`;
+                        parsed.heartbeatAt = new Date().toISOString();
+                        parsed.updatedAt = parsed.heartbeatAt;
+                        await redis.hset(`pipeline:run:${runIdStr}:stages`, stageId, JSON.stringify(parsed));
+                    }
+                } catch {}
+            }
+            await redis.expire(`pipeline:run:${runIdStr}:stages`, 60 * 60 * 24 * 7);
+
+            // Reset failed jobs to 'running' (keep voiceoverUrls & sceneUrls — checkpoints reuse them!)
             const existingJobs = await redis.hgetall('pipeline:status:jobs');
             for (const [jobName, jobStatus] of Object.entries(existingJobs)) {
                 if (jobStatus === 'failure') {
                     await redis.hset('pipeline:status:jobs', jobName, 'running');
-                    if (jobName === 'generateVoiceover') {
-                        await redis.del('pipeline:status:voiceoverUrls');
-                    }
-                    // Keep sceneUrls on rerun: renderScenes reuses cached scenes from the partial run.
                 }
             }
 
-            // Reset failed shorts to 'running' so UI updates existing entry state immediately
-            const videoId = await redis.hget('pipeline:status:metadata', 'videoId');
+            // Reset failed shorts in run-scoped hash while preserving verifiedPct/substeps
+            const runShorts = await redis.hgetall(`pipeline:run:${runIdStr}:shorts`);
+            for (const [idxStr, raw] of Object.entries(runShorts)) {
+                try {
+                    const parsed = JSON.parse(raw);
+                    if (parsed.status === 'failure' || (!parsed.youtubeId && !parsed.videoUrl)) {
+                        parsed.status = 'running';
+                        parsed.attempt = nextAttempt;
+                        parsed.seq = Date.now();
+                        parsed.error = undefined;
+                        parsed.errorRetryable = undefined;
+                        parsed.currentActivity = `Retrying short #${Number(idxStr) + 1} from checkpoint...`;
+                        parsed.heartbeatAt = new Date().toISOString();
+                        parsed.updatedAt = parsed.heartbeatAt;
+                        await redis.hset(`pipeline:run:${runIdStr}:shorts`, idxStr, JSON.stringify(parsed));
+                    }
+                } catch {}
+            }
+
+            // Reset failed shorts in legacy list
+            const videoId = (await redis.hget(`pipeline:run:${runIdStr}:meta`, 'videoId')) || (await redis.hget('pipeline:status:metadata', 'videoId'));
             if (videoId) {
                 const shortsKey = `pipeline:shorts:${videoId}`;
                 const rawShorts = await redis.lrange(shortsKey, 0, -1);

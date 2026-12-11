@@ -1,8 +1,10 @@
+import crypto from 'crypto';
 import fs from 'fs';
 import path from 'path';
 import { spawn } from 'child_process';
 import Redis from 'ioredis';
 import CloudinaryService from '../../../../../shared/services/cloudinary-service';
+import type { VoiceoverCheckpointMap, VoiceoverProgressEvent } from '../gemini/gemini-tts-service';
 
 export interface F5TTSConfig {
     referenceAudioPath?: string;
@@ -85,8 +87,10 @@ class F5TTSService {
     }
 
     private async runPythonBatch(
-        tasks: Array<{ text: string; outputPath: string }>,
-        outputDir: string
+        tasks: Array<{ text: string; outputPath: string; originalIndex: number }>,
+        outputDir: string,
+        totalScenes: number,
+        onProgress?: (event: VoiceoverProgressEvent) => void | Promise<void>
     ): Promise<void> {
         if (tasks.length === 0) {
             return;
@@ -182,7 +186,48 @@ class F5TTSService {
         await fs.promises.writeFile(tasksPath, JSON.stringify(tasks), 'utf8');
 
         try {
-            await this.runPythonScript(scriptPath);
+            let lineBuf = '';
+            await this.runPythonScript(scriptPath, (line) => {
+                if (line.includes('[F5] Starting model load')) {
+                    void onProgress?.({
+                        type: 'model_loading',
+                        index: tasks[0]?.originalIndex ?? 0,
+                        total: totalScenes,
+                        provider: 'f5',
+                    });
+                } else if (line.includes('[F5] Model loaded')) {
+                    void onProgress?.({
+                        type: 'model_loaded',
+                        index: tasks[0]?.originalIndex ?? 0,
+                        total: totalScenes,
+                        provider: 'f5',
+                    });
+                } else {
+                    const startMatch = line.match(/\[F5\] Starting inference (\d+)\/(\d+)/);
+                    if (startMatch) {
+                        const batchPos = parseInt(startMatch[1], 10) - 1;
+                        const origIdx = tasks[batchPos]?.originalIndex ?? batchPos;
+                        void onProgress?.({
+                            type: 'scene_start',
+                            index: origIdx,
+                            total: totalScenes,
+                            provider: 'f5',
+                        });
+                    }
+                    const wroteMatch = line.match(/\[F5\] Wrote (\d+)\/(\d+):/);
+                    if (wroteMatch) {
+                        const batchPos = parseInt(wroteMatch[1], 10) - 1;
+                        const origIdx = tasks[batchPos]?.originalIndex ?? batchPos;
+                        void onProgress?.({
+                            type: 'scene_inferred',
+                            index: origIdx,
+                            total: totalScenes,
+                            provider: 'f5',
+                        });
+                    }
+                }
+                void lineBuf;
+            });
         } finally {
             await fs.promises.rm(scriptPath, { force: true });
             await fs.promises.rm(tasksPath, { force: true });
@@ -195,7 +240,7 @@ class F5TTSService {
         }
     }
 
-    private runPythonScript(scriptPath: string): Promise<void> {
+    private runPythonScript(scriptPath: string, onLine?: (line: string) => void): Promise<void> {
         return new Promise((resolve, reject) => {
             const proc = spawn(this.pythonBin, [scriptPath], {
                 stdio: ['ignore', 'pipe', 'pipe'],
@@ -203,9 +248,19 @@ class F5TTSService {
 
             let stderr = '';
             let stdout = '';
+            let stdoutLineBuffer = '';
 
             proc.stdout.on('data', (data) => {
-                stdout += data.toString();
+                const chunk = data.toString();
+                stdout += chunk;
+                if (onLine) {
+                    stdoutLineBuffer += chunk;
+                    const lines = stdoutLineBuffer.split(/\r?\n/);
+                    stdoutLineBuffer = lines.pop() || '';
+                    for (const line of lines) {
+                        if (line.trim()) onLine(line);
+                    }
+                }
             });
 
             proc.stderr.on('data', (data) => {
@@ -217,6 +272,9 @@ class F5TTSService {
             });
 
             proc.on('close', (code) => {
+                if (onLine && stdoutLineBuffer.trim()) {
+                    onLine(stdoutLineBuffer);
+                }
                 if (code === 0) {
                     if (stdout.trim()) {
                         console.error(stdout.trim());
@@ -306,20 +364,41 @@ class F5TTSService {
         jobId: string,
         narrations: string[],
         outputDir: string,
-        options?: { isShort?: boolean }
+        options?: {
+            isShort?: boolean;
+            checkpoints?: VoiceoverCheckpointMap;
+            onProgress?: (event: VoiceoverProgressEvent) => void | Promise<void>;
+        }
     ): Promise<string[]> {
-        const audioUrls: string[] = [];
+        const audioUrls: string[] = new Array(narrations.length);
 
-        const batchTasks: Array<{ text: string; outputPath: string; index: number }> = [];
+        const batchTasks: Array<{ text: string; outputPath: string; index: number; textHash: string }> = [];
 
         for (let i = 0; i < narrations.length; i++) {
             const narration = narrations[i];
+            const textHash = crypto.createHash('sha256').update(narration || '').digest('hex').slice(0, 16);
+            const cached = options?.checkpoints?.[i];
+
+            if (cached && cached.url && cached.textHash === textHash) {
+                console.error(`♻️ Skipping F5 narration part ${i + 1} of ${narrations.length} (checkpoint hit).`);
+                audioUrls[i] = cached.url;
+                await options?.onProgress?.({
+                    type: 'scene_cached',
+                    index: i,
+                    total: narrations.length,
+                    provider: 'f5',
+                    url: cached.url,
+                    textHash,
+                });
+                continue;
+            }
+
             const outputPath = path.join(outputDir, `narration-part-${i + 1}.wav`);
 
             if (!narration || narration.trim() === '') {
                 console.error(`🔇 Empty narration detected - creating 1 second silence`);
                 const silentPath = await this.createSilenceAudio(outputPath, 1.0);
-                batchTasks.push({ text: '', outputPath: silentPath, index: i });
+                batchTasks.push({ text: '', outputPath: silentPath, index: i, textHash });
             } else {
                 const sanitizedNarration = this.sanitizeNarrationForF5(narration);
 
@@ -327,6 +406,7 @@ class F5TTSService {
                     text: sanitizedNarration,
                     outputPath,
                     index: i,
+                    textHash,
                 });
             }
         }
@@ -335,8 +415,10 @@ class F5TTSService {
         if (nonEmptyTasks.length > 0) {
             console.error(`Generating ${nonEmptyTasks.length} narration parts in a single F5 batch...`);
             await this.runPythonBatch(
-                nonEmptyTasks.map(({ text, outputPath }) => ({ text, outputPath })),
-                outputDir
+                nonEmptyTasks.map(({ text, outputPath, index }) => ({ text, outputPath, originalIndex: index })),
+                outputDir,
+                narrations.length,
+                options?.onProgress
             );
         }
 
@@ -344,6 +426,13 @@ class F5TTSService {
             const task = batchTasks[i];
             const audioPath = task.outputPath;
             try {
+                await options?.onProgress?.({
+                    type: 'scene_upload',
+                    index: task.index,
+                    total: narrations.length,
+                    provider: 'f5',
+                    textHash: task.textHash,
+                });
                 console.error(`Uploading narration part ${task.index + 1} to Cloudinary...`);
                 const upload = await this.cloudinaryService.uploadAudio(
                     audioPath,
@@ -353,7 +442,16 @@ class F5TTSService {
                 console.error(`✅ Narration part ${task.index + 1} uploaded: ${upload.secureUrl}`);
                 audioUrls[task.index] = upload.secureUrl;
                 
-                if (!options?.isShort) {
+                if (options?.onProgress) {
+                    await options.onProgress({
+                        type: 'scene_done',
+                        index: task.index,
+                        total: narrations.length,
+                        provider: 'f5',
+                        url: upload.secureUrl,
+                        textHash: task.textHash,
+                    });
+                } else if (!options?.isShort) {
                     try {
                         const redis = new Redis(process.env.REDIS_URL!);
                         await redis.rpush('pipeline:status:voiceoverUrls', upload.secureUrl);
@@ -366,6 +464,13 @@ class F5TTSService {
 
                 await fs.promises.rm(audioPath, { force: true });
             } catch (error) {
+                await options?.onProgress?.({
+                    type: 'scene_failed',
+                    index: task.index,
+                    total: narrations.length,
+                    provider: 'f5',
+                    error: error instanceof Error ? error.message : String(error),
+                });
                 console.error(`❌ Failed to upload narration part ${task.index + 1} (F5):`, error);
                 throw error;
             }

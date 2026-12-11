@@ -14,6 +14,8 @@ interface RenderOptions {
   output: string;   // .mp4
   /** Planned storyboard SFX; undefined preserves legacy extraction from HTML. */
   soundEvents?: SoundEvent[];
+  onFrameProgress?: (frame: number, totalFrames: number) => void;
+  onEncodeProgress?: (ratio: number) => void;
 }
 
 const VALID_SOUND_TYPES = new Set<SoundEvent["type"]>([
@@ -144,11 +146,12 @@ export class HtmlToVideoService {
       );
 
       await page.screenshot({ path: framePath });
+      opts.onFrameProgress?.(frame + 1, totalFrames);
     }
 
     await browser.close();
 
-    await this.encodeVideo(framesDir, fps, output);
+    await this.encodeVideo(framesDir, fps, output, duration, opts.onEncodeProgress);
 
     fs.rmSync(framesDir, { recursive: true, force: true });
 
@@ -158,7 +161,9 @@ export class HtmlToVideoService {
   private encodeVideo(
     framesDir: string,
     fps: number,
-    output: string
+    output: string,
+    durationSec?: number,
+    onEncodeProgress?: (ratio: number) => void
   ): Promise<void> {
     return new Promise((resolve, reject) => {
       const ffmpegPath = ffmpegInstaller.path;
@@ -181,17 +186,43 @@ export class HtmlToVideoService {
 
         // Output flags
         "-movflags", "+faststart",
-
-        output
       ];
 
+      if (onEncodeProgress) {
+        args.push("-progress", "pipe:1", "-nostats");
+      }
+      args.push(output);
 
-      const ffmpeg = spawn(ffmpegPath, args, { stdio: "inherit" });
+      const ffmpeg = spawn(ffmpegPath, args, {
+        stdio: onEncodeProgress ? ["ignore", "pipe", "inherit"] : "inherit",
+      });
+
+      if (onEncodeProgress && ffmpeg.stdout && durationSec && durationSec > 0) {
+        let buf = "";
+        ffmpeg.stdout.on("data", (chunk: Buffer) => {
+          buf += chunk.toString();
+          const lines = buf.split(/\r?\n/);
+          buf = lines.pop() || "";
+          for (const line of lines) {
+            const match = line.match(/^out_time_(?:us|ms)=(\d+)/);
+            if (match) {
+              const rawVal = Number(match[1]);
+              const elapsedSec = rawVal / 1_000_000;
+              const ratio = Math.max(0, Math.min(1, elapsedSec / durationSec));
+              onEncodeProgress(ratio);
+            }
+          }
+        });
+      }
 
       ffmpeg.on("error", reject);
       ffmpeg.on("close", code => {
-        if (code === 0) resolve();
-        else reject(new Error(`ffmpeg exited with code ${code}`));
+        if (code === 0) {
+          onEncodeProgress?.(1);
+          resolve();
+        } else {
+          reject(new Error(`ffmpeg exited with code ${code}`));
+        }
       });
     });
   }

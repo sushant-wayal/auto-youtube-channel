@@ -12,6 +12,8 @@ import puppeteer from 'puppeteer';
 import fs from 'fs';
 import path from 'path';
 import dotenv from 'dotenv';
+import { classifyPipelineError } from '../../shared/progress/error-classifier';
+import { closeProgressTracker, getProgressTracker } from './utils/status-updater';
 
 dotenv.config({ path: path.join(__dirname, '../..', '.env.local') });
 
@@ -248,6 +250,8 @@ function loadCookies(): any[] | null {
 
 // ── Main Execution ────────────────────────────────────────────────────────────
 (async () => {
+    const tracker = getProgressTracker();
+    const stopHeartbeat = tracker?.startStageHeartbeat('linkShorts');
     try {
         const videoId = process.argv[2];
         const longFormYoutubeId = process.argv[3];
@@ -255,6 +259,16 @@ function loadCookies(): any[] | null {
         if (!videoId || !longFormYoutubeId) {
             throw new Error('Usage: npx tsx link-shorts-to-longform.ts <videoId> <longFormYoutubeId>');
         }
+
+        await tracker?.updateStage('linkShorts', {
+            status: 'running',
+            measurability: 'direct',
+            verifiedPct: 0,
+            completedUnits: 0,
+            totalUnits: 1,
+            currentActivity: 'Loading uploaded shorts for linking...',
+            staleAfterMs: 120_000,
+        }, { force: true });
 
         console.error(`\n======================================================`);
         console.error(`🎬 LINKING SHORTS TO LONG-FORM VIDEO OF THE DAY`);
@@ -285,40 +299,94 @@ function loadCookies(): any[] | null {
 
         if (!rawShorts || rawShorts.length === 0) {
             console.error(`ℹ️ No shorts found in Redis key: pipeline:shorts:${videoId}`);
+            await tracker?.updateStage('linkShorts', {
+                status: 'skipped',
+                measurability: 'direct',
+                verifiedPct: 100,
+                completedUnits: 0,
+                totalUnits: 0,
+                currentActivity: 'No uploaded shorts to link',
+            }, { force: true });
+            stopHeartbeat?.();
+            await closeProgressTracker();
             process.exit(0);
         }
 
         const shorts: ShortResult[] = rawShorts.map(r => JSON.parse(r));
+        const linkableShorts = shorts.filter(s => Boolean(s.youtubeId));
+        const total = Math.max(1, linkableShorts.length);
         console.error(`📱 Found ${shorts.length} uploaded Shorts to link:\n`);
         shorts.forEach((s, i) => console.error(`   ${i + 1}. Short #${s.shortIndex} -> YouTube ID: ${s.youtubeId}`));
 
         // 1. Run Layer 1 (YouTube Data API)
         const youtube = getYouTubeClient();
-        for (const short of shorts) {
-            if (short.youtubeId) {
-                await linkViaYouTubeApi(youtube, short.youtubeId, longFormYoutubeId);
+        const cookies = loadCookies();
+        const hasLayer2 = Boolean(cookies && cookies.length > 0);
+        let doneUnits = 0;
+
+        for (const short of linkableShorts) {
+            await tracker?.updateStage('linkShorts', {
+                status: 'running',
+                measurability: 'direct',
+                verifiedPct: Math.round((doneUnits / total) * 100),
+                completedUnits: doneUnits,
+                totalUnits: total,
+                currentPhase: 'youtube_api',
+                currentActivity: `Linking Short #${short.shortIndex + 1} via YouTube API...`,
+            }, { force: true });
+            await linkViaYouTubeApi(youtube, short.youtubeId, longFormYoutubeId);
+            if (!hasLayer2) {
+                doneUnits++;
+            } else {
+                await tracker?.updateStage('linkShorts', {
+                    status: 'running',
+                    measurability: 'direct',
+                    verifiedPct: Math.round(((doneUnits + 0.5) / total) * 100),
+                    completedUnits: doneUnits,
+                    totalUnits: total,
+                    currentPhase: 'studio_ui',
+                    currentActivity: `Setting Related Video in Studio for Short #${short.shortIndex + 1}...`,
+                }, { force: true });
+                await setNativeRelatedVideoInStudio(short.youtubeId, longFormYoutubeId, cookies!);
+                doneUnits++;
             }
         }
 
-        // 2. Run Layer 2 (YouTube Studio UI Automation if cookies available)
-        const cookies = loadCookies();
-        if (cookies && cookies.length > 0) {
-            console.error(`\n🍪 Loaded ${cookies.length} YouTube Studio cookies for UI automation.`);
-            for (const short of shorts) {
-                if (short.youtubeId) {
-                    await setNativeRelatedVideoInStudio(short.youtubeId, longFormYoutubeId, cookies);
-                }
-            }
-        } else {
+        if (!hasLayer2) {
             console.error(`\nℹ️ [Layer 2 Note] To automate the native YouTube Studio "Related video" button:`);
             console.error(`   Add your exported YouTube Studio cookies to GitHub Secret "YOUTUBE_STUDIO_COOKIES"`);
             console.error(`   or save them to youtube-cookies.json. (Layer 1 description linking is active)`);
         }
 
+        await tracker?.updateStage('linkShorts', {
+            status: 'success',
+            measurability: 'direct',
+            verifiedPct: 100,
+            completedUnits: total,
+            totalUnits: total,
+            currentPhase: 'complete',
+            currentActivity: `Linked ${linkableShorts.length} short(s) to long-form video`,
+        }, { force: true });
+
         console.error(`\n✅ Finished linking all shorts to long-form video!`);
+        stopHeartbeat?.();
+        await closeProgressTracker();
         process.exit(0);
     } catch (error: any) {
         console.error('❌ Error linking shorts to long-form video:', error.message || error);
+        if (tracker) {
+            await tracker.updateStage('linkShorts', {
+                status: 'failure',
+                measurability: 'direct',
+                verifiedPct: 0,
+                completedUnits: 0,
+                totalUnits: 1,
+                currentActivity: 'Linking shorts failed (non-fatal)',
+                error: classifyPipelineError(error, tracker.attempt),
+            }, { force: true }).catch(() => {});
+        }
+        stopHeartbeat?.();
+        await closeProgressTracker();
         // Do not fail the whole pipeline if linking has a warning
         process.exit(0);
     }

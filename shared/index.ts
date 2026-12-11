@@ -23,3 +23,8 @@ export type { ThumbnailComposeOptions, ThumbnailComposeResult } from './services
 // YouTube Data Service
 export { YouTubeDataService } from './services/youtube-data-service';
 export type { YouTubeVideo, YouTubeAnalytics } from './services/youtube-data-service';
+
+// Real-time Pipeline Progress & Checkpointing
+export * from './progress/types';
+export * from './progress/error-classifier';
+export * from './progress/tracker';

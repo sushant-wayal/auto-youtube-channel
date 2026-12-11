@@ -59,7 +59,8 @@ class CloudinaryService {
     async uploadVideo(
         filePath: string,
         folder: string,
-        publicId?: string
+        publicId?: string,
+        onUploadProgress?: (uploadedBytes: number, totalBytes: number) => void
     ): Promise<CloudinaryUploadResult> {
         console.error(`☁️ Uploading video to Cloudinary: ${filePath}`);
 
@@ -79,15 +80,17 @@ class CloudinaryService {
                     throw new CloudinaryVideoSizeLimitError(fileSizeBytes, accountMaxBytes);
                 }
                 console.error(`📦 Video is ${(fileSizeBytes / (1024 * 1024)).toFixed(1)} MB; uploading in chunks.`);
-                result = await this.uploadVideoInChunks(filePath, uploadOptions);
+                result = await this.uploadVideoInChunks(filePath, fileSizeBytes, uploadOptions, onUploadProgress);
             } else {
                 try {
-                    result = await cloudinary.uploader.upload(filePath, uploadOptions);
+                    result = onUploadProgress
+                        ? await this.uploadVideoViaStream(filePath, fileSizeBytes, uploadOptions, onUploadProgress, false)
+                        : await cloudinary.uploader.upload(filePath, uploadOptions);
                 } catch (error) {
                     if (!this.isPayloadTooLarge(error)) throw error;
 
                     console.error('⚠️ Cloudinary returned HTTP 413; retrying this video with chunked upload.');
-                    result = await this.uploadVideoInChunks(filePath, uploadOptions);
+                    result = await this.uploadVideoInChunks(filePath, fileSizeBytes, uploadOptions, onUploadProgress);
                 }
             }
 
@@ -112,15 +115,54 @@ class CloudinaryService {
         }
     }
 
-    private uploadVideoInChunks(
+    private uploadVideoViaStream(
         filePath: string,
+        fileSizeBytes: number,
         options: {
             readonly resource_type: 'video';
             readonly folder: string;
             readonly public_id: string | undefined;
             readonly overwrite: true;
-        }
+        },
+        onUploadProgress?: (uploadedBytes: number, totalBytes: number) => void,
+        chunked: boolean = false
     ): Promise<UploadApiResponse> {
+        return new Promise((resolve, reject) => {
+            const cb = (error: unknown, result?: UploadApiResponse) => {
+                if (error) reject(error);
+                else if (result) resolve(result);
+                else reject(new Error('Cloudinary completed stream upload without a result.'));
+            };
+            const uploadStream = chunked
+                ? cloudinary.uploader.upload_chunked_stream({ ...options, chunk_size: VIDEO_UPLOAD_CHUNK_SIZE_BYTES }, cb)
+                : cloudinary.uploader.upload_stream(options, cb);
+
+            const readStream = fs.createReadStream(filePath);
+            let uploadedBytes = 0;
+            readStream.on('data', (chunk: string | Buffer) => {
+                uploadedBytes += typeof chunk === 'string' ? Buffer.byteLength(chunk) : chunk.length;
+                onUploadProgress?.(Math.min(uploadedBytes, fileSizeBytes), fileSizeBytes);
+            });
+            readStream.on('error', reject);
+            uploadStream.on('error', reject);
+            readStream.pipe(uploadStream);
+        });
+    }
+
+    private uploadVideoInChunks(
+        filePath: string,
+        fileSizeBytes: number,
+        options: {
+            readonly resource_type: 'video';
+            readonly folder: string;
+            readonly public_id: string | undefined;
+            readonly overwrite: true;
+        },
+        onUploadProgress?: (uploadedBytes: number, totalBytes: number) => void
+    ): Promise<UploadApiResponse> {
+        if (onUploadProgress) {
+            return this.uploadVideoViaStream(filePath, fileSizeBytes, options, onUploadProgress, true);
+        }
         return new Promise((resolve, reject) => {
             const uploadStream = cloudinary.uploader.upload_large(
                 filePath,

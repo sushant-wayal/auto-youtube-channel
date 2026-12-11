@@ -26,6 +26,14 @@ import CloudinaryService from './cloudinary-service';
 import { YouTubeDataService } from './youtube-data-service';
 import Redis from 'ioredis';
 
+export interface ThumbnailComposeProgressEvent {
+    phase: 'channel_intel' | 'gemini_design' | 'backdrop' | 'primary_render' | 'primary_upload' | 'variation_render' | 'variation_upload' | 'complete';
+    verifiedPct: number;
+    spanPct?: number;
+    activity: string;
+    url?: string;
+}
+
 export interface ThumbnailComposeOptions {
     videoId: string;
     title: string;
@@ -38,6 +46,7 @@ export interface ThumbnailComposeOptions {
         actions?: any[];
     }>;
     generateVariations?: boolean;
+    onProgress?: (event: ThumbnailComposeProgressEvent) => void | Promise<void>;
 }
 
 export interface ThumbnailComposeResult {
@@ -126,31 +135,36 @@ export class ThumbnailComposer {
      * Generate a studio-grade YouTube thumbnail and publish to Cloudinary
      */
     async compose(options: ThumbnailComposeOptions): Promise<ThumbnailComposeResult> {
-        const { videoId, title, description, narration, tags, scenes, generateVariations } = options;
+        const { videoId, title, description, narration, tags, scenes, generateVariations, onProgress } = options;
         console.error(`\n🎨 === YOUTUBE STUDIO "ASK STUDIO" THUMBNAIL COMPOSER ===`);
         console.error(`📹 Video ID: ${videoId}`);
         console.error(`📝 Title: ${title}`);
 
         // 1. Gather Channel Intelligence (past videos & style patterns)
+        await onProgress?.({ phase: 'channel_intel', verifiedPct: 0, spanPct: 10, activity: 'Fetching channel thumbnail patterns...' });
         const channelContext = await this.getChannelIntelligence();
         if (channelContext.length > 0) {
             console.error(`📺 Grounded with ${channelContext.length} past channel video patterns`);
         }
 
         // 2. Synthesize Studio Design Metadata with Gemini
+        await onProgress?.({ phase: 'gemini_design', verifiedPct: 10, spanPct: 20, activity: 'Synthesizing thumbnail layout with Gemini...' });
         const design = await this.analyzeWithGemini(title, description, narration, tags, scenes, channelContext);
         console.error(`🎯 Archetype: [${design.archetype.toUpperCase()}] | Hook: "${design.hook}"`);
         console.error(`🏷️  Badge: "${design.badge}" | Accent: "${design.accentText}"`);
         console.error(`🎨 Theme Color: ${design.themeColor}`);
 
         // 3. Fetch high-definition backdrop (FLUX.1 -> Pexels -> Curated 4K)
+        await onProgress?.({ phase: 'backdrop', verifiedPct: 30, spanPct: 15, activity: 'Generating/fetching backdrop artwork...' });
         const bgImageUrl = await this.fetchBackdrop(design.fluxPrompt, design.pexelsQuery);
 
         // 4. Render HTML canvas to JPEG via Puppeteer
+        await onProgress?.({ phase: 'primary_render', verifiedPct: 45, activity: 'Rendering primary thumbnail via Puppeteer...' });
         const html = this.buildHtml(design, bgImageUrl);
         const localPath = await this.renderToImage(videoId, html);
 
         // 5. Upload to Cloudinary
+        await onProgress?.({ phase: 'primary_upload', verifiedPct: 60, activity: 'Uploading primary thumbnail...' });
         console.error(`☁️ Uploading primary thumbnail to Cloudinary...`);
         const cloudinaryService = CloudinaryService.getInstance();
         const uploadResult = await cloudinaryService.uploadImage(
@@ -160,6 +174,12 @@ export class ThumbnailComposer {
         );
 
         console.error(`✅ Primary thumbnail published: ${uploadResult.secureUrl}`);
+        await onProgress?.({
+            phase: 'primary_upload',
+            verifiedPct: generateVariations ? 75 : 100,
+            activity: 'Primary thumbnail uploaded',
+            url: uploadResult.secureUrl,
+        });
 
         const result: ThumbnailComposeResult = {
             thumbnailUrl: uploadResult.secureUrl,
@@ -177,9 +197,16 @@ export class ThumbnailComposer {
                 'split_comparison', 'code_terminal_bug', 'metric_showdown', 'cinematic_focal_hero'
             ].filter(a => a !== design.archetype) as any;
 
-            for (let i = 0; i < Math.min(2, alternativeArchetypes.length); i++) {
+            const varCount = Math.min(2, alternativeArchetypes.length);
+            for (let i = 0; i < varCount; i++) {
                 try {
                     const altArch = alternativeArchetypes[i];
+                    const base = 75 + (i / Math.max(1, varCount)) * 25;
+                    await onProgress?.({
+                        phase: 'variation_render',
+                        verifiedPct: base,
+                        activity: `Rendering A/B variation ${i + 1}/${varCount} (${altArch})...`,
+                    });
                     console.error(`🧪 Generating Test & Compare variation #${i + 1} (${altArch})...`);
                     const altDesign: DesignMetadata = {
                         ...design,
@@ -199,6 +226,12 @@ export class ThumbnailComposer {
                         hook: altDesign.hook,
                         badge: altDesign.badge,
                         archetype: altArch
+                    });
+                    await onProgress?.({
+                        phase: 'variation_upload',
+                        verifiedPct: 75 + ((i + 1) / Math.max(1, varCount)) * 25,
+                        activity: `Uploaded A/B variation ${i + 1}/${varCount}`,
+                        url: altUpload.secureUrl,
                     });
                 } catch (varErr) {
                     console.warn(`⚠️ Failed to generate variation #${i + 1}:`, varErr);

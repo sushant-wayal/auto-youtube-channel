@@ -1,11 +1,23 @@
 /**
  * GitHub Actions Script: Generate Voice-Overs
- * Called by: parallel-rendering job
+ * Called by: generate-voiceover job
  */
 
-import { generateVoiceOvers } from '../../workers/voice-over-generation/src/index';
+import {
+    generateVoiceOvers,
+    VoiceoverCheckpointMap,
+    VoiceoverProgressEvent,
+} from '../../workers/voice-over-generation/src/index';
 import { validateConfig } from '../../shared/config';
-import { setJobStatus, clearList } from './utils/status-updater';
+import { classifyPipelineError } from '../../shared/progress/error-classifier';
+import type { UnitProgress } from '../../shared/progress/types';
+import {
+    clearList,
+    closeProgressTracker,
+    getProgressTracker,
+    setJobStatus,
+} from './utils/status-updater';
+import Redis from 'ioredis';
 
 interface ScriptData {
     script: {
@@ -15,37 +27,354 @@ interface ScriptData {
     };
 }
 
+async function syncLegacyVoiceoverList(urlsByIndex: Map<number, string>): Promise<void> {
+    if (!process.env.REDIS_URL) return;
+    const ordered = Array.from(urlsByIndex.entries())
+        .sort((a, b) => a[0] - b[0])
+        .map(([, u]) => u);
+    const redis = new Redis(process.env.REDIS_URL);
+    try {
+        await redis.del('pipeline:status:voiceoverUrls');
+        if (ordered.length > 0) {
+            await redis.rpush('pipeline:status:voiceoverUrls', ...ordered);
+            await redis.expire('pipeline:status:voiceoverUrls', 60 * 60 * 24 * 7);
+        }
+    } finally {
+        await redis.quit();
+    }
+}
+
 async function generateNarration(videoId: string, scriptData: string) {
     validateConfig(['cloudinary', 'voiceover']);
-    console.error(
-        `🎛️ Voiceover setting received: ${process.env.VOICEOVER_PROVIDER || 'default (gemini)'}`
-    );
+    const initialProvider = (process.env.VOICEOVER_PROVIDER || 'gemini').toLowerCase() === 'f5' ? 'f5' : 'gemini';
+    console.error(`🎛️ Voiceover setting received: ${initialProvider}`);
 
     const data: ScriptData = JSON.parse(scriptData);
     const narrations = data.script.scenes.map(s => s.narration);
+    const total = narrations.length;
+    console.error(`🎤 Generating ${total} voice-overs for video ${videoId}`);
 
-    console.error(`🎤 Generating ${narrations.length} voice-overs for video ${videoId}`);
+    const tracker = getProgressTracker();
+    const units: UnitProgress[] = narrations.map((n, idx) => ({
+        index: idx,
+        id: `scene-${idx + 1}`,
+        status: 'pending',
+        verifiedPct: 0,
+        detail: n ? `${n.split(/\s+/).filter(Boolean).length} words` : 'Silent hook',
+    }));
 
-    // // Hardcoded URLs split to avoid GitHub secret detection
-    // const baseUrl = 'https://res.cloudinary.com/divc1cuwa/video/upload/';
-    // const timestamps = ['v1766341277', 'v1766341306', 'v1766341337', 'v1766341368', 'v1766341407', 'v1766341443', 'v1766341486'];
+    // Load durable checkpoints from Redis (Decision 3)
+    const checkpoints: VoiceoverCheckpointMap = {};
+    if (tracker) {
+        const stored = await tracker.getAllCheckpoints('generateVoiceover');
+        for (const [k, cp] of Object.entries(stored)) {
+            const idx = parseInt(k.replace('vo-', ''), 10);
+            if (!isNaN(idx) && cp.url && cp.textHash) {
+                checkpoints[idx] = { url: cp.url, provider: cp.provider || initialProvider, textHash: cp.textHash };
+            }
+        }
+    }
 
-    // return {
-    //     urls: timestamps.map((ts, i) => `${baseUrl}${ts}/video-gen/narrations/part-${i + 1}/narration-audio.wav`),
-    // };
+    const expectedPerSceneMs = tracker
+        ? await tracker.getExpectedDurationMs(`generateVoiceover:scene:${initialProvider}`, initialProvider === 'f5' ? 30_000 : 10_000)
+        : (initialProvider === 'f5' ? 30_000 : 10_000);
+    const expectedF5ModelMs = tracker
+        ? await tracker.getExpectedDurationMs('generateVoiceover:f5_model', 25_000)
+        : 25_000;
 
-    const result = await generateVoiceOvers({
-        perSceneNarration: narrations,
-        videoId,
-        voice: 'Puck',
-    });
+    let completedCount = 0;
+    let restoredCount = 0;
+    let fallbackUsed = false;
+    let activeProvider: 'gemini' | 'f5' = initialProvider;
+    let currentActivity = `Initializing ${initialProvider.toUpperCase()} TTS for ${total} tracks...`;
+    const urlsByIndex = new Map<number, string>();
+    const perSceneShare = total > 0 ? 100 / total : 100;
+    const stageStartMs = Date.now();
+    const stopHeartbeat = tracker?.startStageHeartbeat('generateVoiceover', () => currentActivity);
 
-    console.error(`✅ Generated ${result.urls.length} voice-overs`);
-    return result;
+    const handleProgress = async (ev: VoiceoverProgressEvent) => {
+        if (!tracker) return;
+        activeProvider = ev.provider;
+        const unit = units[ev.index];
+        const basePct = (completedCount / Math.max(1, total)) * 100;
+
+        if (ev.type === 'scene_cached') {
+            completedCount++;
+            restoredCount++;
+            if (ev.url) {
+                urlsByIndex.set(ev.index, ev.url);
+                await tracker.recordVoiceoverUrl(ev.index, ev.url);
+                await syncLegacyVoiceoverList(urlsByIndex).catch(() => {});
+            }
+            if (unit) {
+                unit.status = 'success';
+                unit.verifiedPct = 100;
+                unit.url = ev.url;
+                unit.provider = ev.provider;
+                unit.fromCheckpoint = true;
+            }
+            currentActivity = `Restored ${completedCount}/${total} tracks from checkpoint (${restoredCount} reused)`;
+            await tracker.updateStage('generateVoiceover', {
+                status: 'running',
+                measurability: 'partial',
+                verifiedPct: (completedCount / Math.max(1, total)) * 100,
+                completedUnits: completedCount,
+                totalUnits: total,
+                currentPhase: 'checkpoint_restore',
+                currentActivity,
+                provider: activeProvider,
+                fallbackUsed,
+                restoredFromCheckpointCount: restoredCount,
+                units: [...units],
+            }, { force: true });
+            return;
+        }
+
+        if (ev.type === 'model_loading') {
+            currentActivity = 'Loading F5 neural TTS model...';
+            await tracker.updateStage('generateVoiceover', {
+                status: 'running',
+                measurability: 'partial',
+                verifiedPct: basePct,
+                activeUnitBasePct: basePct,
+                activeUnitSpanPct: Math.min(15, 100 - basePct),
+                phaseStartedAt: new Date().toISOString(),
+                expectedPhaseDurationMs: expectedF5ModelMs,
+                completedUnits: completedCount,
+                totalUnits: total,
+                currentPhase: 'f5_model_load',
+                currentActivity,
+                provider: 'f5',
+                fallbackUsed,
+                restoredFromCheckpointCount: restoredCount,
+                units: [...units],
+            }, { force: true });
+            return;
+        }
+
+        if (ev.type === 'model_loaded') {
+            currentActivity = 'F5 model loaded — starting batch inference...';
+            await tracker.updateStage('generateVoiceover', {
+                status: 'running',
+                measurability: 'partial',
+                verifiedPct: Math.max(basePct, 8),
+                completedUnits: completedCount,
+                totalUnits: total,
+                currentPhase: 'f5_model_ready',
+                currentActivity,
+                provider: 'f5',
+                fallbackUsed,
+                restoredFromCheckpointCount: restoredCount,
+                units: [...units],
+            }, { force: true });
+            return;
+        }
+
+        if (ev.type === 'scene_start') {
+            if (unit) {
+                unit.status = 'running';
+                unit.phase = 'synthesize';
+                unit.provider = ev.provider;
+            }
+            currentActivity = `Synthesizing track ${ev.index + 1}/${total} (${ev.provider.toUpperCase()})...`;
+            await tracker.updateStage('generateVoiceover', {
+                status: 'running',
+                measurability: 'partial',
+                verifiedPct: basePct,
+                activeUnitBasePct: basePct,
+                activeUnitSpanPct: perSceneShare * 0.75,
+                phaseStartedAt: new Date().toISOString(),
+                expectedPhaseDurationMs: expectedPerSceneMs,
+                completedUnits: completedCount,
+                totalUnits: total,
+                currentPhase: 'synthesize',
+                currentActivity,
+                provider: ev.provider,
+                fallbackUsed,
+                restoredFromCheckpointCount: restoredCount,
+                units: [...units],
+            }, { force: true });
+            return;
+        }
+
+        if (ev.type === 'scene_retrying') {
+            if (unit) {
+                unit.status = 'retrying';
+                unit.phase = 'retrying';
+            }
+            currentActivity = `Gemini TTS rate-limited on track ${ev.index + 1}/${total} — retrying (${ev.attempt}/${ev.maxAttempts})...`;
+            await tracker.updateStage('generateVoiceover', {
+                status: 'retrying',
+                measurability: 'partial',
+                verifiedPct: basePct,
+                completedUnits: completedCount,
+                totalUnits: total,
+                currentPhase: 'retrying',
+                currentActivity,
+                provider: ev.provider,
+                fallbackUsed,
+                restoredFromCheckpointCount: restoredCount,
+                units: [...units],
+            }, { force: true });
+            return;
+        }
+
+        if (ev.type === 'scene_inferred') {
+            // F5 batch inference finished for this scene; local WAV ready for upload
+            if (unit) {
+                unit.status = 'running';
+                unit.phase = 'inferred';
+                unit.verifiedPct = 70;
+            }
+            const inferredCount = units.filter(u => u.status === 'success' || u.phase === 'inferred').length;
+            currentActivity = `F5 synthesized ${inferredCount}/${total} tracks — awaiting upload...`;
+            await tracker.updateStage('generateVoiceover', {
+                status: 'running',
+                measurability: 'partial',
+                verifiedPct: Math.min(95, (inferredCount / Math.max(1, total)) * 70),
+                completedUnits: completedCount,
+                totalUnits: total,
+                currentPhase: 'f5_inference',
+                currentActivity,
+                provider: 'f5',
+                fallbackUsed,
+                restoredFromCheckpointCount: restoredCount,
+                units: [...units],
+            }, { force: true });
+            return;
+        }
+
+        if (ev.type === 'scene_upload') {
+            if (unit) {
+                unit.status = 'running';
+                unit.phase = 'upload';
+                unit.verifiedPct = 80;
+            }
+            currentActivity = `Uploading track ${ev.index + 1}/${total} to Cloudinary...`;
+            await tracker.updateStage('generateVoiceover', {
+                status: 'running',
+                measurability: 'partial',
+                verifiedPct: Math.max(basePct, (completedCount / Math.max(1, total)) * 100),
+                completedUnits: completedCount,
+                totalUnits: total,
+                currentPhase: 'upload',
+                currentActivity,
+                provider: ev.provider,
+                fallbackUsed,
+                restoredFromCheckpointCount: restoredCount,
+                units: [...units],
+            }, { force: true });
+            return;
+        }
+
+        if (ev.type === 'scene_done') {
+            completedCount++;
+            if (ev.url) {
+                urlsByIndex.set(ev.index, ev.url);
+                await tracker.recordVoiceoverUrl(ev.index, ev.url);
+                await syncLegacyVoiceoverList(urlsByIndex).catch(() => {});
+                if (ev.textHash) {
+                    await tracker.saveCheckpoint('generateVoiceover', `vo-${ev.index}`, {
+                        url: ev.url,
+                        provider: ev.provider,
+                        textHash: ev.textHash,
+                    });
+                }
+            }
+            if (unit) {
+                unit.status = 'success';
+                unit.verifiedPct = 100;
+                unit.phase = 'done';
+                unit.url = ev.url;
+                unit.provider = ev.provider;
+            }
+            currentActivity = `Generated ${completedCount}/${total} voiceover tracks (${ev.provider.toUpperCase()})`;
+            await tracker.updateStage('generateVoiceover', {
+                status: 'running',
+                measurability: 'partial',
+                verifiedPct: (completedCount / Math.max(1, total)) * 100,
+                completedUnits: completedCount,
+                totalUnits: total,
+                currentPhase: 'scene_done',
+                currentActivity,
+                provider: ev.provider,
+                fallbackUsed,
+                restoredFromCheckpointCount: restoredCount,
+                units: [...units],
+            }, { force: true });
+            return;
+        }
+
+        if (ev.type === 'provider_fallback') {
+            fallbackUsed = true;
+            activeProvider = ev.fallbackTo || (ev.provider === 'f5' ? 'gemini' : 'f5');
+            // Reset completedCount before fallback replays cached hits cleanly
+            completedCount = 0;
+            restoredCount = 0;
+            currentActivity = `Primary provider (${ev.provider.toUpperCase()}) failed — switching to ${activeProvider.toUpperCase()} fallback`;
+            await tracker.updateStage('generateVoiceover', {
+                status: 'retrying',
+                measurability: 'partial',
+                verifiedPct: Math.min(95, (urlsByIndex.size / Math.max(1, total)) * 100),
+                completedUnits: urlsByIndex.size,
+                totalUnits: total,
+                currentPhase: 'fallback',
+                currentActivity,
+                provider: activeProvider,
+                fallbackUsed: true,
+                units: [...units],
+            }, { force: true });
+        }
+    };
+
+    try {
+        await tracker?.updateStage('generateVoiceover', {
+            status: 'running',
+            measurability: 'partial',
+            verifiedPct: 0,
+            completedUnits: 0,
+            totalUnits: total,
+            currentPhase: 'init',
+            currentActivity,
+            provider: initialProvider,
+            units,
+        }, { force: true });
+
+        const result = await generateVoiceOvers({
+            perSceneNarration: narrations,
+            videoId,
+            voice: 'Puck',
+            checkpoints,
+            onProgress: handleProgress,
+        });
+
+        await tracker?.recordDurationMetric(`generateVoiceover:${result.providerUsed}`, Date.now() - stageStartMs);
+        await tracker?.updateStage('generateVoiceover', {
+            status: 'success',
+            measurability: 'partial',
+            verifiedPct: 100,
+            completedUnits: total,
+            totalUnits: total,
+            currentPhase: 'complete',
+            currentActivity: result.fallbackUsed
+                ? `Completed ${total} tracks via ${result.providerUsed.toUpperCase()} fallback`
+                : `Completed ${total} voiceover tracks (${result.providerUsed.toUpperCase()})`,
+            provider: result.providerUsed,
+            fallbackUsed: result.fallbackUsed,
+            restoredFromCheckpointCount: restoredCount,
+            units,
+        }, { force: true });
+
+        console.error(`✅ Generated ${result.urls.length} voice-overs`);
+        return result;
+    } finally {
+        stopHeartbeat?.();
+    }
 }
 
 // Main execution
 (async () => {
+    const tracker = getProgressTracker();
     try {
         const videoId = process.argv[2];
         const scriptData = process.env.SCRIPT_DATA;
@@ -60,8 +389,10 @@ async function generateNarration(videoId: string, scriptData: string) {
         } catch (e) {
             console.error('Non-fatal error clearing voiceoverUrls:', e);
         }
+
         const result = await generateNarration(videoId, scriptData);
         await setJobStatus('generateVoiceover', 'success');
+        await closeProgressTracker();
 
         // Output for GitHub Actions (hex encoded to avoid secret detection patterns)
         console.error(`[DEBUG] About to output voiceover_data with ${result.urls?.length || 0} URLs`);
@@ -71,7 +402,20 @@ async function generateNarration(videoId: string, scriptData: string) {
 
         process.exit(0);
     } catch (error) {
-        await setJobStatus('generateVoiceover', 'failure');
+        await setJobStatus('generateVoiceover', 'failure').catch(() => {});
+        if (tracker) {
+            const existing = await tracker.getStageRecord('generateVoiceover').catch(() => null);
+            await tracker.updateStage('generateVoiceover', {
+                status: 'failure',
+                measurability: 'partial',
+                verifiedPct: existing?.verifiedPct ?? 0,
+                completedUnits: existing?.completedUnits ?? 0,
+                totalUnits: existing?.totalUnits ?? 0,
+                currentActivity: 'Voiceover generation failed',
+                error: classifyPipelineError(error, tracker.attempt),
+            }, { force: true }).catch(() => {});
+        }
+        await closeProgressTracker();
         console.error('❌ Voice-over generation failed:', error);
         process.exit(1);
     }

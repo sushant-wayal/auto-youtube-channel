@@ -1,7 +1,9 @@
-import VideoAssemblyService, { VideoAssemblyInput } from './lib/video/video-assembly';
+import VideoAssemblyService, { VideoAssemblyInput, VideoAssemblyProgressEvent } from './lib/video/video-assembly';
 import CloudinaryService, { CloudinaryVideoSizeLimitError } from '../../../shared/services/cloudinary-service';
 import { pickBackgroundTrack, getBrandingAssets } from './lib/assests/music-branding';
 import { validateConfig } from '../../../shared/config';
+
+export type { VideoAssemblyProgressEvent };
 
 /**
  * Pure function: assembles a video from provided assets and uploads to Cloudinary
@@ -30,26 +32,56 @@ export async function assembleVideo(input: VideoAssemblyInput): Promise<{
         branding,
     });
 
-    // Upload to Cloudinary
+    // Upload to Cloudinary (80% -> 100% of assembly)
     const mainVideoPath = assembledVideo.outputPath;
+    const emitUploadProgress = (uploadedBytes: number, totalBytes: number) => {
+        const ratio = totalBytes > 0 ? Math.min(1, uploadedBytes / totalBytes) : 0;
+        void input.onProgress?.({
+            phase: 'upload',
+            verifiedPct: 80 + ratio * 20,
+            phaseRatio: ratio,
+            activity: `Uploading assembled video (${Math.round(ratio * 100)}%)...`,
+        });
+    };
+
+    await input.onProgress?.({
+        phase: 'upload',
+        verifiedPct: 80,
+        phaseRatio: 0,
+        activity: 'Uploading assembled video to Cloudinary...',
+    });
+
     let mainVideoUpload: Awaited<ReturnType<typeof cloudinaryService.uploadVideo>>;
     try {
         mainVideoUpload = await cloudinaryService.uploadVideo(
             mainVideoPath,
             `${input.jobId || input.videoId}/videos`,
-            'main-video'
+            'main-video',
+            emitUploadProgress
         );
     } catch (error) {
         if (!(error instanceof CloudinaryVideoSizeLimitError)) throw error;
 
         console.error('⚠️ Final video exceeds the account upload cap; preserving audio and re-encoding video only.');
+        await input.onProgress?.({
+            phase: 'compress',
+            verifiedPct: 80,
+            activity: 'Video exceeds Cloudinary size limit — compressing and retrying upload...',
+        });
         const compressed = await assemblyService.compressVideoToLimit(mainVideoPath, error.maxSizeBytes);
         mainVideoUpload = await cloudinaryService.uploadVideo(
             compressed.outputPath,
             `${input.jobId || input.videoId}/videos`,
-            'main-video'
+            'main-video',
+            emitUploadProgress
         );
     }
+
+    await input.onProgress?.({
+        phase: 'complete',
+        verifiedPct: 100,
+        activity: 'Assembled video ready & uploaded',
+    });
 
     return {
         videoId: assembledVideo.videoId,

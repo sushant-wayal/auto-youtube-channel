@@ -3,8 +3,13 @@
  * Called by: generate-thumbnail job (runs in parallel)
  */
 
-import { validateConfig } from '../../shared/config';
-import { setJobStatus, setMetadata } from './utils/status-updater';
+import { classifyPipelineError } from '../../shared/progress/error-classifier';
+import {
+    closeProgressTracker,
+    getProgressTracker,
+    setJobStatus,
+    setMetadata,
+} from './utils/status-updater';
 
 interface ScriptData {
     script: {
@@ -24,39 +29,98 @@ async function generateThumbnail(videoId: string, scriptData: string) {
     const data: ScriptData = JSON.parse(scriptData);
     console.error(`🖼️ Generating Ask Studio quality thumbnail for: ${data.script.title}`);
 
-    // Generate thumbnail directly using Autonomous Thumbnail Composer (Gemini + FLUX.1 + Puppeteer + Cloudinary)
-    console.error('🎨 Generating thumbnail using YouTube Studio Ask Studio Composer...');
-    const { ThumbnailComposer } = await import('../../shared/services/thumbnail-composer');
-    const composer = ThumbnailComposer.getInstance();
-    const result = await composer.compose({
-        videoId,
-        title: data.script.title,
-        description: data.script.description,
-        narration: data.script.narration,
-        tags: data.script.tags || [],
-        scenes: data.script.scenes || [],
-        generateVariations: true
-    });
-    const thumbnailUrl = result.thumbnailUrl;
+    const tracker = getProgressTracker();
+    let currentActivity = 'Preparing thumbnail composer...';
+    const stopHeartbeat = tracker?.startStageHeartbeat('generateThumbnail', () => currentActivity);
+    const stageStartMs = Date.now();
+    const expectedGeminiMs = tracker ? await tracker.getExpectedDurationMs('generateThumbnail:gemini', 12_000) : 12_000;
+    const expectedBackdropMs = tracker ? await tracker.getExpectedDurationMs('generateThumbnail:backdrop', 10_000) : 10_000;
 
-    if (!thumbnailUrl) {
-        throw new Error('Failed to generate thumbnail: no URL returned');
+    try {
+        await tracker?.updateStage('generateThumbnail', {
+            status: 'running',
+            measurability: 'partial',
+            verifiedPct: 0,
+            completedUnits: 0,
+            totalUnits: 6,
+            currentPhase: 'init',
+            currentActivity,
+        }, { force: true });
+
+        console.error('🎨 Generating thumbnail using YouTube Studio Ask Studio Composer...');
+        const { ThumbnailComposer } = await import('../../shared/services/thumbnail-composer');
+        const composer = ThumbnailComposer.getInstance();
+
+        let stepNum = 0;
+        const result = await composer.compose({
+            videoId,
+            title: data.script.title,
+            description: data.script.description,
+            narration: data.script.narration,
+            tags: data.script.tags || [],
+            scenes: data.script.scenes || [],
+            generateVariations: true,
+            onProgress: async (ev) => {
+                if (!tracker) return;
+                currentActivity = ev.activity;
+                if (ev.phase === 'primary_upload' && ev.url) {
+                    await setMetadata({ thumbnailUrl: ev.url });
+                    await tracker.saveCheckpoint('generateThumbnail', 'primary', { url: ev.url });
+                }
+                stepNum = Math.min(6, Math.round((ev.verifiedPct / 100) * 6));
+                const expectedMs =
+                    ev.phase === 'gemini_design' ? expectedGeminiMs :
+                        ev.phase === 'backdrop' ? expectedBackdropMs : undefined;
+                await tracker.updateStage('generateThumbnail', {
+                    status: 'running',
+                    measurability: 'partial',
+                    verifiedPct: ev.verifiedPct,
+                    activeUnitBasePct: ev.spanPct ? ev.verifiedPct : undefined,
+                    activeUnitSpanPct: ev.spanPct,
+                    phaseStartedAt: ev.spanPct ? new Date().toISOString() : undefined,
+                    expectedPhaseDurationMs: expectedMs,
+                    completedUnits: stepNum,
+                    totalUnits: 6,
+                    currentPhase: ev.phase,
+                    currentActivity: ev.activity,
+                }, { force: true });
+            },
+        });
+        const thumbnailUrl = result.thumbnailUrl;
+
+        if (!thumbnailUrl) {
+            throw new Error('Failed to generate thumbnail: no URL returned');
+        }
+
+        console.error(`✅ High-quality studio thumbnail generated: ${thumbnailUrl}`);
+
+        // Output for GitHub Actions (hex encoded to avoid secret detection patterns)
+        console.log(`thumbnail_url=${Buffer.from(thumbnailUrl).toString('hex')}`);
+
+        if (process.env.REDIS_URL) {
+            await setMetadata({ thumbnailUrl });
+        }
+
+        await tracker?.recordDurationMetric('generateThumbnail', Date.now() - stageStartMs);
+        await tracker?.updateStage('generateThumbnail', {
+            status: 'success',
+            measurability: 'partial',
+            verifiedPct: 100,
+            completedUnits: 6,
+            totalUnits: 6,
+            currentPhase: 'complete',
+            currentActivity: `Generated primary thumbnail + ${result.variations?.length || 0} variations`,
+        }, { force: true });
+
+        return { thumbnailUrl };
+    } finally {
+        stopHeartbeat?.();
     }
-
-    console.error(`✅ High-quality studio thumbnail generated: ${thumbnailUrl}`);
-
-    // Output for GitHub Actions (hex encoded to avoid secret detection patterns)
-    console.log(`thumbnail_url=${Buffer.from(thumbnailUrl).toString('hex')}`);
-
-    if (process.env.REDIS_URL) {
-        await setMetadata({ thumbnailUrl });
-    }
-
-    return { thumbnailUrl };
 }
 
 // Main execution
 (async () => {
+    const tracker = getProgressTracker();
     try {
         const videoId = process.argv[2];
         const scriptData = process.env.SCRIPT_DATA;
@@ -72,11 +136,25 @@ async function generateThumbnail(videoId: string, scriptData: string) {
         if (process.env.REDIS_URL) {
             await setJobStatus('generateThumbnail', 'success');
         }
+        await closeProgressTracker();
         process.exit(0);
     } catch (error) {
         if (process.env.REDIS_URL) {
-            await setJobStatus('generateThumbnail', 'failure');
+            await setJobStatus('generateThumbnail', 'failure').catch(() => {});
         }
+        if (tracker) {
+            const existing = await tracker.getStageRecord('generateThumbnail').catch(() => null);
+            await tracker.updateStage('generateThumbnail', {
+                status: 'failure',
+                measurability: 'partial',
+                verifiedPct: existing?.verifiedPct ?? 0,
+                completedUnits: existing?.completedUnits ?? 0,
+                totalUnits: 6,
+                currentActivity: 'Thumbnail generation failed (non-blocking)',
+                error: classifyPipelineError(error, tracker.attempt),
+            }, { force: true }).catch(() => {});
+        }
+        await closeProgressTracker();
         console.error('❌ Thumbnail generation failed:', error);
         // Fail the pipeline so thumbnail issue is visible
         process.exit(1);

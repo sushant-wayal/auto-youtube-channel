@@ -1,0 +1,343 @@
+import assert from 'assert';
+import {
+    computeBoundedEstimateRatio,
+    computePipelineProgress,
+    computeStageWeights,
+    computeTrimmedMedianMs,
+    evaluateHeartbeat,
+    resolveHybridPercentages,
+} from '../website/lib/pipeline-progress';
+import { classifyPipelineError } from '../shared/progress/error-classifier';
+import { hashText, PipelineProgressTracker } from '../shared/progress/tracker';
+
+// Minimal in-memory Redis mock supporting hash, list, kv, and Lua-like atomic guard
+class InMemoryRedis {
+    kv = new Map<string, string>();
+    hashes = new Map<string, Map<string, string>>();
+    lists = new Map<string, string[]>();
+
+    async get(key: string) {
+        return this.kv.get(key) ?? null;
+    }
+    async set(key: string, val: string) {
+        this.kv.set(key, val);
+        return 'OK';
+    }
+    async del(...keys: string[]) {
+        let count = 0;
+        for (const k of keys) {
+            if (this.kv.delete(k) || this.hashes.delete(k) || this.lists.delete(k)) count++;
+        }
+        return count;
+    }
+    async expire() {
+        return 1;
+    }
+    async hset(key: string, fieldOrObj: string | Record<string, string>, value?: string) {
+        let h = this.hashes.get(key);
+        if (!h) {
+            h = new Map();
+            this.hashes.set(key, h);
+        }
+        if (typeof fieldOrObj === 'string') {
+            h.set(fieldOrObj, value ?? '');
+        } else {
+            for (const [k, v] of Object.entries(fieldOrObj)) h.set(k, v);
+        }
+        return 1;
+    }
+    async hget(key: string, field: string) {
+        return this.hashes.get(key)?.get(field) ?? null;
+    }
+    async hgetall(key: string) {
+        const h = this.hashes.get(key);
+        if (!h) return {};
+        const out: Record<string, string> = {};
+        h.forEach((v, k) => (out[k] = v));
+        return out;
+    }
+    async hdel(key: string, field: string) {
+        return this.hashes.get(key)?.delete(field) ? 1 : 0;
+    }
+    async lpush(key: string, ...vals: string[]) {
+        const list = this.lists.get(key) || [];
+        list.unshift(...vals);
+        this.lists.set(key, list);
+        return list.length;
+    }
+    async rpush(key: string, ...vals: string[]) {
+        const list = this.lists.get(key) || [];
+        list.push(...vals);
+        this.lists.set(key, list);
+        return list.length;
+    }
+    async ltrim(key: string, start: number, stop: number) {
+        const list = this.lists.get(key) || [];
+        this.lists.set(key, list.slice(start, stop + 1));
+        return 'OK';
+    }
+    async lrange(key: string, start: number, stop: number) {
+        const list = this.lists.get(key) || [];
+        return stop === -1 ? list.slice(start) : list.slice(start, stop + 1);
+    }
+    async eval(script: string, numKeys: number, ...args: string[]) {
+        const hashKey = args[0];
+        const field = args[1];
+        const incoming = JSON.parse(args[2]);
+        const h = this.hashes.get(hashKey) || new Map<string, string>();
+        this.hashes.set(hashKey, h);
+        const exRaw = h.get(field);
+        if (exRaw) {
+            const ex = JSON.parse(exRaw);
+            if ((incoming.attempt ?? 0) < (ex.attempt ?? 0)) return 'STALE_ATTEMPT';
+            if ((incoming.attempt ?? 0) === (ex.attempt ?? 0) && (incoming.seq ?? 0) <= (ex.seq ?? 0)) {
+                return 'STALE_SEQ';
+            }
+            if ((incoming.verifiedPct ?? 0) < (ex.verifiedPct ?? 0)) {
+                incoming.verifiedPct = ex.verifiedPct;
+            }
+            if ((incoming.completedUnits ?? 0) < (ex.completedUnits ?? 0)) {
+                incoming.completedUnits = ex.completedUnits;
+            }
+            if (!incoming.startedAt && ex.startedAt) incoming.startedAt = ex.startedAt;
+            if ((!incoming.youtubeId || incoming.youtubeId === '') && ex.youtubeId) incoming.youtubeId = ex.youtubeId;
+            if ((!incoming.videoUrl || incoming.videoUrl === '') && ex.videoUrl) incoming.videoUrl = ex.videoUrl;
+        }
+        h.set(field, JSON.stringify(incoming));
+        return 'OK';
+    }
+    multi() {
+        const ops: Array<() => Promise<any>> = [];
+        const self = this;
+        const m = {
+            set(k: string, v: string) { ops.push(() => self.set(k, v)); return m; },
+            hset(k: string, f: any, v?: any) { ops.push(() => self.hset(k, f, v)); return m; },
+            expire() { return m; },
+            del(...ks: string[]) { ops.push(() => self.del(...ks)); return m; },
+            async exec() { return Promise.all(ops.map(fn => fn())); },
+        };
+        return m;
+    }
+    async quit() { return 'OK'; }
+    disconnect() {}
+}
+
+async function testBoundedEstimateAndStaleFreeze() {
+    console.log('🧪 Test 1: Bounded estimation curve & stale heartbeat freeze...');
+    assert.strictEqual(computeBoundedEstimateRatio(0, 60_000), 0);
+    const mid = computeBoundedEstimateRatio(30_000, 60_000);
+    assert(mid > 0.45 && mid < 0.70, `Expected mid ratio in (0.45, 0.70), got ${mid}`);
+    const overdue = computeBoundedEstimateRatio(600_000, 60_000);
+    assert(overdue <= 0.92 && overdue >= 0.90, `Overdue ratio must hold at <= 0.92 ceiling, got ${overdue}`);
+
+    const start = '2026-01-01T00:00:00.000Z';
+    const beatAt40s = '2026-01-01T00:00:40.000Z';
+    const nowAt40s = new Date(beatAt40s).getTime();
+    const hbAlive = evaluateHeartbeat(beatAt40s, 90_000, 'running', nowAt40s);
+    assert.strictEqual(hbAlive.state, 'alive');
+
+    const resAlive = resolveHybridPercentages({
+        status: 'running',
+        measurability: 'opaque',
+        verifiedPct: 10,
+        activeUnitBasePct: 10,
+        activeUnitSpanPct: 88,
+        phaseStartedAt: start,
+        expectedPhaseDurationMs: 60_000,
+        heartbeat: hbAlive,
+        nowMs: nowAt40s,
+    });
+    assert(resAlive.estimatedPct > 0 && resAlive.displayPct < 100);
+
+    // At t = 200s (heartbeat last seen at 40s, staleAfter = 90s): state becomes stale and estimate freezes at t=40s
+    const nowAt200s = new Date('2026-01-01T00:03:20.000Z').getTime();
+    const hbStale = evaluateHeartbeat(beatAt40s, 90_000, 'running', nowAt200s);
+    assert.strictEqual(hbStale.state, 'stale');
+
+    const resStale = resolveHybridPercentages({
+        status: 'running',
+        measurability: 'opaque',
+        verifiedPct: 10,
+        activeUnitBasePct: 10,
+        activeUnitSpanPct: 88,
+        phaseStartedAt: start,
+        expectedPhaseDurationMs: 60_000,
+        heartbeat: hbStale,
+        nowMs: nowAt200s,
+    });
+    assert.strictEqual(resStale.displayPct, resAlive.displayPct, 'Stale worker must freeze estimate at lastBeatAt');
+}
+
+async function testHistoricalDurationRecalibration() {
+    console.log('🧪 Test 2: Historical duration recalibration trims outliers...');
+    const redis = new InMemoryRedis();
+    const tracker = new PipelineProgressTracker({ redis: redis as any, runId: 'run-hist', attempt: 1 });
+    // Samples include one extreme 900s outlier and one 1s outlier
+    for (const ms of [1_000, 42_000, 45_000, 46_000, 48_000, 50_000, 900_000]) {
+        await tracker.recordDurationMetric('generateScript:ai', ms);
+    }
+    const expected = await tracker.getExpectedDurationMs('generateScript:ai', 30_000);
+    assert.strictEqual(expected, 46_000);
+    assert.strictEqual(computeTrimmedMedianMs([], 25_000), 25_000);
+}
+
+async function testPrefixLockedMonotonicWeights() {
+    console.log('🧪 Test 3: Prefix-locked DAG weights prevent backward jumps...');
+    const prior = computeStageWeights({ sceneCount: 7, shortsCount: 3, sceneRenderMethod: 'ai', voiceoverProvider: 'f5' });
+    const actualHeavy = computeStageWeights({ sceneCount: 14, shortsCount: 5, sceneRenderMethod: 'ai', voiceoverProvider: 'f5' });
+    const sumPrior = Object.values(prior).reduce((a, b) => a + b, 0);
+    const sumActual = Object.values(actualHeavy).reduce((a, b) => a + b, 0);
+    assert(Math.abs(sumPrior - 100) < 0.01);
+    assert(Math.abs(sumActual - 100) < 0.01);
+    assert.strictEqual(prior.populateIdeas + prior.generateScript, 10);
+    assert.strictEqual(actualHeavy.populateIdeas + actualHeavy.generateScript, 10);
+}
+
+async function testDependencyBlockingAndNonBlockingThumbnail() {
+    console.log('🧪 Test 4: Dependency blocking & non-blocking thumbnail failure...');
+    const now = Date.now();
+    const beat = new Date(now).toISOString();
+
+    // Case A: renderScenes failed midway -> assembleLongForm & uploadYoutube are blocked, overall cannot be 100%
+    const failedRender = computePipelineProgress({
+        runId: 'r1',
+        attempt: 1,
+        videoId: 'v1',
+        videoTitle: 'Test',
+        overallStatusRaw: 'failure',
+        expectedScenes: 10,
+        expectedShorts: 2,
+        stageRecords: {
+            populateIdeas: { stageId: 'populateIdeas', runId: 'r1', attempt: 1, seq: 1, status: 'success', measurability: 'partial', verifiedPct: 100, completedUnits: 1, totalUnits: 1, currentActivity: 'Done', heartbeatAt: beat, staleAfterMs: 90_000, updatedAt: beat },
+            generateScript: { stageId: 'generateScript', runId: 'r1', attempt: 1, seq: 2, status: 'success', measurability: 'opaque', verifiedPct: 100, completedUnits: 1, totalUnits: 1, currentActivity: 'Done', heartbeatAt: beat, staleAfterMs: 90_000, updatedAt: beat },
+            renderScenes: { stageId: 'renderScenes', runId: 'r1', attempt: 1, seq: 3, status: 'failure', measurability: 'direct', verifiedPct: 60, completedUnits: 6, totalUnits: 10, currentActivity: 'Failed at scene 7', heartbeatAt: beat, staleAfterMs: 90_000, updatedAt: beat, error: { message: 'Puppeteer crash', retryable: true, attempt: 1 } },
+            generateVoiceover: { stageId: 'generateVoiceover', runId: 'r1', attempt: 1, seq: 4, status: 'success', measurability: 'partial', verifiedPct: 100, completedUnits: 10, totalUnits: 10, currentActivity: 'Done', heartbeatAt: beat, staleAfterMs: 90_000, updatedAt: beat },
+        },
+        nowMs: now,
+    });
+    assert.strictEqual(failedRender.stages.assembleLongForm.status, 'blocked');
+    assert.strictEqual(failedRender.stages.uploadYoutube.status, 'blocked');
+    assert.strictEqual(failedRender.stages.renderScenes.verifiedPct, 60);
+    assert(failedRender.overall.displayPct < 100);
+    assert.strictEqual(failedRender.overallStatus, 'failure');
+
+    // Case B: Thumbnail failed, uploadYoutube succeeded -> partial_failure, never 100%
+    const thumbFail = computePipelineProgress({
+        runId: 'r2',
+        attempt: 1,
+        videoId: 'v2',
+        videoTitle: 'Thumb Fail Test',
+        overallStatusRaw: 'success',
+        expectedScenes: 7,
+        expectedShorts: 0,
+        stageRecords: {
+            populateIdeas: { stageId: 'populateIdeas', runId: 'r2', attempt: 1, seq: 1, status: 'success', measurability: 'partial', verifiedPct: 100, completedUnits: 1, totalUnits: 1, currentActivity: 'Done', heartbeatAt: beat, staleAfterMs: 90_000, updatedAt: beat },
+            generateScript: { stageId: 'generateScript', runId: 'r2', attempt: 1, seq: 2, status: 'success', measurability: 'opaque', verifiedPct: 100, completedUnits: 1, totalUnits: 1, currentActivity: 'Done', heartbeatAt: beat, staleAfterMs: 90_000, updatedAt: beat },
+            renderScenes: { stageId: 'renderScenes', runId: 'r2', attempt: 1, seq: 3, status: 'success', measurability: 'direct', verifiedPct: 100, completedUnits: 7, totalUnits: 7, currentActivity: 'Done', heartbeatAt: beat, staleAfterMs: 90_000, updatedAt: beat },
+            generateVoiceover: { stageId: 'generateVoiceover', runId: 'r2', attempt: 1, seq: 4, status: 'success', measurability: 'partial', verifiedPct: 100, completedUnits: 7, totalUnits: 7, currentActivity: 'Done', heartbeatAt: beat, staleAfterMs: 90_000, updatedAt: beat },
+            assembleLongForm: { stageId: 'assembleLongForm', runId: 'r2', attempt: 1, seq: 5, status: 'success', measurability: 'partial', verifiedPct: 100, completedUnits: 5, totalUnits: 5, currentActivity: 'Done', heartbeatAt: beat, staleAfterMs: 90_000, updatedAt: beat },
+            generateThumbnail: { stageId: 'generateThumbnail', runId: 'r2', attempt: 1, seq: 6, status: 'failure', measurability: 'partial', verifiedPct: 45, completedUnits: 2, totalUnits: 6, currentActivity: 'Failed', heartbeatAt: beat, staleAfterMs: 90_000, updatedAt: beat },
+            uploadYoutube: { stageId: 'uploadYoutube', runId: 'r2', attempt: 1, seq: 7, status: 'success', measurability: 'direct', verifiedPct: 100, completedUnits: 4, totalUnits: 4, currentActivity: 'Uploaded', heartbeatAt: beat, staleAfterMs: 90_000, updatedAt: beat },
+        },
+        nowMs: now,
+    });
+    assert.strictEqual(thumbFail.overallStatus, 'partial_failure');
+    assert(thumbFail.overall.displayPct < 100 && thumbFail.overall.displayPct > 90);
+}
+
+async function testAtomicGuardsAndCheckpoints() {
+    console.log('🧪 Test 5: Concurrent runs, stale attempt/seq rejection, & checkpoint validation...');
+    const redis = new InMemoryRedis();
+    const run1Attempt2 = new PipelineProgressTracker({ redis: redis as any, runId: 'run-100', attempt: 2 });
+    const run1Attempt1 = new PipelineProgressTracker({ redis: redis as any, runId: 'run-100', attempt: 1 });
+    const run2 = new PipelineProgressTracker({ redis: redis as any, runId: 'run-200', attempt: 1 });
+
+    await run1Attempt2.initRun({ videoId: 'vid-100', videoTitle: 'Run 100' });
+    await run1Attempt2.updateStage('renderScenes', {
+        status: 'running',
+        measurability: 'direct',
+        verifiedPct: 70,
+        completedUnits: 7,
+        totalUnits: 10,
+        currentActivity: 'Attempt 2 scene 8',
+    }, { force: true });
+
+    // Stale attempt 1 tries to overwrite verifiedPct back to 20%
+    await run1Attempt1.updateStage('renderScenes', {
+        status: 'failure',
+        measurability: 'direct',
+        verifiedPct: 20,
+        completedUnits: 2,
+        totalUnits: 10,
+        currentActivity: 'Stale attempt 1 failure',
+    }, { force: true });
+
+    const stored = await run1Attempt2.getStageRecord('renderScenes');
+    assert.strictEqual(stored?.attempt, 2);
+    assert.strictEqual(stored?.verifiedPct, 70);
+    assert.strictEqual(stored?.status, 'running');
+
+    // Concurrent run-200 stays completely isolated from run-100
+    await run2.updateStage('renderScenes', {
+        status: 'running',
+        measurability: 'direct',
+        verifiedPct: 10,
+        completedUnits: 1,
+        totalUnits: 5,
+        currentActivity: 'Run 200 scene 2',
+    }, { force: true });
+
+    const storedRun1Again = await run1Attempt2.getStageRecord('renderScenes');
+    const storedRun2 = await run2.getStageRecord('renderScenes');
+    assert.strictEqual(storedRun1Again?.verifiedPct, 70);
+    assert.strictEqual(storedRun2?.verifiedPct, 10);
+
+    // Checkpoint hash validation
+    const text = 'Quantum bits can exist in superposition.';
+    await run1Attempt2.saveCheckpoint('generateVoiceover', 'vo-0', {
+        url: 'https://cdn/vo-0.wav',
+        provider: 'gemini',
+        textHash: hashText(text),
+    });
+    const cp = await run1Attempt2.getCheckpoint('generateVoiceover', 'vo-0');
+    assert.strictEqual(cp?.textHash, hashText(text));
+    assert.notStrictEqual(cp?.textHash, hashText('Edited narration text'), 'Changed narration must invalidate checkpoint match');
+}
+
+async function testErrorClassificationAndIndeterminate() {
+    console.log('🧪 Test 6: Error classification & unpredictable stage behavior...');
+    assert.strictEqual(classifyPipelineError(new Error('HTTP 429 Resource Exhausted')).retryable, true);
+    assert.strictEqual(classifyPipelineError(new Error('ETIMEDOUT socket hang up')).retryable, true);
+    assert.strictEqual(classifyPipelineError(new Error('Missing required: SCRIPT_DATA env var')).retryable, false);
+    assert.strictEqual(classifyPipelineError({ status: 401, message: 'Unauthorized' }).retryable, false);
+
+    const now = Date.now();
+    const beat = new Date(now).toISOString();
+    const unpred = computePipelineProgress({
+        runId: 'r-unpred',
+        attempt: 1,
+        videoId: 'v-unpred',
+        videoTitle: 'Unpredictable Test',
+        overallStatusRaw: 'running',
+        stageRecords: {
+            populateIdeas: { stageId: 'populateIdeas', runId: 'r-unpred', attempt: 1, seq: 1, status: 'running', measurability: 'unpredictable', verifiedPct: 0, activeUnitBasePct: 0, activeUnitSpanPct: 100, phaseStartedAt: beat, expectedPhaseDurationMs: 10_000, completedUnits: 0, totalUnits: 1, currentActivity: 'Checking queue...', heartbeatAt: beat, staleAfterMs: 90_000, updatedAt: beat },
+        },
+        nowMs: now + 5000,
+    });
+    assert.strictEqual(unpred.stages.populateIdeas.estimatedPct, 0, 'Unpredictable stage must not invent percentage estimates');
+}
+
+async function main() {
+    await testBoundedEstimateAndStaleFreeze();
+    await testHistoricalDurationRecalibration();
+    await testPrefixLockedMonotonicWeights();
+    await testDependencyBlockingAndNonBlockingThumbnail();
+    await testAtomicGuardsAndCheckpoints();
+    await testErrorClassificationAndIndeterminate();
+    console.log('\n🎉 ALL PIPELINE PROGRESS ENGINE & RELIABILITY TESTS PASSED!');
+}
+
+main().catch((err) => {
+    console.error('❌ Test failed:', err);
+    process.exit(1);
+});

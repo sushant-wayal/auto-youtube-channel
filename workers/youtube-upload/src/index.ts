@@ -1,9 +1,10 @@
-import { YouTubeService } from './services/youtube-service';
+import { YouTubeService, YouTubeUploadProgressEvent } from './services/youtube-service';
 import { validateConfig } from '../../../shared/config';
 import { generateTimestamps, canGenerateTimestamps } from './utils/timestamp-generator';
 import { formatYouTubeTitle, YOUTUBE_MAX_TITLE_LENGTH } from './utils/title-formatter';
 
 export { formatYouTubeTitle, YOUTUBE_MAX_TITLE_LENGTH };
+export type { YouTubeUploadProgressEvent };
 
 /**
  * Pure function: uploads a video to YouTube and returns the YouTube videoId
@@ -43,6 +44,11 @@ export async function uploadToYouTube({
     outroDuration = 8,
     outroTitle = 'Outro',
     seriesTitle,
+    existingYoutubeId,
+    thumbnailAlreadySet,
+    playlistAlreadyAdded,
+    onYoutubeIdCreated,
+    onProgress,
 }: {
     videoUrl: string;
     isShort?: boolean;
@@ -61,6 +67,11 @@ export async function uploadToYouTube({
     outroDuration?: number;  // Outro duration (default: 8)
     outroTitle?: string;  // Title for outro chapter
     seriesTitle?: string;  // Series title for playlist generation
+    existingYoutubeId?: string;
+    thumbnailAlreadySet?: boolean;
+    playlistAlreadyAdded?: boolean;
+    onYoutubeIdCreated?: (youtubeId: string) => void | Promise<void>;
+    onProgress?: (event: YouTubeUploadProgressEvent) => void | Promise<void>;
 }): Promise<{ videoId: string }> {
     validateConfig(['youtube']);
 
@@ -105,6 +116,11 @@ export async function uploadToYouTube({
         privacyStatus,
         scheduledPublishTime,
         seriesTitle,
+        existingYoutubeId,
+        thumbnailAlreadySet,
+        playlistAlreadyAdded,
+        onYoutubeIdCreated,
+        onProgress,
     });
     return { videoId: uploadedVideoId };
 }

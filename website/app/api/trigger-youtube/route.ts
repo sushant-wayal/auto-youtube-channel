@@ -37,7 +37,7 @@ async function dispatchWorkflow(videoIdea?: string) {
         throw new Error(`GitHub API error (${response.status}): ${errorText}`);
     }
 
-    // Update Redis immediately so Jarvis and Dashboard show running state right away
+    // Update legacy overall banner immediately without clobbering any active run-scoped keys
     if (process.env.REDIS_URL) {
         try {
             const redis = new Redis(process.env.REDIS_URL);

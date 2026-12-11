@@ -33,6 +33,16 @@ function getPublishTimeFromISTTime(timeIST: string, dayOffset: number = 0): stri
   return utcPublishTime.toISOString();
 }
 
+export interface YouTubeUploadProgressEvent {
+  phase: 'download_assets' | 'playlist_prep' | 'yt_upload' | 'set_thumbnail' | 'playlist_add' | 'complete';
+  verifiedPct: number;
+  uploadedBytes?: number;
+  totalBytes?: number;
+  youtubeId?: string;
+  thumbnailAttached?: boolean;
+  activity: string;
+}
+
 type UploadCommonArgs = {
   videoUrl: string;          // Cloudinary video URL
   isShort?: boolean;        // Whether the video is a YouTube Short
@@ -43,6 +53,11 @@ type UploadCommonArgs = {
   privacyStatus?: "public" | "unlisted" | "private";
   scheduledPublishTime?: string; // ISO 8601 timestamp for scheduled publishing
   seriesTitle?: string;
+  existingYoutubeId?: string; // Checkpoint from an earlier attempt (Decision 4)
+  thumbnailAlreadySet?: boolean;
+  playlistAlreadyAdded?: boolean;
+  onYoutubeIdCreated?: (youtubeId: string) => void | Promise<void>;
+  onProgress?: (event: YouTubeUploadProgressEvent) => void | Promise<void>;
 };
 
 export class YouTubeService {
@@ -76,7 +91,12 @@ export class YouTubeService {
     thumbnailUrl,
     privacyStatus = "public",
     scheduledPublishTime,
-    seriesTitle
+    seriesTitle,
+    existingYoutubeId,
+    thumbnailAlreadySet,
+    playlistAlreadyAdded,
+    onYoutubeIdCreated,
+    onProgress,
   }: { jobId: string } & UploadCommonArgs): Promise<string> {
 
     const tmpDir = path.join(os.tmpdir(), 'youtube');
@@ -88,12 +108,24 @@ export class YouTubeService {
       : null;
 
     try {
-      /* 1️⃣ Download video */
-      console.error(`📥 Downloading video from Cloudinary...`);
-      await this.downloadFile(videoUrl, videoPath);
-      console.error(`✅ Video downloaded successfully`);
+      /* 1️⃣ Download video (skip if resuming from existingYoutubeId checkpoint) */
+      if (!existingYoutubeId) {
+        await onProgress?.({
+          phase: 'download_assets',
+          verifiedPct: 2,
+          activity: 'Downloading video from Cloudinary for YouTube upload...',
+        });
+        console.error(`📥 Downloading video from Cloudinary...`);
+        await this.downloadFile(videoUrl, videoPath);
+        console.error(`✅ Video downloaded successfully`);
+      }
 
-      if (thumbnailUrl && thumbnailPath) {
+      if (thumbnailUrl && thumbnailPath && !thumbnailAlreadySet) {
+        await onProgress?.({
+          phase: 'download_assets',
+          verifiedPct: existingYoutubeId ? 10 : 12,
+          activity: 'Downloading thumbnail for YouTube attachment...',
+        });
         console.error(`📥 Downloading thumbnail from Cloudinary...`);
         await this.downloadFile(thumbnailUrl, thumbnailPath);
         console.error(`✅ Thumbnail downloaded successfully`);
@@ -116,7 +148,12 @@ export class YouTubeService {
       // Playlist logic
       let finalDescription = description;
       let targetPlaylistId: string | null = null;
-      if (seriesTitle) {
+      if (seriesTitle && !playlistAlreadyAdded) {
+        await onProgress?.({
+          phase: 'playlist_prep',
+          verifiedPct: 16,
+          activity: `Resolving YouTube playlist for "${seriesTitle}"...`,
+        });
         console.error(`📺 Series detected: ${seriesTitle}. Managing playlist...`);
         try {
           targetPlaylistId = await this.getOrCreatePlaylist(seriesTitle, finalPrivacyStatus);
@@ -128,24 +165,67 @@ export class YouTubeService {
         }
       }
 
-      console.error("🚀 Starting YouTube upload...");
-
-      /* 2️⃣ Upload video to YouTube */
-      const videoId = await this.uploadVideoToYouTube(
-        videoPath,
-        isShort ?? false,
-        title,
-        finalDescription,
-        tags,
-        finalPrivacyStatus,
-        finalScheduledTime
-      );
-
-      console.error(`✅ Video uploaded successfully! Video ID: ${videoId}`);
-      console.error(`🔗 YouTube URL: https://youtube.com/watch?v=${videoId}`);
+      /* 2️⃣ Upload video to YouTube (or reuse checkpointed youtubeId) */
+      let videoId: string;
+      if (existingYoutubeId) {
+        videoId = existingYoutubeId;
+        console.error(`♻️ Reusing checkpointed YouTube Video ID: ${videoId} (skipping duplicate upload)`);
+        await onProgress?.({
+          phase: 'yt_upload',
+          verifiedPct: 85,
+          youtubeId: videoId,
+          activity: `Restored YouTube video ${videoId} from checkpoint`,
+        });
+      } else {
+        console.error("🚀 Starting YouTube upload...");
+        const totalBytes = (await fs.promises.stat(videoPath)).size;
+        await onProgress?.({
+          phase: 'yt_upload',
+          verifiedPct: 20,
+          uploadedBytes: 0,
+          totalBytes,
+          activity: `Uploading ${(totalBytes / (1024 * 1024)).toFixed(1)} MB to YouTube...`,
+        });
+        videoId = await this.uploadVideoToYouTube(
+          videoPath,
+          isShort ?? false,
+          title,
+          finalDescription,
+          tags,
+          finalPrivacyStatus,
+          finalScheduledTime,
+          (uploadedBytes, bytesTotal) => {
+            const ratio = bytesTotal > 0 ? Math.min(1, uploadedBytes / bytesTotal) : 0;
+            void onProgress?.({
+              phase: 'yt_upload',
+              verifiedPct: 20 + ratio * 65,
+              uploadedBytes,
+              totalBytes: bytesTotal,
+              activity: `Uploading to YouTube (${Math.round(ratio * 100)}%)...`,
+            });
+          }
+        );
+        console.error(`✅ Video uploaded successfully! Video ID: ${videoId}`);
+        console.error(`🔗 YouTube URL: https://youtube.com/watch?v=${videoId}`);
+        await onYoutubeIdCreated?.(videoId);
+        await onProgress?.({
+          phase: 'yt_upload',
+          verifiedPct: 85,
+          uploadedBytes: totalBytes,
+          totalBytes,
+          youtubeId: videoId,
+          activity: `Uploaded video ${videoId} to YouTube`,
+        });
+      }
 
       /* 3️⃣ Upload thumbnail (optional) */
-      if (!isShort && thumbnailUrl && thumbnailPath) {
+      if (!isShort && thumbnailUrl && thumbnailPath && !thumbnailAlreadySet) {
+        await onProgress?.({
+          phase: 'set_thumbnail',
+          verifiedPct: 88,
+          youtubeId: videoId,
+          activity: 'Attaching custom thumbnail on YouTube...',
+        });
         console.error("🖼️  Uploading custom thumbnail to YouTube...");
 
         await this.youtube.thumbnails.set({
@@ -156,11 +236,24 @@ export class YouTubeService {
         });
 
         console.error(`✅ Thumbnail uploaded successfully`);
+        await onProgress?.({
+          phase: 'set_thumbnail',
+          verifiedPct: 94,
+          youtubeId: videoId,
+          thumbnailAttached: true,
+          activity: 'Thumbnail attached on YouTube',
+        });
       }
 
       /* 4️⃣ Add to Playlist (if applicable) */
-      if (targetPlaylistId) {
+      if (targetPlaylistId && !playlistAlreadyAdded) {
         try {
+          await onProgress?.({
+            phase: 'playlist_add',
+            verifiedPct: 96,
+            youtubeId: videoId,
+            activity: 'Adding video to series playlist...',
+          });
           console.error(`📺 Adding video to playlist...`);
           await this.addToPlaylist(videoId, targetPlaylistId);
           console.error(`✅ Video added to playlist successfully`);
@@ -168,6 +261,13 @@ export class YouTubeService {
           console.error(`⚠️ Failed to add video to playlist:`, err);
         }
       }
+
+      await onProgress?.({
+        phase: 'complete',
+        verifiedPct: 100,
+        youtubeId: videoId,
+        activity: `YouTube upload complete (${videoId})`,
+      });
 
       return videoId;
     } finally {
@@ -250,7 +350,8 @@ export class YouTubeService {
     description: string,
     tags: string[],
     privacyStatus: string,
-    scheduledPublishTime?: string
+    scheduledPublishTime?: string,
+    onUploadBytes?: (uploadedBytes: number, totalBytes: number) => void
   ): Promise<string> {
     const safeTitle = formatYouTubeTitle(title, 100);
     if (title && title.length > 100) {
@@ -291,6 +392,16 @@ export class YouTubeService {
     }
 
     console.error(`📤 Uploading video to YouTube API...`);
+    const totalBytes = (await fs.promises.stat(videoPath)).size;
+    const readStream = fs.createReadStream(videoPath);
+    let uploadedBytes = 0;
+    if (onUploadBytes) {
+      readStream.on('data', (chunk: string | Buffer) => {
+        uploadedBytes += typeof chunk === 'string' ? Buffer.byteLength(chunk) : chunk.length;
+        onUploadBytes(Math.min(uploadedBytes, totalBytes), totalBytes);
+      });
+    }
+
     const response = await this.youtube.videos.insert({
       part: ["snippet", "status"],
       requestBody: {
@@ -298,7 +409,7 @@ export class YouTubeService {
         status,
       },
       media: {
-        body: fs.createReadStream(videoPath),
+        body: readStream,
       },
     });
 

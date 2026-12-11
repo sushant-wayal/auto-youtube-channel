@@ -1,8 +1,14 @@
 import { NextRequest, NextResponse } from 'next/server';
 import Redis from 'ioredis';
 import { deduplicateShorts, resolveShortsState } from '@/lib/shorts-status';
+import {
+    computePipelineProgress,
+    RawShortProgressRecord,
+    RawStageProgressRecord,
+    StageId,
+} from '@/lib/pipeline-progress';
 
-// Never cache this route — mobile app needs fresh data on every poll
+// Never cache this route — dashboard and mobile app need fresh data on every poll
 export const dynamic = 'force-dynamic';
 
 const PIPELINE_STATUS_KEY = 'pipeline:latest-status';
@@ -10,8 +16,6 @@ const PUSH_TOKEN_KEY = 'push:token';
 const LONG_FORM_TIME_KEY = 'longform:publish-time';
 const EXPO_PUSH_API = 'https://exp.host/--/api/v2/push/send';
 
-// The secret token GitHub Actions must pass in the Authorization header
-// Set PIPELINE_WEBHOOK_SECRET in Vercel env vars
 const WEBHOOK_SECRET = process.env.PIPELINE_WEBHOOK_SECRET;
 
 function getRedisClient() {
@@ -86,9 +90,24 @@ async function sendPushNotification(
     return result;
 }
 
+function safeJsonParse<T>(raw: string | undefined | null): T | null {
+    if (!raw) return null;
+    try {
+        return JSON.parse(raw) as T;
+    } catch {
+        return null;
+    }
+}
+
+function orderedHashUrls(urlMap: Record<string, string>): string[] {
+    return Object.entries(urlMap)
+        .sort((a, b) => Number(a[0]) - Number(b[0]))
+        .map(([, url]) => url)
+        .filter(Boolean);
+}
+
 // POST /api/pipeline-status  — called by GitHub Actions pipeline-summary job
 export async function POST(req: NextRequest) {
-    // Authenticate with shared secret
     const authHeader = req.headers.get('authorization');
     if (!WEBHOOK_SECRET || authHeader !== `Bearer ${WEBHOOK_SECRET}`) {
         return NextResponse.json({ ok: false, error: 'Unauthorized' }, { status: 401 });
@@ -107,6 +126,7 @@ export async function POST(req: NextRequest) {
             description,
             scriptData,
             runId,
+            attempt,
             jobs,
         }: {
             overallStatus: 'success' | 'failure';
@@ -118,6 +138,7 @@ export async function POST(req: NextRequest) {
             description?: string;
             scriptData?: any;
             runId?: string | number;
+            attempt?: number;
             jobs?: Record<string, string>;
         } = body;
 
@@ -126,15 +147,19 @@ export async function POST(req: NextRequest) {
         }
 
         redis = getRedisClient();
+        const runIdStr = runId ? String(runId) : '';
+        const activeRunId = await redis.get('pipeline:active_run_id');
+        const isCurrentActiveRun = !activeRunId || !runIdStr || activeRunId === runIdStr;
 
-        // Determine effective videoId and title, falling back gracefully if script generation failed
+        const runMetaMap = runIdStr ? await redis.hgetall(`pipeline:run:${runIdStr}:meta`) : {};
+
         let effectiveVideoId = (videoId && videoId.trim()) || '';
         if (!effectiveVideoId) {
-            const savedVideoId = await redis.hget('pipeline:status:metadata', 'videoId');
-            if (savedVideoId && savedVideoId !== 'generating...') {
+            const savedVideoId = runMetaMap.videoId || (await redis.hget('pipeline:status:metadata', 'videoId'));
+            if (savedVideoId && savedVideoId !== 'generating...' && savedVideoId !== 'pending...') {
                 effectiveVideoId = savedVideoId;
-            } else if (runId) {
-                effectiveVideoId = `run-${runId}`;
+            } else if (runIdStr) {
+                effectiveVideoId = `run-${runIdStr}`;
             } else {
                 effectiveVideoId = `run-${Date.now()}`;
             }
@@ -142,17 +167,16 @@ export async function POST(req: NextRequest) {
 
         let effectiveVideoTitle = (videoTitle && videoTitle.trim()) || '';
         if (!effectiveVideoTitle) {
-            const savedTitle = await redis.hget('pipeline:status:metadata', 'videoTitle');
+            const savedTitle = runMetaMap.videoTitle || (await redis.hget('pipeline:status:metadata', 'videoTitle'));
             if (savedTitle && savedTitle !== 'Daily Video Pipeline') {
                 effectiveVideoTitle = savedTitle;
-            } else if (runId) {
-                effectiveVideoTitle = `Pipeline Run #${runId}`;
+            } else if (runIdStr) {
+                effectiveVideoTitle = `Pipeline Run #${runIdStr}`;
             } else {
                 effectiveVideoTitle = effectiveVideoId;
             }
         }
 
-        // Infer error summary if pipeline failed and errorSummary wasn't explicitly provided
         let resolvedErrorSummary = body.errorSummary || null;
         if (!resolvedErrorSummary && overallStatus === 'failure' && jobs) {
             const failedJob = Object.entries(jobs).find(([_, st]) => st === 'failure');
@@ -172,39 +196,100 @@ export async function POST(req: NextRequest) {
             }
         }
 
-        // Persist final overall status (handled by Redis status tracking)
-        await redis.set('pipeline:status:overall', overallStatus, 'EX', 60 * 60 * 24 * 7);
-
-        // Persist metadata including runId
+        const nowIso = new Date().toISOString();
         const metaFields: Record<string, string> = {
             videoId: effectiveVideoId,
             videoTitle: effectiveVideoTitle,
-            ranAt: new Date().toISOString(),
+            overallStatus,
+            ranAt: runMetaMap.ranAt || nowIso,
+            updatedAt: nowIso,
+            completedAt: nowIso,
         };
         if (youtubeId) metaFields.youtubeId = youtubeId;
         if (videoUrl) metaFields.videoUrl = videoUrl;
         if (thumbnailUrl) metaFields.thumbnailUrl = thumbnailUrl;
         if (description) metaFields.description = description;
-        if (runId) metaFields.runId = String(runId);
+        if (runIdStr) metaFields.runId = runIdStr;
+        if (attempt) metaFields.attempt = String(attempt);
         if (scriptData) metaFields.scriptData = typeof scriptData === 'string' ? scriptData : JSON.stringify(scriptData);
         if (resolvedErrorSummary) metaFields.errorSummary = resolvedErrorSummary;
 
-        for (const [k, v] of Object.entries(metaFields)) {
-            await redis.hset('pipeline:status:metadata', k, v);
-        }
-        await redis.expire('pipeline:status:metadata', 60 * 60 * 24 * 7);
+        // Always persist run-scoped metadata and reconcile terminal stage statuses
+        if (runIdStr) {
+            await redis.hset(`pipeline:run:${runIdStr}:meta`, metaFields);
+            await redis.expire(`pipeline:run:${runIdStr}:meta`, 60 * 60 * 24 * 7);
 
-        // Persist final job statuses from the pipeline summary
-        if (jobs) {
-            for (const [jobName, jobStatus] of Object.entries(jobs)) {
-                if (jobStatus) {
-                    await redis.hset('pipeline:status:jobs', jobName, jobStatus);
+            if (jobs) {
+                const existingStages = await redis.hgetall(`pipeline:run:${runIdStr}:stages`);
+                for (const [jobName, jobStatus] of Object.entries(jobs)) {
+                    if (!jobStatus) continue;
+                    const existing = safeJsonParse<RawStageProgressRecord>(existingStages[jobName]);
+                    const mappedStatus =
+                        jobStatus === 'success' ? 'success' :
+                            jobStatus === 'failure' ? 'failure' :
+                                jobStatus === 'skipped' ? 'skipped' :
+                                    jobStatus === 'cancelled' ? 'cancelled' : null;
+                    if (!mappedStatus) continue;
+                    if (!existing || existing.status === 'running' || existing.status === 'retrying' || existing.status === 'pending') {
+                        const reconciled: RawStageProgressRecord = {
+                            stageId: jobName as StageId,
+                            runId: runIdStr,
+                            attempt: attempt || existing?.attempt || 1,
+                            seq: Math.max(Date.now(), (existing?.seq ?? 0) + 1),
+                            status: mappedStatus,
+                            measurability: existing?.measurability ?? 'partial',
+                            verifiedPct: mappedStatus === 'success' ? 100 : (existing?.verifiedPct ?? 0),
+                            completedUnits: mappedStatus === 'success' ? Math.max(1, existing?.totalUnits ?? 1) : (existing?.completedUnits ?? 0),
+                            totalUnits: Math.max(1, existing?.totalUnits ?? 1),
+                            currentPhase: mappedStatus,
+                            currentActivity:
+                                mappedStatus === 'success'
+                                    ? existing?.currentActivity || 'Completed'
+                                    : mappedStatus === 'cancelled'
+                                        ? 'Workflow job cancelled'
+                                        : mappedStatus === 'skipped'
+                                            ? 'Skipped'
+                                            : existing?.error?.message || existing?.currentActivity || 'Job failed',
+                            heartbeatAt: nowIso,
+                            staleAfterMs: existing?.staleAfterMs ?? 90_000,
+                            startedAt: existing?.startedAt,
+                            completedAt: nowIso,
+                            updatedAt: nowIso,
+                            units: existing?.units,
+                            substeps: existing?.substeps,
+                            provider: existing?.provider,
+                            fallbackUsed: existing?.fallbackUsed,
+                            restoredFromCheckpointCount: existing?.restoredFromCheckpointCount,
+                            error: existing?.error || (mappedStatus === 'failure' ? {
+                                message: resolvedErrorSummary || `${jobName} failed`,
+                                retryable: false,
+                                attempt: attempt || 1,
+                            } : undefined),
+                        };
+                        await redis.hset(`pipeline:run:${runIdStr}:stages`, jobName, JSON.stringify(reconciled));
+                    }
                 }
+                await redis.expire(`pipeline:run:${runIdStr}:stages`, 60 * 60 * 24 * 7);
             }
-            await redis.expire('pipeline:status:jobs', 60 * 60 * 24 * 7);
         }
 
-        // Archive to historical runs list for Jarvis and analytics (keep latest 50 runs)
+        // Only update legacy global keys if this webhook belongs to the active run
+        if (isCurrentActiveRun) {
+            await redis.set('pipeline:status:overall', overallStatus, 'EX', 60 * 60 * 24 * 7);
+            await redis.hset('pipeline:status:metadata', metaFields);
+            await redis.expire('pipeline:status:metadata', 60 * 60 * 24 * 7);
+
+            if (jobs) {
+                for (const [jobName, jobStatus] of Object.entries(jobs)) {
+                    if (jobStatus) {
+                        await redis.hset('pipeline:status:jobs', jobName, jobStatus);
+                    }
+                }
+                await redis.expire('pipeline:status:jobs', 60 * 60 * 24 * 7);
+            }
+        }
+
+        // Upsert to historical runs list by runId (prevents duplicate entries on reruns)
         try {
             const historyEntry = {
                 videoId: effectiveVideoId,
@@ -214,27 +299,34 @@ export async function POST(req: NextRequest) {
                 videoUrl: videoUrl || null,
                 thumbnailUrl: thumbnailUrl || null,
                 ranAt: metaFields.ranAt,
-                runId: runId ? String(runId) : null,
+                completedAt: nowIso,
+                runId: runIdStr || null,
                 jobs: jobs || {},
                 errorSummary: resolvedErrorSummary,
             };
-            await redis.lpush('pipeline:history', JSON.stringify(historyEntry));
-            await redis.ltrim('pipeline:history', 0, 49);
+            const existingHist = await redis.lrange('pipeline:history', 0, 49);
+            const filtered = runIdStr
+                ? existingHist.filter(raw => {
+                    const parsed = safeJsonParse<{ runId?: string | number }>(raw);
+                    return String(parsed?.runId || '') !== runIdStr;
+                })
+                : existingHist;
+            await redis.del('pipeline:history');
+            await redis.rpush('pipeline:history', JSON.stringify(historyEntry), ...filtered.slice(0, 49));
         } catch (histErr: any) {
             console.error('[pipeline-status] Failed to archive run to history:', histErr.message);
         }
 
-        // Send push notification if a mobile token is registered
-        const pushToken = await redis.get(PUSH_TOKEN_KEY);
-        if (pushToken) {
-            try {
-                const scheduledTime = await redis.get(LONG_FORM_TIME_KEY); // e.g. "20:00"
-                await sendPushNotification(pushToken, overallStatus, effectiveVideoId, effectiveVideoTitle, scheduledTime, youtubeId, resolvedErrorSummary);
-            } catch (pushErr: any) {
-                console.error('[pipeline-status] Push notification error:', pushErr.message);
+        if (isCurrentActiveRun) {
+            const pushToken = await redis.get(PUSH_TOKEN_KEY);
+            if (pushToken) {
+                try {
+                    const scheduledTime = await redis.get(LONG_FORM_TIME_KEY);
+                    await sendPushNotification(pushToken, overallStatus, effectiveVideoId, effectiveVideoTitle, scheduledTime, youtubeId, resolvedErrorSummary);
+                } catch (pushErr: any) {
+                    console.error('[pipeline-status] Push notification error:', pushErr.message);
+                }
             }
-        } else {
-            console.log('[pipeline-status] No push token registered, skipping notification');
         }
 
         return NextResponse.json({ ok: true });
@@ -248,16 +340,31 @@ export async function POST(req: NextRequest) {
 
 const NO_STORE_HEADERS = { 'Cache-Control': 'no-store' };
 
-// GET /api/pipeline-status  — polled by the dashboard and mobile app
-export async function GET() {
+// GET /api/pipeline-status  — polled by the dashboard and mobile app (optional ?runId=...)
+export async function GET(req?: NextRequest) {
     let redis: Redis | null = null;
     try {
         redis = getRedisClient();
-        
-        const overall = await redis.get('pipeline:status:overall');
-        
-        // If the new keys don't exist, check fallback for older runs
-        if (!overall) {
+
+        let requestedRunId: string | null = null;
+        if (req?.url) {
+            try {
+                requestedRunId = new URL(req.url).searchParams.get('runId');
+            } catch {
+                requestedRunId = null;
+            }
+        }
+
+        const [overall, activeRunId] = await Promise.all([
+            redis.get('pipeline:status:overall'),
+            redis.get('pipeline:active_run_id'),
+        ]);
+
+        const targetRunId = requestedRunId || activeRunId;
+        const runMeta = targetRunId ? await redis.hgetall(`pipeline:run:${targetRunId}:meta`) : {};
+        const hasRunMeta = Boolean(runMeta && Object.keys(runMeta).length > 0);
+
+        if (!overall && !hasRunMeta) {
             const raw = await redis.get(PIPELINE_STATUS_KEY);
             if (!raw) {
                 return NextResponse.json({ ok: true, status: null }, { headers: NO_STORE_HEADERS });
@@ -272,33 +379,71 @@ export async function GET() {
             return NextResponse.json({ ok: true, status: parsed }, { headers: NO_STORE_HEADERS });
         }
 
-        const metadata = await redis.hgetall('pipeline:status:metadata');
-        const jobs = await redis.hgetall('pipeline:status:jobs');
-        const rawSceneUrls = await redis.lrange('pipeline:status:sceneUrls', 0, -1);
-        const rawVoiceoverUrls = await redis.lrange('pipeline:status:voiceoverUrls', 0, -1);
+        const [
+            legacyMetadata,
+            jobs,
+            rawSceneUrls,
+            rawVoiceoverUrls,
+            runStagesRaw,
+            runShortsRaw,
+            runSceneUrlsMap,
+            runVoUrlsMap,
+        ] = await Promise.all([
+            redis.hgetall('pipeline:status:metadata'),
+            redis.hgetall('pipeline:status:jobs'),
+            redis.lrange('pipeline:status:sceneUrls', 0, -1),
+            redis.lrange('pipeline:status:voiceoverUrls', 0, -1),
+            targetRunId ? redis.hgetall(`pipeline:run:${targetRunId}:stages`) : Promise.resolve({} as Record<string, string>),
+            targetRunId ? redis.hgetall(`pipeline:run:${targetRunId}:shorts`) : Promise.resolve({} as Record<string, string>),
+            targetRunId ? redis.hgetall(`pipeline:run:${targetRunId}:scene_urls`) : Promise.resolve({} as Record<string, string>),
+            targetRunId ? redis.hgetall(`pipeline:run:${targetRunId}:voiceover_urls`) : Promise.resolve({} as Record<string, string>),
+        ]);
 
-        // Filter out stale media URLs from previous pipeline runs
-        let sceneUrls = rawSceneUrls || [];
-        if (metadata.videoId && sceneUrls.length > 0) {
-            const matchingScenes = sceneUrls.filter(u => u.includes(metadata.videoId));
-            if (matchingScenes.length > 0) {
-                sceneUrls = matchingScenes;
-            } else if (jobs.renderScenes === 'running' || jobs.renderScenes === 'pending') {
-                sceneUrls = [];
-                redis.del('pipeline:status:sceneUrls').catch(() => {});
+        // Merge run-scoped metadata on top of legacy metadata
+        const metadata: Record<string, string> = {
+            ...(legacyMetadata || {}),
+            ...(hasRunMeta ? runMeta : {}),
+        };
+        const effectiveRunId = targetRunId || metadata.runId || 'latest';
+        const effectiveAttempt = parseInt(metadata.attempt || '1', 10) || 1;
+        const effectiveOverallRaw = runMeta.overallStatus || overall || 'running';
+
+        // Parse run-scoped stage progress records
+        const stageRecords: Partial<Record<StageId, RawStageProgressRecord>> = {};
+        for (const [k, raw] of Object.entries(runStagesRaw || {})) {
+            const parsed = safeJsonParse<RawStageProgressRecord>(raw);
+            if (parsed) stageRecords[k as StageId] = parsed;
+        }
+
+        // Resolve scene & voiceover URLs (prefer run-scoped ordered hashes)
+        let sceneUrls = orderedHashUrls(runSceneUrlsMap || {});
+        if (sceneUrls.length === 0) {
+            sceneUrls = rawSceneUrls || [];
+            if (metadata.videoId && sceneUrls.length > 0) {
+                const matchingScenes = sceneUrls.filter(u => u.includes(metadata.videoId));
+                if (matchingScenes.length > 0) {
+                    sceneUrls = matchingScenes;
+                } else if (jobs.renderScenes === 'running' || jobs.renderScenes === 'pending') {
+                    sceneUrls = [];
+                    redis.del('pipeline:status:sceneUrls').catch(() => {});
+                }
             }
         }
 
-        let voiceoverUrls = rawVoiceoverUrls || [];
-        if (metadata.videoId && voiceoverUrls.length > 0) {
-            const matchingVo = voiceoverUrls.filter(u => u.includes(metadata.videoId));
-            if (matchingVo.length > 0) {
-                voiceoverUrls = matchingVo;
-            } else if (jobs.generateVoiceover === 'running' || jobs.generateVoiceover === 'pending') {
-                voiceoverUrls = [];
-                redis.del('pipeline:status:voiceoverUrls').catch(() => {});
+        let voiceoverUrls = orderedHashUrls(runVoUrlsMap || {});
+        if (voiceoverUrls.length === 0) {
+            voiceoverUrls = rawVoiceoverUrls || [];
+            if (metadata.videoId && voiceoverUrls.length > 0) {
+                const matchingVo = voiceoverUrls.filter(u => u.includes(metadata.videoId));
+                if (matchingVo.length > 0) {
+                    voiceoverUrls = matchingVo;
+                } else if (jobs.generateVoiceover === 'running' || jobs.generateVoiceover === 'pending') {
+                    voiceoverUrls = [];
+                    redis.del('pipeline:status:voiceoverUrls').catch(() => {});
+                }
             }
         }
+
         const ideasAdded = await redis.lrange('pipeline:status:ideasAdded', 0, -1);
         const queuedIdeasRaw = await redis.lrange('video:ideas', 0, -1);
         const queuedIdeas = queuedIdeasRaw.map(raw => {
@@ -319,32 +464,23 @@ export async function GET() {
                 };
             }
         });
-        
-        const shortsRaw = await redis.lrange(`pipeline:shorts:${metadata.videoId}`, 0, -1);
-        const parsedShorts = shortsRaw.map(s => {
-            try { return JSON.parse(s); } catch { return null; }
-        }).filter(Boolean);
 
-        // Deduplicate shorts by shortIndex so reruns update existing entries rather than creating duplicates.
-        const { shorts, shortsByIndex } = deduplicateShorts(parsedShorts);
+        // Parse shorts from run-scoped hash + legacy list
+        const shortsRaw = metadata.videoId ? await redis.lrange(`pipeline:shorts:${metadata.videoId}`, 0, -1) : [];
+        const legacyShorts = shortsRaw.map(s => safeJsonParse<any>(s)).filter(Boolean);
+        const runShorts = Object.values(runShortsRaw || {})
+            .map(s => safeJsonParse<RawShortProgressRecord>(s))
+            .filter((s): s is RawShortProgressRecord => Boolean(s));
 
-        // Self-heal Redis list if legacy duplicate entries were present
-        if (shortsRaw.length > shorts.length && metadata.videoId) {
-            (async () => {
-                try {
-                    await redis?.del(`pipeline:shorts:${metadata.videoId}`);
-                    const strings = shorts.map(s => JSON.stringify(s));
-                    if (strings.length > 0 && redis) {
-                        await redis.rpush(`pipeline:shorts:${metadata.videoId}`, ...strings);
-                        await redis.expire(`pipeline:shorts:${metadata.videoId}`, 60 * 60 * 24 * 7);
-                    }
-                } catch (cleanupErr) {
-                    console.error('[pipeline-status] Error cleaning duplicate shorts in Redis:', cleanupErr);
-                }
-            })().catch(() => {});
+        // Merge run-scoped progress into legacy shorts so both telemetry & final fields are present
+        const combinedShortsInput: any[] = [...legacyShorts, ...runShorts];
+        const { shorts, shortsByIndex } = deduplicateShorts(combinedShortsInput);
+        const runShortsByIndex = new Map<number, RawShortProgressRecord>();
+        for (const rs of runShorts) {
+            runShortsByIndex.set(rs.shortIndex, rs);
         }
 
-        let parsedScriptData = null;
+        let parsedScriptData: any = null;
         let sceneNarrations: string[] = [];
         let shortHooks: string[] = [];
         let shortCaptions: string[] = [];
@@ -368,16 +504,24 @@ export async function GET() {
             }
         }
 
-        const expectedShortsCount = shortHooks.length || (parsedScriptData?.script?.shorts || parsedScriptData?.shorts)?.length || 0;
+        const expectedScenesCount =
+            parseInt(metadata.expectedScenes || '0', 10) ||
+            sceneNarrations.length ||
+            0;
+        const expectedShortsCount =
+            parseInt(metadata.expectedShorts || '0', 10) ||
+            shortHooks.length ||
+            (parsedScriptData?.script?.shorts || parsedScriptData?.shorts)?.length ||
+            0;
 
         const {
             computedShortsProcessing,
             shouldPersistJobStatus,
             enhancedShorts,
         } = resolveShortsState({
-            rawJobStatus: jobs.shortsProcessing ?? null,
-            overallStatus: overall,
-            generateScriptStatus: jobs.generateScript ?? null,
+            rawJobStatus: stageRecords.shortsProcessing?.status ?? jobs.shortsProcessing ?? null,
+            overallStatus: effectiveOverallRaw,
+            generateScriptStatus: stageRecords.generateScript?.status ?? jobs.generateScript ?? null,
             hasScriptData: Boolean(metadata.scriptData),
             ranAt: metadata.ranAt ?? null,
             videoId: metadata.videoId ?? null,
@@ -393,15 +537,53 @@ export async function GET() {
             redis.hset('pipeline:status:jobs', 'shortsProcessing', computedShortsProcessing).catch(() => {});
         }
 
+        // Merge rich run-scoped short telemetry back onto enhancedShorts
+        const mergedEnhancedShorts = enhancedShorts.map(s => {
+            const idx = s.shortIndex ?? 0;
+            const rich = runShortsByIndex.get(idx);
+            if (!rich) return s;
+            return {
+                ...s,
+                ...rich,
+                shortIndex: idx,
+                hook: s.hook || rich.hook,
+                caption: s.caption || rich.caption,
+                youtubeId: s.youtubeId || rich.youtubeId || '',
+                videoUrl: s.videoUrl || rich.videoUrl || '',
+                status: (s.youtubeId || s.videoUrl) && rich.status !== 'failure' ? 'success' : (rich.status || s.status),
+            };
+        });
+
         const effectiveJobs = {
             ...jobs,
             shortsProcessing: computedShortsProcessing ?? jobs.shortsProcessing,
         };
-        const isAnyJobRunning = Object.values(effectiveJobs).some(j => j === 'running');
-        let computedOverall = overall;
+        const isAnyJobRunning =
+            Object.values(effectiveJobs).some(j => j === 'running') ||
+            Object.values(stageRecords).some(s => s && (s.status === 'running' || s.status === 'retrying'));
+
+        let computedOverall = effectiveOverallRaw;
         if (isAnyJobRunning) {
             computedOverall = 'running';
         }
+
+        const progress = computePipelineProgress({
+            runId: effectiveRunId,
+            attempt: effectiveAttempt,
+            videoId: metadata.videoId || effectiveRunId,
+            videoTitle: metadata.videoTitle || metadata.videoId || 'Pipeline Run',
+            overallStatusRaw: computedOverall,
+            ranAt: metadata.ranAt || null,
+            sceneRenderMethod: metadata.sceneRenderMethod || null,
+            voiceoverProvider: metadata.voiceoverProvider || null,
+            expectedScenes: expectedScenesCount,
+            expectedShorts: expectedShortsCount,
+            stageRecords,
+            legacyJobs: effectiveJobs,
+            sceneUrls,
+            voiceoverUrls,
+            shorts: mergedEnhancedShorts as RawShortProgressRecord[],
+        });
 
         const [thumbnailVariationsRaw, abTestRaw] = await Promise.all([
             redis.get('pipeline:status:thumbnail_variations'),
@@ -435,7 +617,8 @@ export async function GET() {
         const status = {
             overallStatus: computedOverall,
             ranAt: metadata.ranAt || new Date().toISOString(),
-            runId: metadata.runId || null,
+            runId: metadata.runId || effectiveRunId || null,
+            attempt: effectiveAttempt,
             videoId: metadata.videoId,
             videoTitle: metadata.videoTitle || metadata.videoId,
             youtubeId: metadata.youtubeId || null,
@@ -453,7 +636,7 @@ export async function GET() {
             ideasAdded: ideasAdded || [],
             queuedIdeas: queuedIdeas || [],
             scriptData: parsedScriptData,
-            shorts: enhancedShorts,
+            shorts: mergedEnhancedShorts,
             errorSummary: metadata.errorSummary || null,
             jobs: {
                 populateIdeas: jobs.populateIdeas ?? null,
@@ -465,6 +648,7 @@ export async function GET() {
                 uploadYoutube: jobs.uploadYoutube ?? null,
                 shortsProcessing: computedShortsProcessing ?? jobs.shortsProcessing ?? null,
             },
+            progress,
         };
 
         return NextResponse.json({ ok: true, status }, { headers: NO_STORE_HEADERS });

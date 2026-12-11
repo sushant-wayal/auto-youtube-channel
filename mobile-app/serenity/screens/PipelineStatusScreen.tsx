@@ -15,6 +15,8 @@ import {
     Platform,
     ActivityIndicator,
     Easing,
+    AppState,
+    AppStateStatus,
 } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
 import { VideoView, useVideoPlayer } from 'expo-video';
@@ -22,7 +24,17 @@ import { useAudioPlayer, useAudioPlayerStatus } from 'expo-audio';
 import * as Clipboard from 'expo-clipboard';
 import { LinearGradient } from 'expo-linear-gradient';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
-import { pipelineApi, scheduleTimesApi, thumbnailApi, PipelineStatus, JobResult, ShortResult } from '../services/api';
+import {
+    pipelineApi,
+    scheduleTimesApi,
+    thumbnailApi,
+    PipelineStatus,
+    JobResult,
+    ShortResult,
+    StageStatus,
+    StageProgressView,
+    ShortProgressView,
+} from '../services/api';
 import SkeletonLoader from '../components/SkeletonLoader';
 import { colors, spacing, borderRadius, typography, shadows, gradients } from '../theme';
 
@@ -60,24 +72,25 @@ const extractSeries = (title?: string): string => {
     return match ? match[1] : 'Flagship Production';
 };
 
-const getStatusBorderColor = (jobState?: JobResult) => {
+const getStatusBorderColor = (jobState?: JobResult | StageStatus) => {
     if (jobState === 'success') return 'rgba(74, 222, 128, 0.4)';
-    if (jobState === 'running') return 'rgba(251, 191, 36, 0.4)';
-    if (jobState === 'failure') return 'rgba(248, 113, 113, 0.4)';
+    if (jobState === 'running' || jobState === 'retrying') return 'rgba(251, 191, 36, 0.4)';
+    if (jobState === 'failure' || jobState === 'cancelled') return 'rgba(248, 113, 113, 0.4)';
     return 'rgba(113, 113, 122, 0.3)';
 };
 
-const getStatusIcon = (jobState?: JobResult): keyof typeof Ionicons.glyphMap => {
+const getStatusIcon = (jobState?: JobResult | StageStatus): keyof typeof Ionicons.glyphMap => {
     if (jobState === 'success') return 'checkmark';
-    if (jobState === 'running') return 'sync';
-    if (jobState === 'failure') return 'close';
+    if (jobState === 'running' || jobState === 'retrying') return 'sync';
+    if (jobState === 'failure' || jobState === 'cancelled') return 'close';
+    if (jobState === 'blocked' || jobState === 'skipped') return 'remove-outline';
     return 'ellipse-outline';
 };
 
-const getStatusIconColor = (jobState?: JobResult) => {
+const getStatusIconColor = (jobState?: JobResult | StageStatus) => {
     if (jobState === 'success') return colors.success;
-    if (jobState === 'running') return colors.running;
-    if (jobState === 'failure') return colors.failed;
+    if (jobState === 'running' || jobState === 'retrying') return colors.running;
+    if (jobState === 'failure' || jobState === 'cancelled') return colors.failed;
     return colors.linenMuted;
 };
 
@@ -116,8 +129,8 @@ const SpinningStatusIcon: React.FC<{
     );
 };
 
-const renderStatusNodeIcon = (jobState?: JobResult, size = 16) => {
-    if (jobState === 'running') {
+const renderStatusNodeIcon = (jobState?: JobResult | StageStatus, size = 16) => {
+    if (jobState === 'running' || jobState === 'retrying') {
         return <SpinningStatusIcon size={size} color={colors.running} name="sync" />;
     }
     return (
@@ -129,34 +142,112 @@ const renderStatusNodeIcon = (jobState?: JobResult, size = 16) => {
     );
 };
 
-const renderJobBadge = (jobState?: JobResult) => {
-    if (jobState === 'success') {
-        return (
+const MobileDualProgressBar: React.FC<{
+    verifiedPct: number;
+    estimatedPct?: number;
+    status?: StageStatus | JobResult | 'partial_failure';
+    isStale?: boolean;
+    height?: number;
+}> = ({ verifiedPct, estimatedPct = 0, status, isStale, height = 5 }) => {
+    const verified = Math.max(0, Math.min(100, verifiedPct));
+    const est = Math.max(0, Math.min(100 - verified, estimatedPct));
+
+    const verifiedColor =
+        status === 'success'
+            ? colors.success
+            : status === 'failure' || status === 'cancelled'
+                ? colors.failed
+                : isStale || status === 'retrying' || status === 'partial_failure'
+                    ? colors.running
+                    : status === 'blocked' || status === 'skipped'
+                        ? colors.skipped
+                        : colors.sandstone;
+
+    return (
+        <View style={[styles.progressTrack, { height, borderRadius: height / 2 }]}>
+            {verified > 0 ? (
+                <View style={{ width: `${verified}%`, height, backgroundColor: verifiedColor }} />
+            ) : null}
+            {est > 0 ? (
+                <View
+                    style={{
+                        width: `${est}%`,
+                        height,
+                        backgroundColor: isStale ? 'rgba(251, 191, 36, 0.32)' : 'rgba(200, 178, 155, 0.42)',
+                    }}
+                />
+            ) : null}
+        </View>
+    );
+};
+
+const renderStagePctAndBadge = (jobState?: JobResult | StageStatus, stage?: StageProgressView) => {
+    const effective = stage?.status || jobState;
+    const isStale = stage?.heartbeat.state === 'stale';
+    const pct = stage?.displayPct ?? (effective === 'success' ? 100 : 0);
+    const pctLabel =
+        stage?.measurability === 'unpredictable' && effective === 'running' && pct === 0
+            ? 'Live'
+            : stage?.isEstimated
+                ? `~${Math.round(pct)}%`
+                : `${Math.round(pct)}%`;
+
+    let badgeEl: React.ReactNode;
+    if (isStale) {
+        badgeEl = (
+            <View style={[styles.stepBadgeSuccess, { backgroundColor: 'rgba(251, 191, 36, 0.15)', borderColor: 'rgba(251, 191, 36, 0.4)' }]}>
+                <Text style={[styles.stepBadgeSuccessText, { color: colors.running }]}>Stale</Text>
+            </View>
+        );
+    } else if (effective === 'success') {
+        badgeEl = (
             <View style={styles.stepBadgeSuccess}>
                 <Text style={styles.stepBadgeSuccessText}>Completed</Text>
             </View>
         );
-    }
-    if (jobState === 'running') {
-        return (
+    } else if (effective === 'running' || effective === 'retrying') {
+        badgeEl = (
             <View style={[styles.stepBadgeSuccess, { backgroundColor: 'rgba(251, 191, 36, 0.15)', borderColor: 'rgba(251, 191, 36, 0.3)', flexDirection: 'row', alignItems: 'center', gap: 4 }]}>
                 <SpinningStatusIcon size={9} color={colors.running} name="sync" />
-                <Text style={[styles.stepBadgeSuccessText, { color: colors.running }]}>Running</Text>
+                <Text style={[styles.stepBadgeSuccessText, { color: colors.running }]}>
+                    {effective === 'retrying' ? 'Retrying' : 'Running'}
+                </Text>
             </View>
         );
-    }
-    if (jobState === 'failure') {
-        return (
+    } else if (effective === 'failure' || effective === 'cancelled') {
+        badgeEl = (
             <View style={[styles.stepBadgeSuccess, { backgroundColor: 'rgba(248, 113, 113, 0.15)', borderColor: 'rgba(248, 113, 113, 0.3)' }]}>
-                <Text style={[styles.stepBadgeSuccessText, { color: colors.failed }]}>Failed</Text>
+                <Text style={[styles.stepBadgeSuccessText, { color: colors.failed }]}>
+                    {effective === 'cancelled' ? 'Cancelled' : 'Failed'}
+                </Text>
+            </View>
+        );
+    } else if (effective === 'blocked' || effective === 'skipped') {
+        badgeEl = (
+            <View style={[styles.stepBadgeSuccess, { backgroundColor: colors.cardElevated, borderColor: colors.borderLight }]}>
+                <Text style={[styles.stepBadgeSuccessText, { color: colors.skipped }]}>
+                    {effective === 'blocked' ? 'Blocked' : 'Skipped'}
+                </Text>
+            </View>
+        );
+    } else {
+        badgeEl = (
+            <View style={[styles.stepBadgeSuccess, { backgroundColor: colors.cardElevated, borderColor: colors.borderLight }]}>
+                <Text style={[styles.stepBadgeSuccessText, { color: colors.linenMuted }]}>Pending</Text>
             </View>
         );
     }
+
     return (
-        <View style={[styles.stepBadgeSuccess, { backgroundColor: colors.cardElevated, borderColor: colors.borderLight }]}>
-            <Text style={[styles.stepBadgeSuccessText, { color: colors.linenMuted }]}>Pending</Text>
+        <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
+            <Text style={styles.stepPctText}>{pctLabel}</Text>
+            {badgeEl}
         </View>
     );
+};
+
+const renderJobBadge = (jobState?: JobResult | StageStatus, stage?: StageProgressView) => {
+    return renderStagePctAndBadge(jobState, stage);
 };
 
 export default function PipelineStatusScreen() {
@@ -165,6 +256,9 @@ export default function PipelineStatusScreen() {
     const [loading, setLoading] = useState(true);
     const [refreshing, setRefreshing] = useState(false);
     const [rerunning, setRerunning] = useState(false);
+    const [isReconnecting, setIsReconnecting] = useState(false);
+    const inFlightRef = useRef(false);
+    const appStateRef = useRef<AppStateStatus>(AppState.currentState);
 
     // Interactive state: all blocks closed by default
     const [expandedSteps, setExpandedSteps] = useState<Record<number, boolean>>({});
@@ -274,6 +368,8 @@ export default function PipelineStatusScreen() {
     };
 
     const fetchPipeline = useCallback(async (isSilent = false) => {
+        if (isSilent && inFlightRef.current) return;
+        inFlightRef.current = true;
         if (!isSilent) setLoading(true);
         try {
             const [res, schedRes] = await Promise.allSettled([
@@ -281,10 +377,12 @@ export default function PipelineStatusScreen() {
                 scheduleTimesApi.getScheduleTimes(),
             ]);
 
-            if (res.status === 'fulfilled' && res.value.ok && res.value.status) {
-                setStatus(res.value.status);
-            } else if (res.status === 'fulfilled' && !res.value.status) {
-                setStatus(null);
+            if (res.status === 'fulfilled' && res.value.ok) {
+                setIsReconnecting(false);
+                setStatus(res.value.status ?? null);
+            } else {
+                // Keep last-known status intact during transient network drops
+                setIsReconnecting(true);
             }
 
             if (schedRes.status === 'fulfilled' && schedRes.value.ok && schedRes.value.longFormTime) {
@@ -292,8 +390,9 @@ export default function PipelineStatusScreen() {
             }
         } catch (err: any) {
             console.error('[Pipeline] Error fetching status:', err);
-            setStatus(null);
+            setIsReconnecting(true);
         } finally {
+            inFlightRef.current = false;
             setLoading(false);
             setRefreshing(false);
         }
@@ -302,6 +401,46 @@ export default function PipelineStatusScreen() {
     useEffect(() => {
         fetchPipeline();
     }, [fetchPipeline]);
+
+    const isRunActiveForPolling = Boolean(
+        status &&
+        (status.overallStatus === 'running' ||
+            (status.progress?.overall.runningStages ?? 0) > 0 ||
+            Object.values(status.jobs || {}).some(v => v === 'running'))
+    );
+
+    useEffect(() => {
+        let timerId: ReturnType<typeof setTimeout> | null = null;
+        let cancelled = false;
+        const pollMs = isRunActiveForPolling ? 3000 : 15000;
+
+        const scheduleNext = () => {
+            if (cancelled || appStateRef.current !== 'active') return;
+            timerId = setTimeout(async () => {
+                await fetchPipeline(true);
+                scheduleNext();
+            }, pollMs);
+        };
+
+        const sub = AppState.addEventListener('change', (nextState) => {
+            appStateRef.current = nextState;
+            if (timerId) {
+                clearTimeout(timerId);
+                timerId = null;
+            }
+            if (nextState === 'active' && !cancelled) {
+                fetchPipeline(true).then(scheduleNext);
+            }
+        });
+
+        scheduleNext();
+
+        return () => {
+            cancelled = true;
+            if (timerId) clearTimeout(timerId);
+            sub.remove();
+        };
+    }, [isRunActiveForPolling, fetchPipeline]);
 
     const onRefresh = useCallback(() => {
         setRefreshing(true);
@@ -512,14 +651,20 @@ export default function PipelineStatusScreen() {
         }
     };
 
+    const progress = activeData.progress;
     const jobsRecord = activeData.jobs || ({} as Record<string, JobResult>);
-    const completedJobsCount = Object.values(jobsRecord).filter(v => v === 'success').length;
-    const runningJobsCount = Object.values(jobsRecord).filter(v => v === 'running').length;
-    const failedJobsCount = Object.values(jobsRecord).filter(v => v === 'failure').length;
-    const skippedJobsCount = Object.values(jobsRecord).filter(v => v === 'skipped' || v === 'cancelled').length;
+    const completedJobsCount = progress?.overall.completedStages ?? Object.values(jobsRecord).filter(v => v === 'success').length;
+    const runningJobsCount = progress?.overall.runningStages ?? Object.values(jobsRecord).filter(v => v === 'running').length;
+    const failedJobsCount = progress?.overall.failedStages ?? Object.values(jobsRecord).filter(v => v === 'failure').length;
+    const skippedJobsCount = (progress?.overall.skippedStages ?? 0) + (progress?.overall.blockedStages ?? 0) || Object.values(jobsRecord).filter(v => v === 'skipped' || v === 'cancelled').length;
+    const totalStagesCount = progress?.overall.totalStages ?? 8;
+
+    const overallDisplayPct = progress?.overall.displayPct ?? (completedJobsCount / 8) * 100;
+    const overallVerifiedPct = progress?.overall.verifiedPct ?? overallDisplayPct;
+    const overallEstimatedPct = progress?.overall.estimatedPct ?? 0;
 
     // Re-run is only available when the pipeline has failed and is not fully completed
-    const isPipelineFailed = (activeData.overallStatus === 'failure' || failedJobsCount > 0) && completedJobsCount < 8;
+    const isPipelineFailed = (activeData.overallStatus === 'failure' || failedJobsCount > 0 || progress?.overallStatus === 'partial_failure') && completedJobsCount < totalStagesCount;
 
     const isLongFormPublished = (): boolean => {
         if (!activeData.youtubeId) return false;
@@ -603,11 +748,18 @@ export default function PipelineStatusScreen() {
                         <Text style={styles.heroSeriesTag} numberOfLines={1}>
                             {extractSeries(activeData.videoTitle)}
                         </Text>
-                        {activeData.ranAt ? (
-                            <View style={styles.heroRuntimeBadge}>
-                                <Text style={styles.heroRuntimeText}>{formatIST(activeData.ranAt)}</Text>
-                            </View>
-                        ) : null}
+                        <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
+                            {isReconnecting ? (
+                                <View style={[styles.heroRuntimeBadge, { borderColor: colors.running }]}>
+                                    <Text style={[styles.heroRuntimeText, { color: colors.running }]}>Reconnecting...</Text>
+                                </View>
+                            ) : null}
+                            {(progress?.overall.lastUpdatedAt || activeData.ranAt) ? (
+                                <View style={styles.heroRuntimeBadge}>
+                                    <Text style={styles.heroRuntimeText}>{formatIST(progress?.overall.lastUpdatedAt || activeData.ranAt)}</Text>
+                                </View>
+                            ) : null}
+                        </View>
                     </View>
 
                     <Text style={styles.heroTitle}>
@@ -633,9 +785,38 @@ export default function PipelineStatusScreen() {
                                 {overallBadge.label}
                             </Text>
                         </View>
+                        <View style={styles.heroPctBadge}>
+                            <Text style={styles.heroPctBadgeText}>{Math.round(overallDisplayPct)}%</Text>
+                        </View>
                         <Text style={styles.heroStagesComplete}>
-                            {completedJobsCount} of 8 Stages Complete
+                            {completedJobsCount} of {totalStagesCount} Stages
                         </Text>
+                    </View>
+
+                    <View style={{ marginTop: spacing.md, gap: 6 }}>
+                        <MobileDualProgressBar
+                            verifiedPct={overallVerifiedPct}
+                            estimatedPct={overallEstimatedPct}
+                            status={progress?.overallStatus || activeData.overallStatus}
+                            isStale={progress?.overall.hasStaleWorker}
+                            height={7}
+                        />
+                        <View style={styles.innerBoxMetaRow}>
+                            <Text style={styles.innerBoxMetaMono}>
+                                {overallEstimatedPct > 0
+                                    ? `${Math.round(overallVerifiedPct)}% verified · ~${Math.round(overallEstimatedPct)}% est.`
+                                    : `${Math.round(overallVerifiedPct)}% verified`}
+                                {activeData.runId ? ` · Run #${activeData.runId}` : ''}
+                            </Text>
+                            {progress?.overall.hasStaleWorker ? (
+                                <Text style={[styles.innerBoxMetaMono, { color: colors.running }]}>Stale heartbeat</Text>
+                            ) : null}
+                        </View>
+                        {progress?.overall.activeActivities && progress.overall.activeActivities.length > 0 ? (
+                            <Text style={[styles.stepSubtitle, { color: colors.sandstoneLight }]} numberOfLines={1}>
+                                {progress.overall.activeActivities[0]}
+                            </Text>
+                        ) : null}
                     </View>
 
                     {(isPipelineFailed || activeData.videoUrl) ? (
@@ -740,8 +921,8 @@ export default function PipelineStatusScreen() {
                     <View style={styles.stepsList}>
                         {/* ─── STEP 1: Populate Ideas ─── */}
                         <View style={styles.stepItem}>
-                            <View style={[styles.nodePin, { borderColor: getStatusBorderColor(activeData.jobs?.populateIdeas) }]}>
-                                {renderStatusNodeIcon(activeData.jobs?.populateIdeas)}
+                            <View style={[styles.nodePin, { borderColor: getStatusBorderColor(progress?.stages?.populateIdeas?.status ?? activeData.jobs?.populateIdeas) }]}>
+                                {renderStatusNodeIcon(progress?.stages?.populateIdeas?.status ?? activeData.jobs?.populateIdeas)}
                             </View>
                             <View style={styles.stepCard}>
                                 <TouchableOpacity
@@ -751,10 +932,12 @@ export default function PipelineStatusScreen() {
                                 >
                                     <View style={styles.stepHeaderLeft}>
                                         <Text style={styles.stepTitleText}>01. Populate Ideas</Text>
-                                        <Text style={styles.stepSubtitle}>Topic Ingestion & Queue Dispatch</Text>
+                                        <Text style={styles.stepSubtitle} numberOfLines={1}>
+                                            {progress?.stages?.populateIdeas?.currentActivity || 'Topic Ingestion & Queue Dispatch'}
+                                        </Text>
                                     </View>
                                     <View style={styles.stepHeaderRight}>
-                                        {renderJobBadge(activeData.jobs?.populateIdeas)}
+                                        {renderJobBadge(activeData.jobs?.populateIdeas, progress?.stages?.populateIdeas)}
                                         <Ionicons
                                             name={expandedSteps[1] ? 'chevron-up' : 'chevron-down'}
                                             size={16}
@@ -762,6 +945,12 @@ export default function PipelineStatusScreen() {
                                         />
                                     </View>
                                 </TouchableOpacity>
+                                <MobileDualProgressBar
+                                    verifiedPct={progress?.stages?.populateIdeas?.verifiedPct ?? (activeData.jobs?.populateIdeas === 'success' ? 100 : 0)}
+                                    estimatedPct={progress?.stages?.populateIdeas?.estimatedPct ?? 0}
+                                    status={progress?.stages?.populateIdeas?.status ?? activeData.jobs?.populateIdeas}
+                                    isStale={progress?.stages?.populateIdeas?.heartbeat.state === 'stale'}
+                                />
 
                                 {expandedSteps[1] ? (
                                     <View style={styles.stepInnerBox}>
@@ -815,8 +1004,8 @@ export default function PipelineStatusScreen() {
 
                         {/* ─── STEP 2: Generate Script ─── */}
                         <View style={styles.stepItem}>
-                            <View style={[styles.nodePin, { borderColor: getStatusBorderColor(activeData.jobs?.generateScript) }]}>
-                                {renderStatusNodeIcon(activeData.jobs?.generateScript)}
+                            <View style={[styles.nodePin, { borderColor: getStatusBorderColor(progress?.stages?.generateScript?.status ?? activeData.jobs?.generateScript) }]}>
+                                {renderStatusNodeIcon(progress?.stages?.generateScript?.status ?? activeData.jobs?.generateScript)}
                             </View>
                             <View style={styles.stepCard}>
                                 <TouchableOpacity
@@ -826,12 +1015,13 @@ export default function PipelineStatusScreen() {
                                 >
                                     <View style={styles.stepHeaderLeft}>
                                         <Text style={styles.stepTitleText}>02. Generate Script</Text>
-                                        <Text style={styles.stepSubtitle}>
-                                            {narrations.length > 0 ? `${narrations.length} scenes structured` : 'Script generated'}
+                                        <Text style={styles.stepSubtitle} numberOfLines={1}>
+                                            {progress?.stages?.generateScript?.currentActivity ||
+                                                (narrations.length > 0 ? `${narrations.length} scenes structured` : 'Script generation')}
                                         </Text>
                                     </View>
                                     <View style={styles.stepHeaderRight}>
-                                        {renderJobBadge(activeData.jobs?.generateScript)}
+                                        {renderJobBadge(activeData.jobs?.generateScript, progress?.stages?.generateScript)}
                                         <Ionicons
                                             name={expandedSteps[2] ? 'chevron-up' : 'chevron-down'}
                                             size={16}
@@ -839,6 +1029,12 @@ export default function PipelineStatusScreen() {
                                         />
                                     </View>
                                 </TouchableOpacity>
+                                <MobileDualProgressBar
+                                    verifiedPct={progress?.stages?.generateScript?.verifiedPct ?? (activeData.jobs?.generateScript === 'success' ? 100 : 0)}
+                                    estimatedPct={progress?.stages?.generateScript?.estimatedPct ?? 0}
+                                    status={progress?.stages?.generateScript?.status ?? activeData.jobs?.generateScript}
+                                    isStale={progress?.stages?.generateScript?.heartbeat.state === 'stale'}
+                                />
 
                                 {expandedSteps[2] ? (
                                     <>
@@ -894,8 +1090,8 @@ export default function PipelineStatusScreen() {
 
                         {/* ─── STEP 3: Render Scenes ─── */}
                         <View style={styles.stepItem}>
-                            <View style={[styles.nodePin, { borderColor: getStatusBorderColor(activeData.jobs?.renderScenes) }]}>
-                                {renderStatusNodeIcon(activeData.jobs?.renderScenes)}
+                            <View style={[styles.nodePin, { borderColor: getStatusBorderColor(progress?.stages?.renderScenes?.status ?? activeData.jobs?.renderScenes) }]}>
+                                {renderStatusNodeIcon(progress?.stages?.renderScenes?.status ?? activeData.jobs?.renderScenes)}
                             </View>
                             <View style={styles.stepCard}>
                                 <TouchableOpacity
@@ -905,14 +1101,15 @@ export default function PipelineStatusScreen() {
                                 >
                                     <View style={styles.stepHeaderLeft}>
                                         <Text style={styles.stepTitleText}>03. Render Scenes</Text>
-                                        <Text style={styles.stepSubtitle}>
-                                            {activeData.sceneUrls && activeData.sceneUrls.length > 0
-                                                ? `${activeData.sceneUrls.length} scenes rendered`
-                                                : 'Deterministic Code & AI Scene Engine'}
+                                        <Text style={styles.stepSubtitle} numberOfLines={1}>
+                                            {progress?.stages?.renderScenes?.currentActivity ||
+                                                (activeData.sceneUrls && activeData.sceneUrls.length > 0
+                                                    ? `${activeData.sceneUrls.length} scenes rendered`
+                                                    : 'Deterministic Code & AI Scene Engine')}
                                         </Text>
                                     </View>
                                     <View style={styles.stepHeaderRight}>
-                                        {renderJobBadge(activeData.jobs?.renderScenes)}
+                                        {renderJobBadge(activeData.jobs?.renderScenes, progress?.stages?.renderScenes)}
                                         <Ionicons
                                             name={expandedSteps[3] ? 'chevron-up' : 'chevron-down'}
                                             size={16}
@@ -920,6 +1117,12 @@ export default function PipelineStatusScreen() {
                                         />
                                     </View>
                                 </TouchableOpacity>
+                                <MobileDualProgressBar
+                                    verifiedPct={progress?.stages?.renderScenes?.verifiedPct ?? (activeData.jobs?.renderScenes === 'success' ? 100 : 0)}
+                                    estimatedPct={progress?.stages?.renderScenes?.estimatedPct ?? 0}
+                                    status={progress?.stages?.renderScenes?.status ?? activeData.jobs?.renderScenes}
+                                    isStale={progress?.stages?.renderScenes?.heartbeat.state === 'stale'}
+                                />
 
                                 {expandedSteps[3] ? (
                                     activeData.sceneUrls && activeData.sceneUrls.length > 0 ? (
@@ -966,8 +1169,8 @@ export default function PipelineStatusScreen() {
 
                         {/* ─── STEP 4: Voiceover Synthesis ─── */}
                         <View style={styles.stepItem}>
-                            <View style={[styles.nodePin, { borderColor: getStatusBorderColor(activeData.jobs?.generateVoiceover) }]}>
-                                {renderStatusNodeIcon(activeData.jobs?.generateVoiceover)}
+                            <View style={[styles.nodePin, { borderColor: getStatusBorderColor(progress?.stages?.generateVoiceover?.status ?? activeData.jobs?.generateVoiceover) }]}>
+                                {renderStatusNodeIcon(progress?.stages?.generateVoiceover?.status ?? activeData.jobs?.generateVoiceover)}
                             </View>
                             <View style={styles.stepCard}>
                                 <TouchableOpacity
@@ -977,20 +1180,21 @@ export default function PipelineStatusScreen() {
                                 >
                                     <View style={styles.stepHeaderLeft}>
                                         <Text style={styles.stepTitleText}>04. Voiceover Synthesis</Text>
-                                        <Text style={styles.stepSubtitle}>
-                                            {isVoRunning
-                                                ? (voUrls.length > 0
-                                                    ? `Synthesizing • ${voUrls.length} of ${narrations.length || 7} scenes ready`
-                                                    : 'Neural Speech Audio Synthesis in progress...')
-                                                : isVoSuccess
-                                                ? `${voUrls.length || narrations.length} scene audio tracks synthesized`
-                                                : isVoFailed
-                                                ? 'Voiceover synthesis failed'
-                                                : 'Neural Speech Audio Synthesis'}
+                                        <Text style={styles.stepSubtitle} numberOfLines={1}>
+                                            {progress?.stages?.generateVoiceover?.currentActivity ||
+                                                (isVoRunning
+                                                    ? (voUrls.length > 0
+                                                        ? `Synthesizing • ${voUrls.length} of ${narrations.length || 7} scenes ready`
+                                                        : 'Neural Speech Audio Synthesis in progress...')
+                                                    : isVoSuccess
+                                                    ? `${voUrls.length || narrations.length} scene audio tracks synthesized`
+                                                    : isVoFailed
+                                                    ? 'Voiceover synthesis failed'
+                                                    : 'Neural Speech Audio Synthesis')}
                                         </Text>
                                     </View>
                                     <View style={styles.stepHeaderRight}>
-                                        {renderJobBadge(activeData.jobs?.generateVoiceover)}
+                                        {renderJobBadge(activeData.jobs?.generateVoiceover, progress?.stages?.generateVoiceover)}
                                         <Ionicons
                                             name={expandedSteps[4] ? 'chevron-up' : 'chevron-down'}
                                             size={16}
@@ -998,6 +1202,12 @@ export default function PipelineStatusScreen() {
                                         />
                                     </View>
                                 </TouchableOpacity>
+                                <MobileDualProgressBar
+                                    verifiedPct={progress?.stages?.generateVoiceover?.verifiedPct ?? (activeData.jobs?.generateVoiceover === 'success' ? 100 : 0)}
+                                    estimatedPct={progress?.stages?.generateVoiceover?.estimatedPct ?? 0}
+                                    status={progress?.stages?.generateVoiceover?.status ?? activeData.jobs?.generateVoiceover}
+                                    isStale={progress?.stages?.generateVoiceover?.heartbeat.state === 'stale'}
+                                />
 
                                 {expandedSteps[4] ? (
                                     isVoRunning && voUrls.length === 0 ? (
@@ -1049,7 +1259,8 @@ export default function PipelineStatusScreen() {
                                                     <Text style={styles.sceneTitleHighlight}>Scene 0{safeVoScene + 1} • Voiceover Audio</Text>
                                                     <View style={styles.engineBadge}>
                                                         <Text style={styles.engineBadgeText}>
-                                                            {currentVoAudioDuration > 0 ? `${Math.round(currentVoAudioDuration)}s • ` : ''}F5 Neural
+                                                            {currentVoAudioDuration > 0 ? `${Math.round(currentVoAudioDuration)}s • ` : ''}
+                                                            {(progress?.stages?.generateVoiceover?.provider || 'neural').toUpperCase()}
                                                         </Text>
                                                     </View>
                                                 </View>
@@ -1158,8 +1369,8 @@ export default function PipelineStatusScreen() {
 
                         {/* ─── STEP 5: Assembled Video ─── */}
                         <View style={styles.stepItem}>
-                            <View style={[styles.nodePin, { borderColor: getStatusBorderColor(activeData.jobs?.assembleLongForm) }]}>
-                                {renderStatusNodeIcon(activeData.jobs?.assembleLongForm)}
+                            <View style={[styles.nodePin, { borderColor: getStatusBorderColor(progress?.stages?.assembleLongForm?.status ?? activeData.jobs?.assembleLongForm) }]}>
+                                {renderStatusNodeIcon(progress?.stages?.assembleLongForm?.status ?? activeData.jobs?.assembleLongForm)}
                             </View>
                             <View style={styles.stepCard}>
                                 <TouchableOpacity
@@ -1169,10 +1380,12 @@ export default function PipelineStatusScreen() {
                                 >
                                     <View style={styles.stepHeaderLeft}>
                                         <Text style={styles.stepTitleText}>05. Assembled Video</Text>
-                                        <Text style={styles.stepSubtitle}>Master Long-Form Episode</Text>
+                                        <Text style={styles.stepSubtitle} numberOfLines={1}>
+                                            {progress?.stages?.assembleLongForm?.currentActivity || 'Master Long-Form Episode'}
+                                        </Text>
                                     </View>
                                     <View style={styles.stepHeaderRight}>
-                                        {renderJobBadge(activeData.jobs?.assembleLongForm)}
+                                        {renderJobBadge(activeData.jobs?.assembleLongForm, progress?.stages?.assembleLongForm)}
                                         <Ionicons
                                             name={expandedSteps[5] ? 'chevron-up' : 'chevron-down'}
                                             size={16}
@@ -1180,6 +1393,12 @@ export default function PipelineStatusScreen() {
                                         />
                                     </View>
                                 </TouchableOpacity>
+                                <MobileDualProgressBar
+                                    verifiedPct={progress?.stages?.assembleLongForm?.verifiedPct ?? (activeData.jobs?.assembleLongForm === 'success' ? 100 : 0)}
+                                    estimatedPct={progress?.stages?.assembleLongForm?.estimatedPct ?? 0}
+                                    status={progress?.stages?.assembleLongForm?.status ?? activeData.jobs?.assembleLongForm}
+                                    isStale={progress?.stages?.assembleLongForm?.heartbeat.state === 'stale'}
+                                />
 
                                 {expandedSteps[5] ? (
                                     activeData.videoUrl ? (
@@ -1227,8 +1446,8 @@ export default function PipelineStatusScreen() {
 
                         {/* ─── STEP 6: Thumbnail ─── */}
                         <View style={styles.stepItem}>
-                            <View style={[styles.nodePin, { borderColor: getStatusBorderColor(activeData.jobs?.generateThumbnail) }]}>
-                                {renderStatusNodeIcon(activeData.jobs?.generateThumbnail)}
+                            <View style={[styles.nodePin, { borderColor: getStatusBorderColor(progress?.stages?.generateThumbnail?.status ?? activeData.jobs?.generateThumbnail) }]}>
+                                {renderStatusNodeIcon(progress?.stages?.generateThumbnail?.status ?? activeData.jobs?.generateThumbnail)}
                             </View>
                             <View style={styles.stepCard}>
                                 <TouchableOpacity
@@ -1239,7 +1458,9 @@ export default function PipelineStatusScreen() {
                                     <View style={styles.stepHeaderLeft}>
                                         <Text style={styles.stepTitleText}>06. Generated Thumbnail</Text>
                                         <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6, marginTop: 2, flexWrap: 'wrap' }}>
-                                            <Text style={styles.stepSubtitle}>Episode Cover Artwork</Text>
+                                            <Text style={styles.stepSubtitle} numberOfLines={1}>
+                                                {progress?.stages?.generateThumbnail?.currentActivity || 'Episode Cover Artwork'}
+                                            </Text>
                                             {((activeData.thumbnailVariations && activeData.thumbnailVariations.length > 1) || false) && (
                                                 <View style={styles.variationsCountBadge}>
                                                     <Text style={styles.variationsCountText}>
@@ -1250,7 +1471,7 @@ export default function PipelineStatusScreen() {
                                         </View>
                                     </View>
                                     <View style={styles.stepHeaderRight}>
-                                        {renderJobBadge(activeData.jobs?.generateThumbnail)}
+                                        {renderJobBadge(activeData.jobs?.generateThumbnail, progress?.stages?.generateThumbnail)}
                                         <Ionicons
                                             name={expandedSteps[6] ? 'chevron-up' : 'chevron-down'}
                                             size={16}
@@ -1258,6 +1479,12 @@ export default function PipelineStatusScreen() {
                                         />
                                     </View>
                                 </TouchableOpacity>
+                                <MobileDualProgressBar
+                                    verifiedPct={progress?.stages?.generateThumbnail?.verifiedPct ?? (activeData.jobs?.generateThumbnail === 'success' ? 100 : 0)}
+                                    estimatedPct={progress?.stages?.generateThumbnail?.estimatedPct ?? 0}
+                                    status={progress?.stages?.generateThumbnail?.status ?? activeData.jobs?.generateThumbnail}
+                                    isStale={progress?.stages?.generateThumbnail?.heartbeat.state === 'stale'}
+                                />
 
                                 {expandedSteps[6] ? (
                                     (() => {
@@ -1512,8 +1739,8 @@ export default function PipelineStatusScreen() {
 
                         {/* ─── STEP 7: Upload to YouTube ─── */}
                         <View style={styles.stepItem}>
-                            <View style={[styles.nodePin, { borderColor: getStatusBorderColor(activeData.jobs?.uploadYoutube) }]}>
-                                {renderStatusNodeIcon(activeData.jobs?.uploadYoutube)}
+                            <View style={[styles.nodePin, { borderColor: getStatusBorderColor(progress?.stages?.uploadYoutube?.status ?? activeData.jobs?.uploadYoutube) }]}>
+                                {renderStatusNodeIcon(progress?.stages?.uploadYoutube?.status ?? activeData.jobs?.uploadYoutube)}
                             </View>
                             <View style={styles.stepCard}>
                                 <TouchableOpacity
@@ -1523,10 +1750,12 @@ export default function PipelineStatusScreen() {
                                 >
                                     <View style={styles.stepHeaderLeft}>
                                         <Text style={styles.stepTitleText}>07. Upload to YouTube</Text>
-                                        <Text style={styles.stepSubtitle}>YouTube API Publication</Text>
+                                        <Text style={styles.stepSubtitle} numberOfLines={1}>
+                                            {progress?.stages?.uploadYoutube?.currentActivity || 'YouTube API Publication'}
+                                        </Text>
                                     </View>
                                     <View style={styles.stepHeaderRight}>
-                                        {renderJobBadge(activeData.jobs?.uploadYoutube)}
+                                        {renderJobBadge(activeData.jobs?.uploadYoutube, progress?.stages?.uploadYoutube)}
                                         <Ionicons
                                             name={expandedSteps[7] ? 'chevron-up' : 'chevron-down'}
                                             size={16}
@@ -1534,6 +1763,12 @@ export default function PipelineStatusScreen() {
                                         />
                                     </View>
                                 </TouchableOpacity>
+                                <MobileDualProgressBar
+                                    verifiedPct={progress?.stages?.uploadYoutube?.verifiedPct ?? (activeData.jobs?.uploadYoutube === 'success' ? 100 : 0)}
+                                    estimatedPct={progress?.stages?.uploadYoutube?.estimatedPct ?? 0}
+                                    status={progress?.stages?.uploadYoutube?.status ?? activeData.jobs?.uploadYoutube}
+                                    isStale={progress?.stages?.uploadYoutube?.heartbeat.state === 'stale'}
+                                />
 
                                 {expandedSteps[7] ? (
                                     activeData.youtubeId ? (
@@ -1591,8 +1826,8 @@ export default function PipelineStatusScreen() {
 
                         {/* ─── STEP 8: Shorts Packaging ─── */}
                         <View style={styles.stepItem}>
-                            <View style={[styles.nodePin, { borderColor: getStatusBorderColor(activeData.jobs?.shortsProcessing) }]}>
-                                {renderStatusNodeIcon(activeData.jobs?.shortsProcessing)}
+                            <View style={[styles.nodePin, { borderColor: getStatusBorderColor(progress?.stages?.shortsProcessing?.status ?? activeData.jobs?.shortsProcessing) }]}>
+                                {renderStatusNodeIcon(progress?.stages?.shortsProcessing?.status ?? activeData.jobs?.shortsProcessing)}
                             </View>
                             <View style={styles.stepCard}>
                                 <TouchableOpacity
@@ -1602,20 +1837,21 @@ export default function PipelineStatusScreen() {
                                 >
                                     <View style={styles.stepHeaderLeft}>
                                         <Text style={styles.stepTitleText}>08. Shorts Packaging</Text>
-                                        <Text style={styles.stepSubtitle}>
-                                            {shortsList.length > 0
-                                                ? failedShortsCount > 0 && runningShortsCount > 0
-                                                    ? `${succeededShortsCount} of ${shortsList.length} Shorts Scheduled (${runningShortsCount} Running, ${failedShortsCount} Failed)`
-                                                    : failedShortsCount > 0
-                                                        ? `${succeededShortsCount} of ${shortsList.length} Shorts Scheduled (${failedShortsCount} Failed)`
-                                                        : `${succeededShortsCount} of ${shortsList.length} Shorts Scheduled`
-                                                : activeData.jobs?.shortsProcessing === 'running'
-                                                    ? 'Generating derivative shorts...'
-                                                    : 'Shorts processing'}
+                                        <Text style={styles.stepSubtitle} numberOfLines={1}>
+                                            {progress?.stages?.shortsProcessing?.currentActivity ||
+                                                (shortsList.length > 0
+                                                    ? failedShortsCount > 0 && runningShortsCount > 0
+                                                        ? `${succeededShortsCount} of ${shortsList.length} Shorts Scheduled (${runningShortsCount} Running, ${failedShortsCount} Failed)`
+                                                        : failedShortsCount > 0
+                                                            ? `${succeededShortsCount} of ${shortsList.length} Shorts Scheduled (${failedShortsCount} Failed)`
+                                                            : `${succeededShortsCount} of ${shortsList.length} Shorts Scheduled`
+                                                    : activeData.jobs?.shortsProcessing === 'running'
+                                                        ? 'Generating derivative shorts...'
+                                                        : 'Shorts processing')}
                                         </Text>
                                     </View>
                                     <View style={styles.stepHeaderRight}>
-                                        {renderJobBadge(activeData.jobs?.shortsProcessing)}
+                                        {renderJobBadge(activeData.jobs?.shortsProcessing, progress?.stages?.shortsProcessing)}
                                         <Ionicons
                                             name={expandedSteps[8] ? 'chevron-up' : 'chevron-down'}
                                             size={16}
@@ -1623,6 +1859,12 @@ export default function PipelineStatusScreen() {
                                         />
                                     </View>
                                 </TouchableOpacity>
+                                <MobileDualProgressBar
+                                    verifiedPct={progress?.stages?.shortsProcessing?.verifiedPct ?? (activeData.jobs?.shortsProcessing === 'success' ? 100 : 0)}
+                                    estimatedPct={progress?.stages?.shortsProcessing?.estimatedPct ?? 0}
+                                    status={progress?.stages?.shortsProcessing?.status ?? activeData.jobs?.shortsProcessing}
+                                    isStale={progress?.stages?.shortsProcessing?.heartbeat.state === 'stale'}
+                                />
 
                                 {expandedSteps[8] ? (
                                     shortsList.length > 0 ? (
@@ -1650,6 +1892,7 @@ export default function PipelineStatusScreen() {
                                                             ) : null}
                                                             <Text style={[styles.sceneTabText, selectedShortIndex === idx && styles.sceneTabTextActive, s.status === 'failure' && { color: colors.failed }]}>
                                                                 Short {s.shortIndex !== undefined ? s.shortIndex + 1 : idx + 1}
+                                                                {typeof s.displayPct === 'number' ? ` · ${Math.round(s.displayPct)}%` : ''}
                                                             </Text>
                                                         </View>
                                                     </TouchableOpacity>
@@ -1658,6 +1901,34 @@ export default function PipelineStatusScreen() {
 
                                             {/* Active Short Detail Card */}
                                             <View style={styles.stepInnerBox}>
+                                                <MobileDualProgressBar
+                                                    verifiedPct={activeShort?.verifiedPct ?? (activeShort?.status === 'success' ? 100 : 0)}
+                                                    estimatedPct={activeShort?.estimatedPct ?? 0}
+                                                    status={activeShort?.status as StageStatus}
+                                                    height={4}
+                                                />
+                                                {activeShort?.currentActivity ? (
+                                                    <Text style={[styles.innerBoxMetaMono, { color: colors.sandstoneLight }]}>
+                                                        {activeShort.currentActivity}
+                                                    </Text>
+                                                ) : null}
+                                                {activeShort?.substeps && activeShort.substeps.length > 0 ? (
+                                                    <View style={{ flexDirection: 'row', gap: 6 }}>
+                                                        {activeShort.substeps.map((sub) => (
+                                                            <View key={sub.id} style={styles.shortSubstepPill}>
+                                                                <Text style={styles.shortSubstepLabel}>{sub.label}</Text>
+                                                                <Text style={[
+                                                                    styles.shortSubstepPct,
+                                                                    sub.status === 'success' && { color: colors.success },
+                                                                    sub.status === 'failure' && { color: colors.failed },
+                                                                    sub.status === 'running' && { color: colors.running },
+                                                                ]}>
+                                                                    {sub.status === 'success' ? '✓' : `${sub.verifiedPct}%`}
+                                                                </Text>
+                                                            </View>
+                                                        ))}
+                                                    </View>
+                                                ) : null}
                                                 <View style={styles.innerBoxMetaRow}>
                                                     <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6, flex: 1 }}>
                                                         <View style={[styles.shortNumBadge, activeShort?.status === 'failure' && { backgroundColor: 'rgba(248, 113, 113, 0.2)' }]}>
@@ -1923,6 +2194,51 @@ const styles = StyleSheet.create({
     heroStagesComplete: {
         fontSize: 11,
         color: colors.linenMuted,
+    },
+    heroPctBadge: {
+        paddingHorizontal: 8,
+        paddingVertical: 2,
+        borderRadius: borderRadius.full,
+        backgroundColor: colors.cardElevated,
+        borderWidth: 1,
+        borderColor: colors.sandstoneBorder,
+    },
+    heroPctBadgeText: {
+        fontSize: 11,
+        fontWeight: typography.fontWeightBold,
+        color: colors.sandstoneLight,
+    },
+    progressTrack: {
+        width: '100%',
+        backgroundColor: colors.surfaceRecessed,
+        overflow: 'hidden',
+        flexDirection: 'row',
+        borderWidth: 1,
+        borderColor: colors.borderHairline,
+    },
+    stepPctText: {
+        fontSize: 11,
+        fontWeight: typography.fontWeightBold,
+        color: colors.sandstoneLight,
+    },
+    shortSubstepPill: {
+        flex: 1,
+        backgroundColor: colors.card,
+        borderWidth: 1,
+        borderColor: colors.border,
+        borderRadius: 6,
+        paddingHorizontal: 6,
+        paddingVertical: 4,
+        alignItems: 'center',
+    },
+    shortSubstepLabel: {
+        fontSize: 9,
+        color: colors.linenMuted,
+    },
+    shortSubstepPct: {
+        fontSize: 10,
+        fontWeight: typography.fontWeightBold,
+        color: colors.linenDim,
     },
     heroActionsRow: {
         flexDirection: 'row',

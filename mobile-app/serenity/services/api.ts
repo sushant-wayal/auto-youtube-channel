@@ -2,6 +2,141 @@ import { API_BASE_URL } from '../config';
 
 export type JobResult = 'success' | 'failure' | 'skipped' | 'cancelled' | 'running' | null;
 
+export type StageStatus =
+    | 'pending'
+    | 'running'
+    | 'success'
+    | 'failure'
+    | 'skipped'
+    | 'blocked'
+    | 'retrying'
+    | 'cancelled';
+
+export type VisibleStageId =
+    | 'populateIdeas'
+    | 'generateScript'
+    | 'renderScenes'
+    | 'generateVoiceover'
+    | 'assembleLongForm'
+    | 'generateThumbnail'
+    | 'uploadYoutube'
+    | 'shortsProcessing';
+
+export type HeartbeatStatus = {
+    lastBeatAt: string | null;
+    ageMs: number | null;
+    staleAfterMs: number;
+    state: 'alive' | 'stale' | 'unknown';
+};
+
+export type SubstepProgress = {
+    id: string;
+    label: string;
+    status: StageStatus;
+    verifiedPct: number;
+    detail?: string;
+    error?: string;
+};
+
+export type UnitProgress = {
+    index: number;
+    id: string;
+    status: StageStatus;
+    phase?: string;
+    verifiedPct: number;
+    detail?: string;
+    url?: string;
+    provider?: string;
+    fromCheckpoint?: boolean;
+    error?: string;
+};
+
+export type StageProgressView = {
+    stageId: string;
+    label: string;
+    status: StageStatus;
+    measurability: 'direct' | 'partial' | 'opaque' | 'unpredictable';
+    weightPct: number;
+    verifiedPct: number;
+    estimatedPct: number;
+    displayPct: number;
+    isEstimated: boolean;
+    completedUnits: number;
+    totalUnits: number;
+    currentPhase?: string;
+    currentActivity: string;
+    provider?: string;
+    fallbackUsed?: boolean;
+    restoredFromCheckpointCount?: number;
+    units?: UnitProgress[];
+    substeps?: SubstepProgress[];
+    heartbeat: HeartbeatStatus;
+    startedAt?: string;
+    completedAt?: string;
+    updatedAt?: string;
+    error?: { message: string; code?: string; retryable: boolean; attempt: number };
+};
+
+export type ShortProgressView = {
+    shortIndex: number;
+    shortId: string;
+    hook?: string;
+    caption?: string;
+    status: StageStatus;
+    verifiedPct: number;
+    estimatedPct: number;
+    displayPct: number;
+    isEstimated: boolean;
+    currentPhase?: string;
+    currentActivity: string;
+    provider?: string;
+    fallbackUsed?: boolean;
+    substeps?: SubstepProgress[];
+    heartbeat: HeartbeatStatus;
+    youtubeId?: string;
+    videoUrl?: string;
+    scheduledPublishTime?: string;
+    rank?: number;
+    error?: string;
+    errorRetryable?: boolean;
+};
+
+export type PipelineProgressSummary = {
+    runId: string;
+    attempt: number;
+    videoId: string;
+    videoTitle: string;
+    overallStatus: 'running' | 'success' | 'failure' | 'partial_failure';
+    overall: {
+        verifiedPct: number;
+        estimatedPct: number;
+        displayPct: number;
+        completedStages: number;
+        runningStages: number;
+        pendingStages: number;
+        failedStages: number;
+        blockedStages: number;
+        skippedStages: number;
+        totalStages: number;
+        activeActivities: string[];
+        hasStaleWorker: boolean;
+        staleStages: string[];
+        lastUpdatedAt: string;
+    };
+    stages: Record<VisibleStageId, StageProgressView>;
+    shortsProgress: {
+        completed: number;
+        running: number;
+        failed: number;
+        pending: number;
+        total: number;
+        verifiedPct: number;
+        estimatedPct: number;
+        displayPct: number;
+        items: ShortProgressView[];
+    };
+};
+
 export type ShortResult = {
     shortIndex: number;
     shortId: string;
@@ -10,14 +145,20 @@ export type ShortResult = {
     scheduledPublishTime?: string;
     rank?: number;
     caption?: string;
-    status?: 'success' | 'failure' | 'running';
+    status?: StageStatus | 'success' | 'failure' | 'running';
     error?: string;
+    verifiedPct?: number;
+    estimatedPct?: number;
+    displayPct?: number;
+    currentActivity?: string;
+    substeps?: SubstepProgress[];
 };
 
 export type PipelineStatus = {
     overallStatus: 'success' | 'failure' | 'running';
     ranAt: string; // ISO timestamp
     runId?: string | number;       // GitHub Actions workflow run ID
+    attempt?: number;
     videoId: string;
     videoTitle: string;
     description?: string;          // YouTube description from script
@@ -46,6 +187,7 @@ export type PipelineStatus = {
     shortCaptions?: string[];      // paste-ready Instagram Reel captions
     shorts?: ShortResult[];        // per-short YouTube + video URLs
     scriptData?: unknown;          // full raw script object from generate-script
+    errorSummary?: string | null;
     jobs: {
         populateIdeas: JobResult;
         generateScript: JobResult;
@@ -56,6 +198,7 @@ export type PipelineStatus = {
         uploadYoutube: JobResult;
         shortsProcessing: JobResult;
     };
+    progress?: PipelineProgressSummary;
 };
 
 export type PipelineStatusResponse = {
@@ -454,10 +597,11 @@ export const pipelineApi = {
         }
     },
 
-    // Get latest pipeline run status
-    getPipelineStatus: async (): Promise<PipelineStatusResponse> => {
+    // Get latest pipeline run status (or specific runId)
+    getPipelineStatus: async (runId?: string | number): Promise<PipelineStatusResponse> => {
         try {
-            const url = `${API_BASE_URL}/api/pipeline-status?t=${Date.now()}`;
+            const runQuery = runId ? `&runId=${encodeURIComponent(String(runId))}` : '';
+            const url = `${API_BASE_URL}/api/pipeline-status?t=${Date.now()}${runQuery}`;
             console.log('[API] Fetching pipeline status from:', url);
             const response = await fetchWithTimeout(url, {
                 headers: { 'Cache-Control': 'no-cache, no-store', Pragma: 'no-cache' },

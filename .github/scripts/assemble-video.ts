@@ -3,9 +3,17 @@
  * Called by: assemble-video job
  */
 
-import { assembleVideo } from '../../workers/video-assembler/src/index';
+import { assembleVideo, VideoAssemblyProgressEvent } from '../../workers/video-assembler/src/index';
 import { validateConfig } from '../../shared/config';
-import { setJobStatus, setMetadata, getMetadata } from './utils/status-updater';
+import { classifyPipelineError } from '../../shared/progress/error-classifier';
+import type { SubstepProgress } from '../../shared/progress/types';
+import {
+    closeProgressTracker,
+    getMetadata,
+    getProgressTracker,
+    setJobStatus,
+    setMetadata,
+} from './utils/status-updater';
 
 interface ScriptData {
     script: {
@@ -15,6 +23,32 @@ interface ScriptData {
             sceneTitle?: string;
         }>;
     };
+}
+
+function buildAssemblySubsteps(activePhase: VideoAssemblyProgressEvent['phase'], verifiedPct: number): SubstepProgress[] {
+    const phases: Array<{ id: string; label: string; threshold: number }> = [
+        { id: 'scene_prep', label: 'Normalize & SFX', threshold: 50 },
+        { id: 'concat', label: 'Concat Clips', threshold: 60 },
+        { id: 'bgm_mix', label: 'Mix Music', threshold: 70 },
+        { id: 'branding', label: 'Intro/Outro', threshold: 80 },
+        { id: 'upload', label: 'Upload Master', threshold: 100 },
+    ];
+    return phases.map((p, idx) => {
+        const prevThreshold = idx === 0 ? 0 : phases[idx - 1].threshold;
+        const done = verifiedPct >= p.threshold;
+        const active = !done && (activePhase === p.id || (verifiedPct >= prevThreshold && verifiedPct < p.threshold) || (activePhase === 'compress' && p.id === 'upload'));
+        const localPct = done
+            ? 100
+            : active
+                ? Math.max(0, Math.min(99, Math.round(((verifiedPct - prevThreshold) / (p.threshold - prevThreshold)) * 100)))
+                : 0;
+        return {
+            id: p.id,
+            label: p.label,
+            status: done ? 'success' : active ? 'running' : 'pending',
+            verifiedPct: localPct,
+        };
+    });
 }
 
 async function assembleMainVideo(
@@ -37,26 +71,77 @@ async function assembleMainVideo(
 
     console.error(`🧩 Assembling video ${videoId}`);
 
-    const result = await assembleVideo({
-        jobId: videoId,
-        videoId,
-        narration: data.script.narration,
-        perSceneNarration: data.script.scenes.map(s => s.narration),
-        narrationAudios: voiceovers,
-        clips,
-        clipTimings: timings,
-        animationStopTimes: stopTimes,
-        perSceneSoundEvents: soundEvents as any,
-        isShort: false,
-        voiceoverProvider: process.env.VOICEOVER_PROVIDER,
-    });
+    const tracker = getProgressTracker();
+    let currentActivity = `Preparing assembly for ${clips.length} scenes...`;
+    const stopHeartbeat = tracker?.startStageHeartbeat('assembleLongForm', () => currentActivity);
+    const stageStartMs = Date.now();
+    const totalMacroPhases = 5;
 
-    console.error(`✅ Video assembled: ${result.outputUrl}`);
-    return result;
+    try {
+        await tracker?.updateStage('assembleLongForm', {
+            status: 'running',
+            measurability: 'partial',
+            verifiedPct: 0,
+            completedUnits: 0,
+            totalUnits: totalMacroPhases,
+            currentPhase: 'scene_prep',
+            currentActivity,
+            substeps: buildAssemblySubsteps('scene_prep', 0),
+        }, { force: true });
+
+        const result = await assembleVideo({
+            jobId: videoId,
+            videoId,
+            narration: data.script.narration,
+            perSceneNarration: data.script.scenes.map(s => s.narration),
+            narrationAudios: voiceovers,
+            clips,
+            clipTimings: timings,
+            animationStopTimes: stopTimes,
+            perSceneSoundEvents: soundEvents as any,
+            isShort: false,
+            voiceoverProvider: process.env.VOICEOVER_PROVIDER,
+            onProgress: async (ev) => {
+                if (!tracker) return;
+                currentActivity = ev.activity;
+                const substeps = buildAssemblySubsteps(ev.phase, ev.verifiedPct);
+                const completedMacro = substeps.filter(s => s.status === 'success').length;
+                const isMilestone = ev.phase !== 'scene_prep' || ev.phaseRatio === undefined || ev.phaseRatio === 1;
+                await tracker.updateStage('assembleLongForm', {
+                    status: 'running',
+                    measurability: 'partial',
+                    verifiedPct: ev.verifiedPct,
+                    completedUnits: completedMacro,
+                    totalUnits: totalMacroPhases,
+                    currentPhase: ev.phase,
+                    currentActivity: ev.activity,
+                    substeps,
+                }, isMilestone ? { force: true } : { throttleKey: `assemble:${ev.phase}`, minIntervalMs: 1200 });
+            },
+        });
+
+        await tracker?.recordDurationMetric('assembleLongForm', Date.now() - stageStartMs);
+        await tracker?.updateStage('assembleLongForm', {
+            status: 'success',
+            measurability: 'partial',
+            verifiedPct: 100,
+            completedUnits: totalMacroPhases,
+            totalUnits: totalMacroPhases,
+            currentPhase: 'complete',
+            currentActivity: `Master video assembled (${result.duration.toFixed(1)}s)`,
+            substeps: buildAssemblySubsteps('complete', 100),
+        }, { force: true });
+
+        console.error(`✅ Video assembled: ${result.outputUrl}`);
+        return result;
+    } finally {
+        stopHeartbeat?.();
+    }
 }
 
 // Main execution
 (async () => {
+    const tracker = getProgressTracker();
     try {
         const videoId = process.argv[2];
         const scriptData = process.env.SCRIPT_DATA;
@@ -115,6 +200,7 @@ async function assembleMainVideo(
         );
         await setMetadata({ videoUrl: result.outputUrl });
         await setJobStatus('assembleLongForm', 'success');
+        await closeProgressTracker();
 
         // Output for GitHub Actions (hex encoded to avoid secret detection patterns)
         console.log(`video_url=${Buffer.from(result.outputUrl).toString('hex')}`);
@@ -126,7 +212,20 @@ async function assembleMainVideo(
 
         process.exit(0);
     } catch (error) {
-        await setJobStatus('assembleLongForm', 'failure');
+        await setJobStatus('assembleLongForm', 'failure').catch(() => {});
+        if (tracker) {
+            const existing = await tracker.getStageRecord('assembleLongForm').catch(() => null);
+            await tracker.updateStage('assembleLongForm', {
+                status: 'failure',
+                measurability: 'partial',
+                verifiedPct: existing?.verifiedPct ?? 0,
+                completedUnits: existing?.completedUnits ?? 0,
+                totalUnits: 5,
+                currentActivity: 'Video assembly failed',
+                error: classifyPipelineError(error, tracker.attempt),
+            }, { force: true }).catch(() => {});
+        }
+        await closeProgressTracker();
         console.error('❌ Video assembly failed:', error);
         process.exit(1);
     }

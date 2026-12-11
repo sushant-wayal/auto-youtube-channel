@@ -4,6 +4,13 @@ import React, { useEffect, useState, useCallback, useRef } from 'react';
 import CommentReplySection from './CommentReplySection';
 import ChannelSettingsSection from './ChannelSettingsSection';
 import { deduplicateShorts } from '@/lib/shorts-status';
+import type {
+    PipelineProgressSummary,
+    ShortProgressView,
+    StageProgressView,
+    StageStatus,
+    VisibleStageId,
+} from '@/lib/pipeline-progress/types';
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
 import { Button } from '@/components/ui/button';
 import { Label } from '@/components/ui/label';
@@ -46,14 +53,20 @@ type ShortResult = {
     videoUrl?: string;
     scheduledPublishTime?: string;
     rank?: number;
-    status?: 'success' | 'failure' | 'running' | 'pending';
+    status?: StageStatus | 'success' | 'failure' | 'running' | 'pending';
     error?: string;
+    verifiedPct?: number;
+    estimatedPct?: number;
+    displayPct?: number;
+    currentActivity?: string;
+    substeps?: Array<{ id: string; label: string; status: string; verifiedPct: number }>;
 };
 
 type PipelineStatus = {
     overallStatus: 'success' | 'failure' | 'running';
     ranAt: string;
     runId?: string | number;
+    attempt?: number;
     videoId: string;
     videoTitle: string;
     description?: string;
@@ -78,6 +91,7 @@ type PipelineStatus = {
         uploadYoutube: JobResult;
         shortsProcessing: JobResult;
     };
+    progress?: PipelineProgressSummary;
 };
 
 type IdeasQueue = {
@@ -99,27 +113,192 @@ function formatRelativeTime(isoString: string): string {
 
 // ─── StatusBadge ──────────────────────────────────────────────────────────────
 
-function StatusBadge({ result }: { result: JobResult }) {
-    if (!result) {
+function StatusBadge({ result, stageStatus, isStale }: { result: JobResult; stageStatus?: StageStatus; isStale?: boolean }) {
+    if (isStale) {
         return (
-            <span className="inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-xs font-medium bg-gray-100 text-gray-500">
-                –
+            <span className="inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-xs font-medium bg-amber-100 text-amber-800 border border-amber-300">
+                <AlertCircle size={12} />
+                stale
             </span>
         );
     }
-    const config: Record<NonNullable<JobResult>, { classes: string; icon: React.ReactNode; label: string }> = {
+    const effective = stageStatus || (result as StageStatus | null);
+    if (!effective || effective === 'pending') {
+        return (
+            <span className="inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-xs font-medium bg-gray-100 text-gray-500">
+                {effective === 'pending' ? 'pending' : '–'}
+            </span>
+        );
+    }
+    const config: Record<Exclude<StageStatus, 'pending'>, { classes: string; icon: React.ReactNode; label: string }> = {
         success: { classes: 'bg-green-100 text-green-700', icon: <CheckCircle2 size={12} />, label: 'success' },
         failure: { classes: 'bg-red-100 text-red-700', icon: <XCircle size={12} />, label: 'failed' },
         skipped: { classes: 'bg-gray-100 text-gray-500', icon: <MinusCircle size={12} />, label: 'skipped' },
         cancelled: { classes: 'bg-yellow-100 text-yellow-700', icon: <AlertCircle size={12} />, label: 'cancelled' },
+        blocked: { classes: 'bg-slate-100 text-slate-600', icon: <MinusCircle size={12} />, label: 'blocked' },
+        retrying: { classes: 'bg-amber-100 text-amber-700', icon: <RefreshCw size={12} className="animate-spin" />, label: 'retrying' },
         running: { classes: 'bg-purple-100 text-purple-700', icon: <RefreshCw size={12} className="animate-spin" />, label: 'running' },
     };
-    const c = config[result];
+    const c = config[effective] || config.running;
     return (
         <span className={`inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-xs font-medium ${c.classes}`}>
             {c.icon}
             {c.label}
         </span>
+    );
+}
+
+function DualProgressBar({
+    verifiedPct,
+    estimatedPct = 0,
+    status,
+    isStale,
+    heightClass = 'h-2',
+}: {
+    verifiedPct: number;
+    estimatedPct?: number;
+    status: StageStatus | 'partial_failure';
+    isStale?: boolean;
+    heightClass?: string;
+}) {
+    const verified = Math.max(0, Math.min(100, verifiedPct));
+    const est = Math.max(0, Math.min(100 - verified, estimatedPct));
+
+    const verifiedColor =
+        status === 'success'
+            ? 'bg-emerald-500'
+            : status === 'failure' || status === 'cancelled'
+                ? 'bg-red-500'
+                : isStale || status === 'retrying' || status === 'partial_failure'
+                    ? 'bg-amber-500'
+                    : status === 'blocked' || status === 'skipped'
+                        ? 'bg-gray-400'
+                        : 'bg-purple-600';
+
+    const estColor = isStale ? 'bg-amber-300/60' : 'bg-purple-300/75';
+
+    return (
+        <div className={`w-full bg-gray-200/80 rounded-full overflow-hidden flex ${heightClass}`}>
+            {verified > 0 && (
+                <div
+                    className={`${verifiedColor} ${heightClass} transition-all duration-300`}
+                    style={{ width: `${verified}%` }}
+                />
+            )}
+            {est > 0 && (
+                <div
+                    className={`${estColor} ${heightClass} transition-all duration-300 ${isStale ? '' : 'animate-pulse'}`}
+                    style={{
+                        width: `${est}%`,
+                        backgroundImage:
+                            'repeating-linear-gradient(45deg, transparent, transparent 4px, rgba(255,255,255,0.45) 4px, rgba(255,255,255,0.45) 8px)',
+                    }}
+                    title="Estimated in-task progress"
+                />
+            )}
+        </div>
+    );
+}
+
+function StageTelemetryDetails({ stage }: { stage: StageProgressView }) {
+    const hasMeta =
+        stage.provider ||
+        stage.fallbackUsed ||
+        (stage.restoredFromCheckpointCount && stage.restoredFromCheckpointCount > 0) ||
+        stage.heartbeat.state === 'stale';
+
+    return (
+        <div className="space-y-2.5 mb-3">
+            <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-gray-600 bg-gray-50 border rounded-md px-3 py-2">
+                <div className="flex items-center gap-2 min-w-0">
+                    <span className="font-medium text-gray-800 truncate">{stage.currentActivity}</span>
+                    {stage.measurability === 'opaque' && stage.status === 'running' && (
+                        <span className="text-[10px] px-1.5 py-0.5 rounded bg-purple-100 text-purple-700 font-medium shrink-0">
+                            Est. curve
+                        </span>
+                    )}
+                </div>
+                <div className="flex items-center gap-2 shrink-0 text-[11px] font-mono">
+                    <span>{Math.round(stage.verifiedPct)}% verified</span>
+                    {stage.estimatedPct > 0 && (
+                        <span className="text-purple-600">+~{Math.round(stage.estimatedPct)}% est.</span>
+                    )}
+                </div>
+            </div>
+
+            {hasMeta && (
+                <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
+                    {stage.provider && (
+                        <span className="px-2 py-0.5 rounded bg-slate-100 text-slate-700 font-medium uppercase">
+                            Provider: {stage.provider}
+                        </span>
+                    )}
+                    {stage.fallbackUsed && (
+                        <span className="px-2 py-0.5 rounded bg-amber-100 text-amber-800 font-medium">
+                            Fallback active
+                        </span>
+                    )}
+                    {stage.restoredFromCheckpointCount && stage.restoredFromCheckpointCount > 0 ? (
+                        <span className="px-2 py-0.5 rounded bg-emerald-100 text-emerald-800 font-medium">
+                            Restored {stage.restoredFromCheckpointCount} checkpoint(s)
+                        </span>
+                    ) : null}
+                    {stage.heartbeat.state === 'stale' && (
+                        <span className="px-2 py-0.5 rounded bg-amber-100 text-amber-800 font-medium">
+                            Heartbeat stale ({Math.round((stage.heartbeat.ageMs || 0) / 1000)}s ago — estimate paused)
+                        </span>
+                    )}
+                </div>
+            )}
+
+            {stage.units && stage.units.length > 0 && (
+                <div className="flex flex-wrap gap-1.5">
+                    {stage.units.map((u) => {
+                        const pillCls =
+                            u.status === 'success'
+                                ? 'bg-green-50 border-green-200 text-green-700'
+                                : u.status === 'failure'
+                                    ? 'bg-red-50 border-red-200 text-red-700'
+                                    : u.status === 'running' || u.status === 'retrying'
+                                        ? 'bg-purple-50 border-purple-200 text-purple-700'
+                                        : 'bg-gray-50 border-gray-200 text-gray-500';
+                        return (
+                            <span
+                                key={u.id}
+                                className={`inline-flex items-center gap-1 px-2 py-0.5 rounded border text-[11px] font-medium ${pillCls}`}
+                                title={u.error || u.detail || u.id}
+                            >
+                                #{u.index + 1}
+                                {u.status === 'success' ? (u.fromCheckpoint ? ' ♻' : ' ✓') : u.status === 'failure' ? ' ✕' : u.status === 'running' ? ` ${Math.round(u.verifiedPct)}%` : ''}
+                            </span>
+                        );
+                    })}
+                </div>
+            )}
+
+            {stage.substeps && stage.substeps.length > 0 && (
+                <div className="grid grid-cols-2 sm:grid-cols-5 gap-1.5">
+                    {stage.substeps.map((sub) => {
+                        const cls =
+                            sub.status === 'success'
+                                ? 'bg-green-50 border-green-200 text-green-700'
+                                : sub.status === 'failure'
+                                    ? 'bg-red-50 border-red-200 text-red-700'
+                                    : sub.status === 'running'
+                                        ? 'bg-purple-50 border-purple-200 text-purple-700'
+                                        : 'bg-gray-50 border-gray-200 text-gray-500';
+                        return (
+                            <div key={sub.id} className={`px-2 py-1 rounded border text-[11px] flex items-center justify-between gap-1 ${cls}`}>
+                                <span className="truncate">{sub.label}</span>
+                                <span className="font-mono shrink-0">
+                                    {sub.status === 'success' ? '✓' : sub.status === 'skipped' ? '–' : `${sub.verifiedPct}%`}
+                                </span>
+                            </div>
+                        );
+                    })}
+                </div>
+            )}
+        </div>
     );
 }
 
@@ -354,47 +533,111 @@ function AssembledVideoOutput({ url }: { url: string }) {
     );
 }
 
-function ShortsOutput({ shorts, shortHooks }: { shorts?: ShortResult[]; shortHooks?: string[] }) {
+function ShortsOutput({
+    shorts,
+    shortHooks,
+    shortProgressItems,
+}: {
+    shorts?: ShortResult[];
+    shortHooks?: string[];
+    shortProgressItems?: ShortProgressView[];
+}) {
     if (!shorts || shorts.length === 0) {
         return <p className="text-xs text-gray-500 italic">No shorts data available yet.</p>;
     }
 
-    // Deduplicate shorts by shortIndex so rerun updates the existing short entry
     const { shorts: deduplicatedShorts } = deduplicateShorts(shorts);
+    const progressMap = new Map<number, ShortProgressView>();
+    for (const p of shortProgressItems || []) {
+        progressMap.set(p.shortIndex, p);
+    }
 
     return (
-        <div className="space-y-2">
-            {deduplicatedShorts.map((s) => (
-                <div key={s.shortIndex} className="flex items-start justify-between gap-3 border rounded-lg p-3 bg-gray-50">
-                    <div className="flex-1 min-w-0">
-                        <div className="flex items-center gap-2">
-                            <p className="text-sm font-medium">Short {s.shortIndex + 1}</p>
-                            {s.status === 'failure' && (
-                                <span className="text-[10px] font-semibold px-1.5 py-0.5 rounded bg-red-100 text-red-700">Failed</span>
-                            )}
-                            {s.status === 'running' && (
-                                <span className="text-[10px] font-semibold px-1.5 py-0.5 rounded bg-blue-100 text-blue-700 animate-pulse">Running</span>
-                            )}
-                            {s.status === 'success' && (
-                                <span className="text-[10px] font-semibold px-1.5 py-0.5 rounded bg-green-100 text-green-700">Ready</span>
-                            )}
+        <div className="space-y-2.5">
+            {deduplicatedShorts.map((s) => {
+                const prog = progressMap.get(s.shortIndex);
+                const status = prog?.status || s.status || 'pending';
+                const displayPct = prog ? prog.displayPct : (s.displayPct ?? (status === 'success' ? 100 : 0));
+                const verifiedPct = prog ? prog.verifiedPct : (s.verifiedPct ?? (status === 'success' ? 100 : 0));
+                const estimatedPct = prog ? prog.estimatedPct : (s.estimatedPct ?? 0);
+                const substeps = prog?.substeps || s.substeps;
+                const activity = prog?.currentActivity || s.currentActivity;
+
+                return (
+                    <div key={s.shortIndex} className="border rounded-lg p-3 bg-gray-50 space-y-2">
+                        <div className="flex items-start justify-between gap-3">
+                            <div className="flex-1 min-w-0">
+                                <div className="flex items-center gap-2 flex-wrap">
+                                    <p className="text-sm font-medium">Short {s.shortIndex + 1}</p>
+                                    <span className="text-xs font-mono font-semibold text-gray-700">
+                                        {Math.round(displayPct)}%
+                                    </span>
+                                    {status === 'failure' && (
+                                        <span className="text-[10px] font-semibold px-1.5 py-0.5 rounded bg-red-100 text-red-700">Failed</span>
+                                    )}
+                                    {(status === 'running' || status === 'retrying') && (
+                                        <span className="text-[10px] font-semibold px-1.5 py-0.5 rounded bg-purple-100 text-purple-700 animate-pulse">
+                                            {status === 'retrying' ? 'Retrying' : 'Running'}
+                                        </span>
+                                    )}
+                                    {status === 'success' && (
+                                        <span className="text-[10px] font-semibold px-1.5 py-0.5 rounded bg-green-100 text-green-700">Ready</span>
+                                    )}
+                                    {prog?.heartbeat.state === 'stale' && (
+                                        <span className="text-[10px] font-semibold px-1.5 py-0.5 rounded bg-amber-100 text-amber-800">Stale</span>
+                                    )}
+                                </div>
+                                {shortHooks?.[s.shortIndex] && (
+                                    <p className="text-xs text-gray-600 mt-0.5 line-clamp-2">{shortHooks[s.shortIndex]}</p>
+                                )}
+                                {activity && (
+                                    <p className="text-[11px] text-gray-500 mt-0.5">{activity}</p>
+                                )}
+                                {s.scheduledPublishTime && (
+                                    <p className="text-xs text-gray-400 mt-0.5">Scheduled: {s.scheduledPublishTime}</p>
+                                )}
+                                {s.error && status === 'failure' && (
+                                    <p className="text-xs text-red-600 mt-0.5">{s.error}</p>
+                                )}
+                            </div>
+                            <div className="flex items-center gap-2 shrink-0">
+                                {s.youtubeId ? <YouTubeButton youtubeId={s.youtubeId} label="YouTube" /> : null}
+                                {s.videoUrl && <CopyButton text={s.videoUrl} />}
+                            </div>
                         </div>
-                        {shortHooks?.[s.shortIndex] && (
-                            <p className="text-xs text-gray-600 mt-0.5 line-clamp-2">{shortHooks[s.shortIndex]}</p>
-                        )}
-                        {s.scheduledPublishTime && (
-                            <p className="text-xs text-gray-400 mt-0.5">Scheduled: {s.scheduledPublishTime}</p>
-                        )}
-                        {s.error && s.status === 'failure' && (
-                            <p className="text-xs text-red-600 mt-0.5">{s.error}</p>
+
+                        <DualProgressBar
+                            verifiedPct={verifiedPct}
+                            estimatedPct={estimatedPct}
+                            status={status as StageStatus}
+                            isStale={prog?.heartbeat.state === 'stale'}
+                            heightClass="h-1.5"
+                        />
+
+                        {substeps && substeps.length > 0 && (
+                            <div className="grid grid-cols-4 gap-1.5">
+                                {substeps.map((sub) => (
+                                    <div
+                                        key={sub.id}
+                                        className={`px-1.5 py-0.5 rounded border text-[10px] flex items-center justify-between ${
+                                            sub.status === 'success'
+                                                ? 'bg-green-50 border-green-200 text-green-700'
+                                                : sub.status === 'failure'
+                                                    ? 'bg-red-50 border-red-200 text-red-700'
+                                                    : sub.status === 'running'
+                                                        ? 'bg-purple-50 border-purple-200 text-purple-700'
+                                                        : 'bg-white border-gray-200 text-gray-400'
+                                        }`}
+                                    >
+                                        <span>{sub.label}</span>
+                                        <span className="font-mono">{sub.status === 'success' ? '✓' : `${sub.verifiedPct}%`}</span>
+                                    </div>
+                                ))}
+                            </div>
                         )}
                     </div>
-                    <div className="flex items-center gap-2 shrink-0">
-                        {s.youtubeId ? <YouTubeButton youtubeId={s.youtubeId} label="YouTube" /> : null}
-                        {s.videoUrl && <CopyButton text={s.videoUrl} />}
-                    </div>
-                </div>
-            ))}
+                );
+            })}
         </div>
     );
 }
@@ -488,15 +731,22 @@ function PipelineSection() {
         setLoading(false);
     };
 
-    // Parity with mobile app (PipelineStatusScreen):
+    const progress = status?.progress;
     const jobsRecord = (status?.jobs || {}) as Record<string, JobResult>;
-    const completedJobsCount = Object.values(jobsRecord).filter(v => v === 'success').length;
-    const runningJobsCount = Object.values(jobsRecord).filter(v => v === 'running').length;
-    const failedJobsCount = Object.values(jobsRecord).filter(v => v === 'failure').length;
+    const completedJobsCount = progress?.overall.completedStages ?? Object.values(jobsRecord).filter(v => v === 'success').length;
+    const runningJobsCount = progress?.overall.runningStages ?? Object.values(jobsRecord).filter(v => v === 'running').length;
+    const failedJobsCount = progress?.overall.failedStages ?? Object.values(jobsRecord).filter(v => v === 'failure').length;
+    const pendingJobsCount = progress?.overall.pendingStages ?? 0;
+    const blockedJobsCount = progress?.overall.blockedStages ?? 0;
+    const totalStagesCount = progress?.overall.totalStages ?? 8;
+
+    const overallDisplayPct = progress?.overall.displayPct ?? (completedJobsCount / 8) * 100;
+    const overallVerifiedPct = progress?.overall.verifiedPct ?? overallDisplayPct;
+    const overallEstimatedPct = progress?.overall.estimatedPct ?? 0;
 
     const hasActiveRun = Boolean(status && (status.overallStatus === 'running' || runningJobsCount > 0));
-    const isPipelineFailedState = Boolean(status && (status.overallStatus === 'failure' || failedJobsCount > 0));
-    const isPipelineFailed = Boolean(isPipelineFailedState && completedJobsCount < 8);
+    const isPipelineFailedState = Boolean(status && (status.overallStatus === 'failure' || failedJobsCount > 0 || progress?.overallStatus === 'partial_failure'));
+    const isPipelineFailed = Boolean(isPipelineFailedState && completedJobsCount < totalStagesCount);
     const isRunning = Boolean(status && !isPipelineFailedState && hasActiveRun);
     const isSuccess = Boolean(status && !isPipelineFailedState && !isRunning && status.overallStatus === 'success');
 
@@ -533,19 +783,23 @@ function PipelineSection() {
         };
     }, [hasActiveRun, load]);
 
+    const stageView = (id: VisibleStageId) => progress?.stages?.[id];
+
     const jobItems = status ? [
         {
-            key: 'populateIdeas',
+            key: 'populateIdeas' as VisibleStageId,
             title: 'Populate Ideas',
             icon: <Lightbulb size={16} />,
             result: status.jobs.populateIdeas,
+            stage: stageView('populateIdeas'),
             content: <IdeasOutput ideas={status.ideasAdded} />,
         },
         {
-            key: 'generateScript',
+            key: 'generateScript' as VisibleStageId,
             title: 'Generate Script',
             icon: <FileText size={16} />,
             result: status.jobs.generateScript,
+            stage: stageView('generateScript'),
             content: (
                 <ScriptOutput
                     title={status.videoTitle}
@@ -557,10 +811,11 @@ function PipelineSection() {
             ),
         },
         {
-            key: 'renderScenes',
+            key: 'renderScenes' as VisibleStageId,
             title: 'Render Scenes',
             icon: <Film size={16} />,
             result: status.jobs.renderScenes,
+            stage: stageView('renderScenes'),
             content: status.jobs.renderScenes === 'running' ? (
                 <div className="space-y-3">
                     <div className="flex items-center gap-2.5 p-3 text-sm text-purple-700 bg-purple-50/70 border border-purple-200/60 rounded-lg">
@@ -568,9 +823,10 @@ function PipelineSection() {
                         <div>
                             <p className="font-medium">Scene rendering in progress...</p>
                             <p className="text-xs text-purple-600 mt-0.5">
-                                {status.sceneUrls && status.sceneUrls.length > 0
-                                    ? `${status.sceneUrls.length} of ${status.sceneNarrations?.length || 7} scenes rendered`
-                                    : `Rendering visual scenes for ${status.sceneNarrations?.length || 7} scenes`}
+                                {stageView('renderScenes')?.currentActivity ||
+                                    (status.sceneUrls && status.sceneUrls.length > 0
+                                        ? `${status.sceneUrls.length} of ${status.sceneNarrations?.length || 7} scenes rendered`
+                                        : `Rendering visual scenes for ${status.sceneNarrations?.length || 7} scenes`)}
                             </p>
                         </div>
                     </div>
@@ -585,10 +841,11 @@ function PipelineSection() {
             ),
         },
         {
-            key: 'generateVoiceover',
+            key: 'generateVoiceover' as VisibleStageId,
             title: 'Generate Voiceover',
             icon: <Mic size={16} />,
             result: status.jobs.generateVoiceover,
+            stage: stageView('generateVoiceover'),
             content: status.jobs.generateVoiceover === 'running' ? (
                 <div className="space-y-3">
                     <div className="flex items-center gap-2.5 p-3 text-sm text-amber-700 bg-amber-50/70 border border-amber-200/60 rounded-lg">
@@ -596,9 +853,10 @@ function PipelineSection() {
                         <div>
                             <p className="font-medium">Voiceover synthesis in progress...</p>
                             <p className="text-xs text-amber-600 mt-0.5">
-                                {status.voiceoverUrls && status.voiceoverUrls.length > 0
-                                    ? `${status.voiceoverUrls.length} of ${status.sceneNarrations?.length || 7} scene audio tracks ready`
-                                    : `Synthesizing neural voiceover for ${status.sceneNarrations?.length || 7} scenes`}
+                                {stageView('generateVoiceover')?.currentActivity ||
+                                    (status.voiceoverUrls && status.voiceoverUrls.length > 0
+                                        ? `${status.voiceoverUrls.length} of ${status.sceneNarrations?.length || 7} scene audio tracks ready`
+                                        : `Synthesizing neural voiceover for ${status.sceneNarrations?.length || 7} scenes`)}
                             </p>
                         </div>
                     </div>
@@ -613,38 +871,48 @@ function PipelineSection() {
             ),
         },
         {
-            key: 'assembleLongForm',
+            key: 'assembleLongForm' as VisibleStageId,
             title: 'Assemble Video',
             icon: <Settings2 size={16} />,
             result: status.jobs.assembleLongForm,
+            stage: stageView('assembleLongForm'),
             content: status.videoUrl
                 ? <AssembledVideoOutput url={status.videoUrl} />
                 : <p className="text-xs text-gray-500 italic">No assembled video URL.</p>,
         },
         {
-            key: 'generateThumbnail',
+            key: 'generateThumbnail' as VisibleStageId,
             title: 'Generate Thumbnail',
             icon: <ImageIcon size={16} />,
             result: status.jobs.generateThumbnail,
+            stage: stageView('generateThumbnail'),
             content: status.thumbnailUrl
                 ? <ThumbnailOutput url={status.thumbnailUrl} />
                 : <p className="text-xs text-gray-500 italic">No thumbnail URL.</p>,
         },
         {
-            key: 'uploadYoutube',
+            key: 'uploadYoutube' as VisibleStageId,
             title: 'Upload to YouTube',
             icon: <Youtube size={16} />,
             result: status.jobs.uploadYoutube,
+            stage: stageView('uploadYoutube'),
             content: status.youtubeId
                 ? <div className="flex"><YouTubeButton youtubeId={status.youtubeId} /></div>
                 : <p className="text-xs text-gray-500 italic">No YouTube ID available.</p>,
         },
         {
-            key: 'shortsProcessing',
+            key: 'shortsProcessing' as VisibleStageId,
             title: 'Shorts Processing',
             icon: <PlayCircle size={16} />,
             result: status.jobs.shortsProcessing,
-            content: <ShortsOutput shorts={status.shorts} shortHooks={status.shortHooks} />,
+            stage: stageView('shortsProcessing'),
+            content: (
+                <ShortsOutput
+                    shorts={status.shorts}
+                    shortHooks={status.shortHooks}
+                    shortProgressItems={progress?.shortsProgress?.items}
+                />
+            ),
         },
     ] : [];
 
@@ -733,15 +1001,30 @@ function PipelineSection() {
                                                 ? 'text-purple-800'
                                                 : 'text-green-800'
                                         }`}>
-                                            {isPipelineFailedState
+                                            {progress?.overallStatus === 'partial_failure'
+                                                ? 'Completed with Non-blocking Error ⚠️'
+                                                : isPipelineFailedState
                                                 ? 'Pipeline Failed ❌'
                                                 : isRunning
                                                 ? 'Pipeline Running... ⏳'
                                                 : 'Pipeline Succeeded ✅'}
                                         </p>
-                                        <span className="text-xs px-2 py-0.5 rounded-full font-medium bg-white/80 border text-gray-700 shadow-2xs">
-                                            {completedJobsCount} of 8 Stages Complete
+                                        <span className="text-xs px-2.5 py-0.5 rounded-full font-bold bg-white border text-gray-900 shadow-2xs font-mono">
+                                            {Math.round(overallDisplayPct)}%
                                         </span>
+                                        <span className="text-xs px-2 py-0.5 rounded-full font-medium bg-white/80 border text-gray-700 shadow-2xs">
+                                            {completedJobsCount} of {totalStagesCount} Stages Complete
+                                        </span>
+                                        {pendingJobsCount > 0 && (
+                                            <span className="text-xs px-2 py-0.5 rounded-full font-medium bg-gray-100 text-gray-700 border border-gray-200">
+                                                {pendingJobsCount} Pending
+                                            </span>
+                                        )}
+                                        {blockedJobsCount > 0 && (
+                                            <span className="text-xs px-2 py-0.5 rounded-full font-medium bg-slate-100 text-slate-700 border border-slate-200">
+                                                {blockedJobsCount} Blocked
+                                            </span>
+                                        )}
                                         {failedJobsCount > 0 && (
                                             <span className="text-xs px-2 py-0.5 rounded-full font-medium bg-red-100 text-red-800 border border-red-200">
                                                 {failedJobsCount} {failedJobsCount === 1 ? 'Job' : 'Jobs'} Failed
@@ -756,10 +1039,37 @@ function PipelineSection() {
                                     {status.videoTitle && (
                                         <p className="text-sm font-medium text-gray-800 mt-1 truncate">{status.videoTitle}</p>
                                     )}
-                                    {status.ranAt && (
-                                        <p className="text-xs text-gray-500 mt-0.5">
-                                            {formatRelativeTime(status.ranAt)} · {new Date(status.ranAt).toLocaleString()}
-                                        </p>
+                                    <div className="mt-2.5 space-y-1">
+                                        <DualProgressBar
+                                            verifiedPct={overallVerifiedPct}
+                                            estimatedPct={overallEstimatedPct}
+                                            status={progress?.overallStatus || status.overallStatus}
+                                            isStale={progress?.overall.hasStaleWorker}
+                                            heightClass="h-2.5"
+                                        />
+                                        <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-gray-600">
+                                            <span>
+                                                {overallEstimatedPct > 0
+                                                    ? `${Math.round(overallVerifiedPct)}% verified · ~${Math.round(overallEstimatedPct)}% est.`
+                                                    : `${Math.round(overallVerifiedPct)}% verified`}
+                                                {status.runId ? ` · Run #${status.runId}${status.attempt && status.attempt > 1 ? ` (attempt ${status.attempt})` : ''}` : ''}
+                                            </span>
+                                            <span>
+                                                Updated {formatRelativeTime(progress?.overall.lastUpdatedAt || status.ranAt)}
+                                            </span>
+                                        </div>
+                                    </div>
+                                    {progress?.overall.activeActivities && progress.overall.activeActivities.length > 0 && (
+                                        <div className="mt-2 text-xs text-purple-800 bg-purple-100/60 border border-purple-200/70 rounded px-2.5 py-1.5 space-y-0.5">
+                                            {progress.overall.activeActivities.map((act, idx) => (
+                                                <p key={idx} className="truncate">• {act}</p>
+                                            ))}
+                                        </div>
+                                    )}
+                                    {progress?.overall.hasStaleWorker && (
+                                        <div className="mt-2 text-xs text-amber-800 bg-amber-100/80 border border-amber-300 rounded px-2.5 py-1.5">
+                                            ⚠️ Worker heartbeat stale in: {progress.overall.staleStages.join(', ')}. Progress estimate paused until heartbeat resumes.
+                                        </div>
                                     )}
                                     {status.errorSummary && (
                                         <div className="mt-2 text-xs font-mono text-red-700 bg-red-100/70 p-2 rounded border border-red-200">
@@ -839,29 +1149,73 @@ function PipelineSection() {
                         <div>
                             <p className="text-sm font-semibold mb-2">Pipeline Jobs</p>
                             <Accordion type="multiple" className="border rounded-lg divide-y">
-                                {jobItems.map((job) => (
-                                    <AccordionItem key={job.key} value={job.key} className="border-0 last:border-0">
-                                        <AccordionTrigger className="px-4 hover:no-underline [&>svg]:ml-2">
-                                            <div className="flex items-center gap-2 flex-1 min-w-0">
-                                                <span className="text-gray-500 shrink-0">{job.icon}</span>
-                                                <span className="font-medium text-sm">{job.title}</span>
-                                            </div>
-                                            <div className="shrink-0 mr-1">
-                                                <StatusBadge result={job.result} />
-                                            </div>
-                                        </AccordionTrigger>
-                                        <AccordionContent className="px-4 pb-4">
-                                            {job.result === 'failure' && (
-                                                <JobFailureNotice
-                                                    jobTitle={job.title}
-                                                    onRerun={handleRerunFailed}
-                                                    rerunning={rerunning}
-                                                />
-                                            )}
-                                            {job.content}
-                                        </AccordionContent>
-                                    </AccordionItem>
-                                ))}
+                                {jobItems.map((job) => {
+                                    const st = job.stage;
+                                    const isStale = st?.heartbeat.state === 'stale';
+                                    const displayPct = st?.displayPct ?? (job.result === 'success' ? 100 : 0);
+                                    const verifiedPct = st?.verifiedPct ?? (job.result === 'success' ? 100 : 0);
+                                    const estimatedPct = st?.estimatedPct ?? 0;
+                                    const showUnits = st && st.totalUnits > 1;
+                                    const pctText =
+                                        st?.measurability === 'unpredictable' && st.status === 'running' && displayPct === 0
+                                            ? 'Active'
+                                            : st?.isEstimated
+                                                ? `~${Math.round(displayPct)}%`
+                                                : `${Math.round(displayPct)}%`;
+
+                                    return (
+                                        <AccordionItem key={job.key} value={job.key} className="border-0 last:border-0">
+                                            <AccordionTrigger className="px-4 py-3 hover:no-underline [&>svg]:ml-2">
+                                                <div className="flex flex-col gap-1.5 flex-1 min-w-0 pr-3">
+                                                    <div className="flex items-center justify-between gap-2">
+                                                        <div className="flex items-center gap-2 min-w-0">
+                                                            <span className="text-gray-500 shrink-0">{job.icon}</span>
+                                                            <span className="font-medium text-sm truncate">{job.title}</span>
+                                                            {showUnits && (
+                                                                <span className="text-[11px] font-mono text-gray-500 shrink-0">
+                                                                    ({st.completedUnits}/{st.totalUnits})
+                                                                </span>
+                                                            )}
+                                                        </div>
+                                                        <div className="flex items-center gap-2 shrink-0">
+                                                            <span className="text-xs font-mono font-semibold text-gray-700">
+                                                                {pctText}
+                                                            </span>
+                                                            <StatusBadge
+                                                                result={job.result}
+                                                                stageStatus={st?.status}
+                                                                isStale={isStale}
+                                                            />
+                                                        </div>
+                                                    </div>
+                                                    <DualProgressBar
+                                                        verifiedPct={verifiedPct}
+                                                        estimatedPct={estimatedPct}
+                                                        status={st?.status || (job.result as StageStatus) || 'pending'}
+                                                        isStale={isStale}
+                                                        heightClass="h-1.5"
+                                                    />
+                                                    {st?.currentActivity && (
+                                                        <p className="text-[11px] text-gray-500 truncate text-left font-normal">
+                                                            {st.currentActivity}
+                                                        </p>
+                                                    )}
+                                                </div>
+                                            </AccordionTrigger>
+                                            <AccordionContent className="px-4 pb-4">
+                                                {(job.result === 'failure' || st?.status === 'failure') && (
+                                                    <JobFailureNotice
+                                                        jobTitle={st?.error?.message ? `${job.title} (${st.error.message})` : job.title}
+                                                        onRerun={handleRerunFailed}
+                                                        rerunning={rerunning}
+                                                    />
+                                                )}
+                                                {st && <StageTelemetryDetails stage={st} />}
+                                                {job.content}
+                                            </AccordionContent>
+                                        </AccordionItem>
+                                    );
+                                })}
                             </Accordion>
                         </div>
                     </div>

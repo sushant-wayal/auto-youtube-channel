@@ -11,7 +11,13 @@
 import Redis from 'ioredis';
 import { runIdeaSelector } from '../../workers/idea-selector/src/index';
 import { SeriesManager } from '../../shared/services/series-manager';
-import { initPipeline, setJobStatus, pushArrayItem } from './utils/status-updater';
+import { classifyPipelineError } from '../../shared/progress/error-classifier';
+import {
+    closeProgressTracker,
+    getProgressTracker,
+    pushArrayItem,
+    setJobStatus,
+} from './utils/status-updater';
 
 const QUEUE_KEY = 'video:ideas';
 const TARGET_QUEUE_SIZE = parseInt(process.env.TARGET_QUEUE_SIZE || '6', 10); // Target ideas in queue (max 6 unless manually added)
@@ -27,6 +33,10 @@ async function checkQueueAndPopulate(): Promise<void> {
 
     const redis = new Redis(redisUrl);
     const seriesManager = new SeriesManager();
+    const tracker = getProgressTracker();
+    const stageStartMs = Date.now();
+    let currentActivity = 'Checking ideas queue & auditing series...';
+    const stopHeartbeat = tracker?.startStageHeartbeat('populateIdeas', () => currentActivity);
 
     try {
         const [storedGenre, storedGenrePrompt] = await Promise.all([
@@ -41,11 +51,17 @@ async function checkQueueAndPopulate(): Promise<void> {
             process.env.CHANNEL_GENRE_PROMPT = storedGenrePrompt;
         }
 
-        const shouldInitPipeline = process.env.INIT_PIPELINE === 'true' && !!process.env.GITHUB_RUN_ID;
-        if (shouldInitPipeline) {
-            await initPipeline('pending...', 'Initializing Pipeline...', process.env.GITHUB_RUN_ID);
-            await setJobStatus('populateIdeas', 'running');
-        }
+        await setJobStatus('populateIdeas', 'running');
+        await tracker?.updateStage('populateIdeas', {
+            status: 'running',
+            measurability: 'partial',
+            verifiedPct: 5,
+            completedUnits: 0,
+            totalUnits: 1,
+            currentPhase: 'audit',
+            currentActivity,
+            staleAfterMs: 120_000,
+        }, { force: true });
 
         const addedTopics: string[] = [];
 
@@ -59,6 +75,17 @@ async function checkQueueAndPopulate(): Promise<void> {
 
         // 2. Evaluate if a new series should be auto-initiated by AI Strategist (strictly throttled)
         try {
+            currentActivity = 'Evaluating series auto-initiation...';
+            await tracker?.updateStage('populateIdeas', {
+                status: 'running',
+                measurability: 'partial',
+                verifiedPct: 15,
+                completedUnits: 0,
+                totalUnits: 1,
+                currentPhase: 'series_strategist',
+                currentActivity,
+                staleAfterMs: 120_000,
+            }, { force: true });
             console.error(`🧠 Checking series strategist auto-initiation...`);
             await seriesManager.autoInitiateSeriesIfNeeded();
         } catch (stratErr) {
@@ -68,6 +95,7 @@ async function checkQueueAndPopulate(): Promise<void> {
         // 3. Inspect current queue balance (Series vs Standalone)
         let existingIdeas = await redis.lrange(QUEUE_KEY, 0, -1);
         let currentSize = existingIdeas.length;
+        const slotsNeeded = Math.max(0, TARGET_QUEUE_SIZE - currentSize);
         console.error(`📊 Initial ideas queue size: ${currentSize} (target: ${TARGET_QUEUE_SIZE})`);
 
         let currentSeriesCount = 0;
@@ -92,6 +120,7 @@ async function checkQueueAndPopulate(): Promise<void> {
             console.error(`📚 Scheduling up to ${slotsToFill} series episode(s) to maintain healthy queue balance...`);
             while (currentSeriesCount < MAX_SERIES_IN_QUEUE && currentSize < TARGET_QUEUE_SIZE) {
                 try {
+                    currentActivity = `Scheduling series episode (${addedTopics.length + 1}/${slotsNeeded})...`;
                     const scheduledSeries = await seriesManager.scheduleNextEpisode();
                     if (scheduledSeries && typeof scheduledSeries === 'object' && scheduledSeries.topic) {
                         console.error(`✅ Scheduled series episode: "${scheduledSeries.topic}" (Series: ${scheduledSeries.seriesTitle || 'Active'})`);
@@ -99,6 +128,17 @@ async function checkQueueAndPopulate(): Promise<void> {
                         await pushArrayItem('ideasAdded', scheduledSeries.topic);
                         currentSeriesCount++;
                         currentSize++;
+                        const pct = slotsNeeded > 0 ? 20 + (addedTopics.length / slotsNeeded) * 75 : 95;
+                        await tracker?.updateStage('populateIdeas', {
+                            status: 'running',
+                            measurability: 'partial',
+                            verifiedPct: Math.min(95, pct),
+                            completedUnits: addedTopics.length,
+                            totalUnits: Math.max(1, slotsNeeded),
+                            currentPhase: 'schedule_series',
+                            currentActivity: `Added series episode ${addedTopics.length}/${slotsNeeded}`,
+                            staleAfterMs: 120_000,
+                        }, { force: true });
                     } else {
                         break;
                     }
@@ -123,9 +163,33 @@ async function checkQueueAndPopulate(): Promise<void> {
             return item;
         });
 
+        const expectedSlotMs = tracker
+            ? await tracker.getExpectedDurationMs('populateIdeas:slot', 35_000)
+            : 35_000;
+
         // 5. Fill ALL remaining slots with standalone topics using idea-selector
         while (currentSize < TARGET_QUEUE_SIZE) {
+            const slotStartIso = new Date().toISOString();
+            const basePct = slotsNeeded > 0 ? 20 + (addedTopics.length / slotsNeeded) * 75 : 20;
+            const spanPct = slotsNeeded > 0 ? 75 / slotsNeeded : 75;
+            currentActivity = `Selecting standalone topic (${currentSize + 1}/${TARGET_QUEUE_SIZE})...`;
+            await tracker?.updateStage('populateIdeas', {
+                status: 'running',
+                measurability: 'partial',
+                verifiedPct: Math.min(95, basePct),
+                activeUnitBasePct: Math.min(95, basePct),
+                activeUnitSpanPct: spanPct,
+                phaseStartedAt: slotStartIso,
+                expectedPhaseDurationMs: expectedSlotMs,
+                completedUnits: addedTopics.length,
+                totalUnits: Math.max(1, slotsNeeded),
+                currentPhase: 'select_standalone',
+                currentActivity,
+                staleAfterMs: 120_000,
+            }, { force: true });
+
             console.error(`\n🚀 Populating standalone idea (${currentSize + 1}/${TARGET_QUEUE_SIZE} queue slots)...`);
+            const slotBegin = Date.now();
             const result = await runIdeaSelector({
                 existingQueueIdeas: cleanQueueTopics,
             });
@@ -135,6 +199,8 @@ async function checkQueueAndPopulate(): Promise<void> {
                 break;
             }
 
+            await tracker?.recordDurationMetric('populateIdeas:slot', Date.now() - slotBegin);
+
             const topic = result.selectedTopic.topic;
             console.error(`📝 Selected standalone topic: "${topic}"`);
             console.error(`📊 Performance score: ${result.selectedTopic.estimatedPerformance.score}/100`);
@@ -142,12 +208,25 @@ async function checkQueueAndPopulate(): Promise<void> {
             // Add the topic to Redis queue
             await redis.rpush(QUEUE_KEY, topic);
             addedTopics.push(topic);
+            cleanQueueTopics.push(topic);
             await pushArrayItem('ideasAdded', topic);
             console.error(`✅ Added standalone topic to Redis queue (${QUEUE_KEY})`);
 
             // Refresh existing ideas list so next iteration avoids duplicating this topic
             existingIdeas = await redis.lrange(QUEUE_KEY, 0, -1);
             currentSize = existingIdeas.length;
+
+            const donePct = slotsNeeded > 0 ? 20 + (addedTopics.length / slotsNeeded) * 75 : 95;
+            await tracker?.updateStage('populateIdeas', {
+                status: 'running',
+                measurability: 'partial',
+                verifiedPct: Math.min(95, donePct),
+                completedUnits: addedTopics.length,
+                totalUnits: Math.max(1, slotsNeeded),
+                currentPhase: 'select_standalone',
+                currentActivity: `Added topic ${addedTopics.length}/${Math.max(1, slotsNeeded)}: ${topic}`,
+                staleAfterMs: 120_000,
+            }, { force: true });
         }
 
         console.error(`\n✅ Finished idea population. Final queue size: ${currentSize}. New ideas added this run: ${addedTopics.length}`);
@@ -155,21 +234,45 @@ async function checkQueueAndPopulate(): Promise<void> {
         // Output added topics for GitHub Actions pipeline-summary
         console.log(`ideas_added=${JSON.stringify(addedTopics)}`);
 
+        await tracker?.recordDurationMetric('populateIdeas', Date.now() - stageStartMs);
+        await setJobStatus('populateIdeas', 'success');
+        await tracker?.updateStage('populateIdeas', {
+            status: 'success',
+            measurability: 'partial',
+            verifiedPct: 100,
+            completedUnits: addedTopics.length > 0 ? addedTopics.length : 1,
+            totalUnits: addedTopics.length > 0 ? addedTopics.length : 1,
+            currentPhase: 'complete',
+            currentActivity: addedTopics.length > 0
+                ? `Added ${addedTopics.length} topic(s) to queue`
+                : 'Queue already full (0 added)',
+            staleAfterMs: 120_000,
+        }, { force: true });
+
         await redis.quit();
         await seriesManager.close();
-        if (shouldInitPipeline) {
-            await setJobStatus('populateIdeas', 'success');
-        }
         console.error(`✅ Ideas queue check & populate completed successfully`);
 
     } catch (error) {
-        await redis.quit();
-        await seriesManager.close();
-        if (process.env.INIT_PIPELINE === 'true' && !!process.env.GITHUB_RUN_ID) {
-            await setJobStatus('populateIdeas', 'failure');
+        await redis.quit().catch(() => {});
+        await seriesManager.close().catch(() => {});
+        await setJobStatus('populateIdeas', 'failure').catch(() => {});
+        if (tracker) {
+            await tracker.updateStage('populateIdeas', {
+                status: 'failure',
+                measurability: 'partial',
+                verifiedPct: 0,
+                completedUnits: 0,
+                totalUnits: 1,
+                currentActivity: 'Idea queue population failed',
+                error: classifyPipelineError(error, tracker.attempt),
+            }, { force: true }).catch(() => {});
         }
         console.error('❌ Error in check-and-populate-ideas:', error);
         throw error;
+    } finally {
+        stopHeartbeat?.();
+        await closeProgressTracker();
     }
 }
 

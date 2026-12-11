@@ -9,6 +9,31 @@ import { ActionIR, SceneIR } from "../types";
 import CloudinaryService from '../../../../shared/services/cloudinary-service';
 import type { SoundEvent } from '../../../../workers/video-assembler/src/lib/assests/sfx-mixer';
 
+export interface SceneRenderProgressEvent {
+  type:
+    | 'scene_cached'
+    | 'scene_start'
+    | 'ticket_wait'
+    | 'ai_html'
+    | 'frames'
+    | 'encode'
+    | 'upload'
+    | 'scene_done'
+    | 'scene_failed';
+  sceneIndex: number;
+  totalScenes: number;
+  sceneId: string;
+  frame?: number;
+  totalFrames?: number;
+  encodeRatio?: number;
+  url?: string;
+  timing?: number;
+  animationStopTime?: number;
+  soundEvents?: SoundEvent[];
+  fromCheckpoint?: boolean;
+  error?: string;
+}
+
 export class ClipsRenderService {
   private htmlRenderer;
   private videoRenderer;
@@ -18,6 +43,7 @@ export class ClipsRenderService {
   private renderMethod: "code" | "ai";
   private isShort: boolean;
   private websiteDomain: string;
+  private onProgress?: (event: SceneRenderProgressEvent) => void | Promise<void>;
 
   constructor(
     scenes: SceneIR[],
@@ -26,6 +52,7 @@ export class ClipsRenderService {
       renderMethod?: "code" | "ai";
       isShort?: boolean;
       websiteDomain?: string;
+      onProgress?: (event: SceneRenderProgressEvent) => void | Promise<void>;
     }
   ) {
     this.scenes = scenes;
@@ -33,6 +60,7 @@ export class ClipsRenderService {
     this.renderMethod = options?.renderMethod || "code";
     this.isShort = options?.isShort === true;
     this.websiteDomain = options?.websiteDomain || "http://localhost:3000";
+    this.onProgress = options?.onProgress;
     this.cloudinaryService = CloudinaryService.getInstance();
     this.htmlRenderer = new SceneHtmlRenderer();
     this.videoRenderer = new HtmlToVideoService();
@@ -70,8 +98,9 @@ export class ClipsRenderService {
           timings.push(Number(cached.timing));
           animationStopTimes.push(Number(cached.animationStopTime));
           // Restore sound events from cache (stored as JSON string)
+          let cachedEvents: SoundEvent[] = [];
           try {
-            const cachedEvents: SoundEvent[] = cached.soundEvents
+            cachedEvents = cached.soundEvents
               ? JSON.parse(cached.soundEvents)
               : [];
             perSceneSoundEvents.push(cachedEvents);
@@ -79,74 +108,140 @@ export class ClipsRenderService {
             perSceneSoundEvents.push([]);
           }
           await this.recordSceneUrl(redis, scene.id, cached.url);
+          await this.onProgress?.({
+            type: 'scene_cached',
+            sceneIndex: i,
+            totalScenes: this.scenes.length,
+            sceneId: scene.id,
+            url: cached.url,
+            timing: Number(cached.timing),
+            animationStopTime: Number(cached.animationStopTime),
+            soundEvents: cachedEvents,
+            fromCheckpoint: true,
+          });
           continue;
         }
 
         console.error(`🎬 Rendering scene ${i + 1} of ${this.scenes.length}...`);
+        await this.onProgress?.({
+          type: 'scene_start',
+          sceneIndex: i,
+          totalScenes: this.scenes.length,
+          sceneId: scene.id,
+        });
 
-        const resolvedTheme = scene.sceneTheme && scene.sceneTheme !== "auto"
-          ? scene.sceneTheme
-          : (i % 2 === 0 ? "light" : "dark");
+        try {
+          const resolvedTheme = scene.sceneTheme && scene.sceneTheme !== "auto"
+            ? scene.sceneTheme
+            : (i % 2 === 0 ? "light" : "dark");
 
-        const sceneDuration = scene.baseDuration + (scene.holdDuration ?? 0);
-        let duration = this.renderMethod === "ai" ? Math.min(sceneDuration, 120) : sceneDuration;
-        let html: string;
-        let animationStopTime: number;
-        let plannedSoundEvents: SoundEvent[] | undefined;
+          const sceneDuration = scene.baseDuration + (scene.holdDuration ?? 0);
+          let duration = this.renderMethod === "ai" ? Math.min(sceneDuration, 120) : sceneDuration;
+          let html: string;
+          let animationStopTime: number;
+          let plannedSoundEvents: SoundEvent[] | undefined;
 
-        if (this.renderMethod === "ai") {
-          const generated = await this.generateAiSceneHtml(scene, duration);
-          html = generated.html;
-          animationStopTime = generated.animationStopTime;
-          plannedSoundEvents = generated.soundEvents;
-        } else {
-          const rendered = this.htmlRenderer.render({
-              duration: scene.baseDuration,
-              actions: this.getSceneActions(scene, width, height, resolvedTheme),
-              sceneTheme: resolvedTheme,
-          }, height, width);
-          html = rendered.html;
-          animationStopTime = rendered.animationStopTime;
+          if (this.renderMethod === "ai") {
+            const generated = await this.generateAiSceneHtml(scene, duration, i);
+            html = generated.html;
+            animationStopTime = generated.animationStopTime;
+            plannedSoundEvents = generated.soundEvents;
+          } else {
+            const rendered = this.htmlRenderer.render({
+                duration: scene.baseDuration,
+                actions: this.getSceneActions(scene, width, height, resolvedTheme),
+                sceneTheme: resolvedTheme,
+            }, height, width);
+            html = rendered.html;
+            animationStopTime = rendered.animationStopTime;
+          }
+
+          const outPath = path.join(
+            outputDir,
+            `scene_${String(i).padStart(3, "0")}.mp4`
+          );
+
+          const renderRes = await this.videoRenderer.render({
+            html,
+            width: width,
+            height: height,
+            fps: fps,
+            duration,
+            output: outPath,
+            soundEvents: plannedSoundEvents,
+            onFrameProgress: (frame, totalFrames) => {
+              void this.onProgress?.({
+                type: 'frames',
+                sceneIndex: i,
+                totalScenes: this.scenes.length,
+                sceneId: scene.id,
+                frame,
+                totalFrames,
+              });
+            },
+            onEncodeProgress: (encodeRatio) => {
+              void this.onProgress?.({
+                type: 'encode',
+                sceneIndex: i,
+                totalScenes: this.scenes.length,
+                sceneId: scene.id,
+                encodeRatio,
+              });
+            },
+          });
+
+          const soundEvents = renderRes?.soundEvents || [];
+
+          await this.onProgress?.({
+            type: 'upload',
+            sceneIndex: i,
+            totalScenes: this.scenes.length,
+            sceneId: scene.id,
+          });
+
+          const result = await this.cloudinaryService.uploadVideo(
+            outPath,
+            "scenes",
+            `${this.jobId}_scene_${scene.id}`
+          );
+
+          fs.unlinkSync(outPath);
+
+          urls.push(result.secureUrl);
+          timings.push(duration);
+          animationStopTimes.push(animationStopTime);
+          perSceneSoundEvents.push(soundEvents);
+
+          await redis.hset(cacheKey, {
+            url: result.secureUrl,
+            timing: duration,
+            animationStopTime: animationStopTime,
+            soundEvents: JSON.stringify(soundEvents),
+          });
+          await redis.expire(cacheKey, 86400); // 1 day expiration for safety
+          await this.recordSceneUrl(redis, scene.id, result.secureUrl);
+
+          await this.onProgress?.({
+            type: 'scene_done',
+            sceneIndex: i,
+            totalScenes: this.scenes.length,
+            sceneId: scene.id,
+            url: result.secureUrl,
+            timing: duration,
+            animationStopTime,
+            soundEvents,
+            fromCheckpoint: false,
+          });
+        } catch (sceneErr) {
+          await this.onProgress?.({
+            type: 'scene_failed',
+            sceneIndex: i,
+            totalScenes: this.scenes.length,
+            sceneId: scene.id,
+            error: sceneErr instanceof Error ? sceneErr.message : String(sceneErr),
+          });
+          throw sceneErr;
         }
-
-        const outPath = path.join(
-          outputDir,
-          `scene_${String(i).padStart(3, "0")}.mp4`
-        );
-
-        const renderRes = await this.videoRenderer.render({
-          html,
-          width: width,
-          height: height,
-          fps: fps,
-          duration,
-          output: outPath,
-          soundEvents: plannedSoundEvents,
-        });
-
-        const soundEvents = renderRes?.soundEvents || [];
-
-        const result = await this.cloudinaryService.uploadVideo(
-          outPath,
-          "scenes",
-          `${this.jobId}_scene_${scene.id}`
-        );
-
-        fs.unlinkSync(outPath);
-
-        urls.push(result.secureUrl);
-        timings.push(duration);
-        animationStopTimes.push(animationStopTime);
-        perSceneSoundEvents.push(soundEvents);
-
-        await redis.hset(cacheKey, {
-          url: result.secureUrl,
-          timing: duration,
-          animationStopTime: animationStopTime,
-          soundEvents: JSON.stringify(soundEvents),
-        });
-        await redis.expire(cacheKey, 86400); // 1 day expiration for safety
-        await this.recordSceneUrl(redis, scene.id, result.secureUrl);
       }
 
       fs.rmSync(outputDir, { recursive: true, force: true });
@@ -203,14 +298,27 @@ export class ClipsRenderService {
 
   private async generateAiSceneHtml(
     scene: SceneIR,
-    duration: number
+    duration: number,
+    sceneIndex: number
   ): Promise<{ html: string; animationStopTime: number; soundEvents?: SoundEvent[] }> {
     // Keep the FIFO wait in the long-running renderer worker, not inside a
     // five-minute Vercel request. The website's project limiter still reserves
     // a slot for each actual Gemini call (direction, HTML, or direct fallback).
+    await this.onProgress?.({
+      type: 'ticket_wait',
+      sceneIndex,
+      totalScenes: this.scenes.length,
+      sceneId: scene.id,
+    });
     const releaseTicket = await acquireSceneHtmlTicket(`${this.jobId}/${scene.id}`);
     let response: Response;
     try {
+      await this.onProgress?.({
+        type: 'ai_html',
+        sceneIndex,
+        totalScenes: this.scenes.length,
+        sceneId: scene.id,
+      });
       response = await fetch(`${this.websiteDomain}/api/generate-scene-html`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },

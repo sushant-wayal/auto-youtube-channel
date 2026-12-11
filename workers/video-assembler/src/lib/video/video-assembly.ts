@@ -12,6 +12,15 @@ import { pipeline } from 'stream/promises';
 import { ReadableStream } from 'stream/web'; // ADD THIS
 import { applySfxToScene, SoundEvent } from '../assests/sfx-mixer';
 
+export interface VideoAssemblyProgressEvent {
+    phase: 'scene_prep' | 'concat' | 'bgm_mix' | 'branding' | 'finalize' | 'compress' | 'upload' | 'complete';
+    verifiedPct: number;
+    sceneIndex?: number;
+    totalScenes?: number;
+    phaseRatio?: number;
+    activity: string;
+}
+
 export interface VideoAssemblyInput {
     jobId: string;
     videoId: string;
@@ -30,6 +39,7 @@ export interface VideoAssemblyInput {
     };
     isShort?: boolean;           // If true, output vertical 9:16 format for YouTube Shorts
     voiceoverProvider?: string;  // Voiceover provider (gemini or f5)
+    onProgress?: (event: VideoAssemblyProgressEvent) => void | Promise<void>;
 }
 
 export interface VideoAssemblyResult {
@@ -119,6 +129,9 @@ export class VideoAssemblyService {
         const sceneDurations: number[] = []; // Track actual scene durations
 
         for (let i = 0; i < input.clips.length; i++) {
+            const totalClips = input.clips.length;
+            const sceneBasePct = (i / Math.max(1, totalClips)) * 50;
+            const sceneSpanPct = 50 / Math.max(1, totalClips);
 
             const clipUrl = input.clips[i];
 
@@ -126,7 +139,14 @@ export class VideoAssemblyService {
             const sceneAudio = path.join(outputDir, `scene_audio_${i}.wav`);
             const sceneVideo = path.join(outputDir, `scene_video_${i}.mp4`);
 
-            console.error(`🎬 Processing scene ${i + 1}/${input.clips.length}...`);
+            console.error(`🎬 Processing scene ${i + 1}/${totalClips}...`);
+            await input.onProgress?.({
+                phase: 'scene_prep',
+                verifiedPct: sceneBasePct,
+                sceneIndex: i,
+                totalScenes: totalClips,
+                activity: `Downloading scene ${i + 1}/${totalClips} assets...`,
+            });
 
             // Download clip
             console.error(`  ⬇️  Downloading scene ${i + 1} video...`);
@@ -172,7 +192,18 @@ export class VideoAssemblyService {
                 clipPath,
                 sceneVideo,
                 targetDuration,
-                input.isShort
+                input.isShort,
+                (outTimeMs) => {
+                    const ratio = Math.max(0, Math.min(1, outTimeMs / (targetDuration * 1000)));
+                    void input.onProgress?.({
+                        phase: 'scene_prep',
+                        verifiedPct: sceneBasePct + sceneSpanPct * (0.2 + ratio * 0.5),
+                        sceneIndex: i,
+                        totalScenes: input.clips.length,
+                        phaseRatio: ratio,
+                        activity: `Normalizing scene ${i + 1}/${input.clips.length} (${Math.round(ratio * 100)}%)...`,
+                    });
+                }
             );
 
             // Attach audio to scene clip
@@ -211,6 +242,14 @@ export class VideoAssemblyService {
 
             preparedSceneClips.push(sceneWithAudio);
 
+            await input.onProgress?.({
+                phase: 'scene_prep',
+                verifiedPct: ((i + 1) / Math.max(1, input.clips.length)) * 50,
+                sceneIndex: i,
+                totalScenes: input.clips.length,
+                activity: `Prepared scene ${i + 1}/${input.clips.length}`,
+            });
+
             // Cleanup aggressively
             await Promise.allSettled([
                 fsPromises.unlink(clipPath),
@@ -228,6 +267,11 @@ export class VideoAssemblyService {
         }
 
         console.error(`🔗 Concatenating ${preparedSceneClips.length} prepared scenes in a single pass...`);
+        await input.onProgress?.({
+            phase: 'concat',
+            verifiedPct: 50,
+            activity: `Concatenating ${preparedSceneClips.length} scenes...`,
+        });
         await this.concatClips(preparedSceneClips, combinedPath);
 
         await Promise.allSettled(preparedSceneClips.map(scenePath => fsPromises.unlink(scenePath)));
@@ -237,6 +281,11 @@ export class VideoAssemblyService {
         -------------------------- */
 
         console.error(`🎵 Adding background music to video...`);
+        await input.onProgress?.({
+            phase: 'bgm_mix',
+            verifiedPct: 60,
+            activity: 'Mixing background music & narration...',
+        });
         const combinedDuration = await getVideoDuration(combinedPath);
         let mixedAudioPath: string;
 
@@ -281,6 +330,11 @@ export class VideoAssemblyService {
         -------------------------- */
 
         console.error(`🎬 Checking for intro/outro branding...`);
+        await input.onProgress?.({
+            phase: 'branding',
+            verifiedPct: 70,
+            activity: input.isShort ? 'Finalizing vertical video...' : 'Applying intro/outro branding...',
+        });
         const normalizedDir = path.join(outputDir, 'normalized');
         await fsPromises.mkdir(normalizedDir, { recursive: true });
 
@@ -305,6 +359,11 @@ export class VideoAssemblyService {
         -------------------------- */
 
         console.error(`🏷️  Finalizing video output...`);
+        await input.onProgress?.({
+            phase: 'finalize',
+            verifiedPct: 78,
+            activity: input.isShort ? 'Overlaying channel logo...' : 'Finalizing master video...',
+        });
         const finalOutput = path.join(outputDir, "final.mp4");
         if (input.isShort) {
             console.error(`  📱 Overlaying logo for Shorts format...`);
@@ -415,7 +474,8 @@ export class VideoAssemblyService {
         inputPath: string,
         outputPath: string,
         targetDuration: number,
-        isShort: boolean = false
+        isShort: boolean = false,
+        onProgress?: (outTimeMs: number) => void
     ): Promise<void> {
         const videoFilter = this.getVideoFilter(isShort);
 
@@ -447,6 +507,7 @@ export class VideoAssemblyService {
         await runFFmpeg({
             inputs: [inputPath],
             output: outputPath,
+            onProgress,
             args: [
                 '-threads', '1',
                 '-t', targetDuration.toString(),

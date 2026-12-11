@@ -3,9 +3,15 @@
  * Called by: generate-script job
  */
 
+import { classifyPipelineError } from '../../shared/progress/error-classifier';
 import { validateConfig } from '../../shared/config';
 import Redis from 'ioredis';
-import { setJobStatus, setMetadata } from './utils/status-updater';
+import {
+    closeProgressTracker,
+    getProgressTracker,
+    setJobStatus,
+    setMetadata,
+} from './utils/status-updater';
 
 // Fallback video ideas pool (used if Redis queue is empty)
 const VIDEO_IDEAS = [
@@ -113,7 +119,27 @@ async function generateScript(customIdea?: string): Promise<{ videoId: string; s
 
     try {
         const websiteDomain = process.env.WEBSITE_DOMAIN || 'http://localhost:3000';
+        const tracker = getProgressTracker();
+        const metricKey = `generateScript:${sceneRenderMethod}`;
+        const expectedMs = tracker ? await tracker.getExpectedDurationMs(metricKey, 45_000) : 45_000;
 
+        await setMetadata({ videoTitle: videoIdea });
+        await tracker?.updateStage('generateScript', {
+            status: 'running',
+            measurability: 'opaque',
+            verifiedPct: 10,
+            activeUnitBasePct: 10,
+            activeUnitSpanPct: 88,
+            phaseStartedAt: new Date().toISOString(),
+            expectedPhaseDurationMs: expectedMs,
+            completedUnits: 0,
+            totalUnits: 1,
+            currentPhase: 'llm_generation',
+            currentActivity: `Generating ${sceneRenderMethod}-mode script for "${videoIdea}"...`,
+            staleAfterMs: 320_000,
+        }, { force: true });
+
+        const genStartMs = Date.now();
         // Call the script generation API
         const response = await fetch(`${websiteDomain}/api/generate-script`, {
             method: 'POST',
@@ -123,7 +149,8 @@ async function generateScript(customIdea?: string): Promise<{ videoId: string; s
         });
 
         if (!response.ok) {
-            throw new Error(`Script generation failed: ${response.statusText}`);
+            const errText = await response.text().catch(() => response.statusText);
+            throw new Error(`Script generation failed (${response.status}): ${errText || response.statusText}`);
         }
 
         const data = await response.json() as { script?: VideoScript; error?: string };
@@ -132,16 +159,32 @@ async function generateScript(customIdea?: string): Promise<{ videoId: string; s
             throw new Error(data.error || 'Failed to generate script');
         }
 
+        await tracker?.recordDurationMetric(metricKey, Date.now() - genStartMs);
+
         const videoId = `video-${Date.now()}`;
-        console.error(`✅ Generated ${sceneRenderMethod}-render script: "${data.script.title}"`);
+        const expectedScenes = data.script.scenes?.length || 0;
+        const expectedShorts = data.script.shorts?.length || 0;
+        console.error(`✅ Generated ${sceneRenderMethod}-render script: "${data.script.title}" (${expectedScenes} scenes, ${expectedShorts} shorts)`);
 
         await setMetadata({
             videoId,
             videoTitle: data.script.title,
             description: data.script.description || '',
-            scriptData: JSON.stringify(data.script)
+            scriptData: JSON.stringify(data.script),
+            expectedScenes: String(expectedScenes),
+            expectedShorts: String(expectedShorts),
         });
         await setJobStatus('generateScript', 'success');
+        await tracker?.updateStage('generateScript', {
+            status: 'success',
+            measurability: 'opaque',
+            verifiedPct: 100,
+            completedUnits: 1,
+            totalUnits: 1,
+            currentPhase: 'complete',
+            currentActivity: `Generated "${data.script.title}" (${expectedScenes} scenes, ${expectedShorts} shorts)`,
+            staleAfterMs: 320_000,
+        }, { force: true });
 
         return { videoId, script: data.script, seriesContext };
     } catch (error) {
@@ -162,16 +205,44 @@ async function generateScript(customIdea?: string): Promise<{ videoId: string; s
 
 // Main execution
 (async () => {
+    const tracker = getProgressTracker();
+    const stopHeartbeat = tracker?.startStageHeartbeat('generateScript');
     try {
         await setJobStatus('generateScript', 'running');
+        await tracker?.updateStage('generateScript', {
+            status: 'running',
+            measurability: 'opaque',
+            verifiedPct: 5,
+            completedUnits: 0,
+            totalUnits: 1,
+            currentPhase: 'select_idea',
+            currentActivity: 'Selecting topic from queue...',
+            staleAfterMs: 320_000,
+        }, { force: true });
+
         const customIdea = process.argv[2]; // Optional custom idea from workflow input
         const result = await generateScript(customIdea);
 
         // Output as JSON string for GitHub Actions
         console.log(JSON.stringify(result));
+        stopHeartbeat?.();
+        await closeProgressTracker();
         process.exit(0);
     } catch (error) {
-        await setJobStatus('generateScript', 'failure');
+        stopHeartbeat?.();
+        await setJobStatus('generateScript', 'failure').catch(() => {});
+        if (tracker) {
+            await tracker.updateStage('generateScript', {
+                status: 'failure',
+                measurability: 'opaque',
+                verifiedPct: 0,
+                completedUnits: 0,
+                totalUnits: 1,
+                currentActivity: 'Script generation failed',
+                error: classifyPipelineError(error, tracker.attempt),
+            }, { force: true }).catch(() => {});
+        }
+        await closeProgressTracker();
         console.error('❌ Script generation failed:', error);
         process.exit(1);
     }

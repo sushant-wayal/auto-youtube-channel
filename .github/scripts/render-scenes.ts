@@ -1,11 +1,18 @@
 /**
  * GitHub Actions Script: Render Video Scenes
- * Called by: parallel-rendering job
+ * Called by: render-scenes job
  */
 
-import { renderScenes } from '../../workers/video-scene-renderer/src/index';
+import { renderScenes, SceneRenderProgressEvent } from '../../workers/video-scene-renderer/src/index';
 import { validateConfig } from '../../shared/config';
-import { setJobStatus, setMetadata } from './utils/status-updater';
+import { classifyPipelineError } from '../../shared/progress/error-classifier';
+import type { UnitProgress } from '../../shared/progress/types';
+import {
+    closeProgressTracker,
+    getProgressTracker,
+    setJobStatus,
+    setMetadata,
+} from './utils/status-updater';
 
 interface ScriptData {
     script: {
@@ -22,39 +29,299 @@ interface ScriptData {
 
 async function renderVideoScenes(videoId: string, scriptData: string) {
     validateConfig(['cloudinary']);
-    console.error(
-        `🎛️ Scene render setting received: ${process.env.SCENE_RENDER_METHOD || 'default (code)'}`
-    );
+    const renderMethod = process.env.SCENE_RENDER_METHOD?.toLowerCase() === 'ai' ? 'ai' : 'code';
+    console.error(`🎛️ Scene render setting received: ${renderMethod}`);
 
     const data: ScriptData = JSON.parse(scriptData);
-    console.error(`🎬 Rendering ${data.script.scenes.length} scenes for video ${videoId}`);
+    const scenes = data.script.scenes;
+    const total = scenes.length;
+    console.error(`🎬 Rendering ${total} scenes for video ${videoId}`);
 
-    // return {
-    //     urls: [
-    //         'https://res.cloudinary.com/divc1cuwa/video/upload/v1766232798/video-gen/scenes/scene_scene-1.mp4',
-    //         'https://res.cloudinary.com/divc1cuwa/video/upload/v1766232865/video-gen/scenes/scene_scene-2.mp4',
-    //         'https://res.cloudinary.com/divc1cuwa/video/upload/v1766232965/video-gen/scenes/scene_scene-3.mp4',
-    //         'https://res.cloudinary.com/divc1cuwa/video/upload/v1766233065/video-gen/scenes/scene_scene-4.mp4',
-    //         'https://res.cloudinary.com/divc1cuwa/video/upload/v1766233166/video-gen/scenes/scene_scene-5.mp4',
-    //         'https://res.cloudinary.com/divc1cuwa/video/upload/v1766233276/video-gen/scenes/scene_scene-6.mp4',
-    //         'https://res.cloudinary.com/divc1cuwa/video/upload/v1766233369/video-gen/scenes/scene_scene-7.mp4'
-    //     ],
-    //     timings: [40, 40, 60, 60, 60, 65, 55],
-    //     animationStopTimes: [24.5, 21.5, 38, 20.5, 24.5, 25, 20.5],
-    // };
+    const tracker = getProgressTracker();
+    const units: UnitProgress[] = scenes.map((s, idx) => ({
+        index: idx,
+        id: s.id,
+        status: 'pending',
+        verifiedPct: 0,
+        detail: s.sceneTitle || `Scene ${idx + 1}`,
+    }));
 
-    const result = await renderScenes({
-        scenes: data.script.scenes,
-        isShort: false,
-        videoId,
-    });
+    let completedCount = 0;
+    let restoredCount = 0;
+    let currentActivity = `Preparing to render ${total} scenes (${renderMethod} mode)...`;
+    const expectedAiHtmlMs = tracker
+        ? await tracker.getExpectedDurationMs('renderScenes:ai_html', 40_000)
+        : 40_000;
+    const expectedSceneMs = tracker
+        ? await tracker.getExpectedDurationMs(`renderScenes:scene:${renderMethod}`, renderMethod === 'ai' ? 75_000 : 25_000)
+        : (renderMethod === 'ai' ? 75_000 : 25_000);
 
-    console.error(`✅ Rendered ${result.urls.length} scenes`);
-    return result;
+    const stopHeartbeat = tracker?.startStageHeartbeat('renderScenes', () => currentActivity);
+    const stageStartMs = Date.now();
+    let sceneStartMs = Date.now();
+
+    const perSceneShare = total > 0 ? 100 / total : 100;
+
+    const handleProgress = async (ev: SceneRenderProgressEvent) => {
+        if (!tracker) return;
+        const idx = ev.sceneIndex;
+        const unit = units[idx];
+        const basePct = (completedCount / Math.max(1, total)) * 100;
+
+        if (ev.type === 'scene_cached') {
+            completedCount++;
+            restoredCount++;
+            unit.status = 'success';
+            unit.verifiedPct = 100;
+            unit.url = ev.url;
+            unit.fromCheckpoint = true;
+            unit.phase = 'cached';
+            currentActivity = `Restored scene ${idx + 1}/${total} from checkpoint`;
+            if (ev.url) await tracker.recordSceneUrl(idx, ev.url);
+            await tracker.saveCheckpoint('renderScenes', ev.sceneId, {
+                url: ev.url,
+                timing: ev.timing,
+                animationStopTime: ev.animationStopTime,
+                soundEvents: ev.soundEvents,
+            });
+            await tracker.updateStage('renderScenes', {
+                status: 'running',
+                measurability: 'direct',
+                verifiedPct: (completedCount / Math.max(1, total)) * 100,
+                completedUnits: completedCount,
+                totalUnits: total,
+                currentPhase: 'checkpoint_restore',
+                currentActivity,
+                provider: renderMethod,
+                restoredFromCheckpointCount: restoredCount,
+                units: [...units],
+            }, { force: true });
+            return;
+        }
+
+        if (ev.type === 'scene_start') {
+            sceneStartMs = Date.now();
+            unit.status = 'running';
+            unit.phase = 'init';
+            currentActivity = `Starting scene ${idx + 1}/${total}...`;
+            await tracker.updateStage('renderScenes', {
+                status: 'running',
+                measurability: 'direct',
+                verifiedPct: basePct,
+                activeUnitBasePct: basePct,
+                activeUnitSpanPct: perSceneShare,
+                phaseStartedAt: new Date().toISOString(),
+                expectedPhaseDurationMs: expectedSceneMs,
+                completedUnits: completedCount,
+                totalUnits: total,
+                currentPhase: 'scene_start',
+                currentActivity,
+                provider: renderMethod,
+                restoredFromCheckpointCount: restoredCount,
+                units: [...units],
+            }, { force: true });
+            return;
+        }
+
+        if (ev.type === 'ticket_wait') {
+            unit.phase = 'ticket_wait';
+            currentActivity = `Scene ${idx + 1}/${total}: waiting for AI render slot...`;
+            await tracker.updateStage('renderScenes', {
+                status: 'running',
+                measurability: 'partial',
+                verifiedPct: basePct,
+                completedUnits: completedCount,
+                totalUnits: total,
+                currentPhase: 'ticket_wait',
+                currentActivity,
+                provider: renderMethod,
+                restoredFromCheckpointCount: restoredCount,
+                units: [...units],
+            }, { force: true });
+            return;
+        }
+
+        if (ev.type === 'ai_html') {
+            unit.phase = 'ai_html';
+            currentActivity = `Scene ${idx + 1}/${total}: generating AI motion graphics...`;
+            await tracker.updateStage('renderScenes', {
+                status: 'running',
+                measurability: 'partial',
+                verifiedPct: basePct,
+                activeUnitBasePct: basePct,
+                activeUnitSpanPct: perSceneShare * 0.3,
+                phaseStartedAt: new Date().toISOString(),
+                expectedPhaseDurationMs: expectedAiHtmlMs,
+                completedUnits: completedCount,
+                totalUnits: total,
+                currentPhase: 'ai_html',
+                currentActivity,
+                provider: renderMethod,
+                restoredFromCheckpointCount: restoredCount,
+                units: [...units],
+            }, { force: true });
+            return;
+        }
+
+        if (ev.type === 'frames' && ev.totalFrames) {
+            const frameRatio = ev.frame! / ev.totalFrames;
+            const subOffset = renderMethod === 'ai' ? 0.30 : 0;
+            const frameWeight = renderMethod === 'ai' ? 0.45 : 0.70;
+            const unitPct = Math.round((subOffset + frameRatio * frameWeight) * 100);
+            unit.phase = 'frames';
+            unit.verifiedPct = unitPct;
+            currentActivity = `Scene ${idx + 1}/${total}: rendering frames (${ev.frame}/${ev.totalFrames})`;
+            await tracker.updateStage('renderScenes', {
+                status: 'running',
+                measurability: 'direct',
+                verifiedPct: basePct + (unitPct / 100) * perSceneShare,
+                completedUnits: completedCount,
+                totalUnits: total,
+                currentPhase: 'frames',
+                currentActivity,
+                provider: renderMethod,
+                restoredFromCheckpointCount: restoredCount,
+                units: [...units],
+            }, { throttleKey: `renderScenes:frames:${idx}`, minIntervalMs: 1200 });
+            return;
+        }
+
+        if (ev.type === 'encode') {
+            const encodeBase = renderMethod === 'ai' ? 75 : 70;
+            const encodeSpan = renderMethod === 'ai' ? 15 : 20;
+            const unitPct = Math.round(encodeBase + (ev.encodeRatio ?? 0) * encodeSpan);
+            unit.phase = 'encode';
+            unit.verifiedPct = unitPct;
+            currentActivity = `Scene ${idx + 1}/${total}: encoding MP4 (${Math.round((ev.encodeRatio ?? 0) * 100)}%)`;
+            await tracker.updateStage('renderScenes', {
+                status: 'running',
+                measurability: 'direct',
+                verifiedPct: basePct + (unitPct / 100) * perSceneShare,
+                completedUnits: completedCount,
+                totalUnits: total,
+                currentPhase: 'encode',
+                currentActivity,
+                provider: renderMethod,
+                restoredFromCheckpointCount: restoredCount,
+                units: [...units],
+            }, { throttleKey: `renderScenes:encode:${idx}`, minIntervalMs: 1200 });
+            return;
+        }
+
+        if (ev.type === 'upload') {
+            unit.phase = 'upload';
+            unit.verifiedPct = 90;
+            currentActivity = `Scene ${idx + 1}/${total}: uploading clip to Cloudinary...`;
+            await tracker.updateStage('renderScenes', {
+                status: 'running',
+                measurability: 'direct',
+                verifiedPct: basePct + 0.90 * perSceneShare,
+                completedUnits: completedCount,
+                totalUnits: total,
+                currentPhase: 'upload',
+                currentActivity,
+                provider: renderMethod,
+                restoredFromCheckpointCount: restoredCount,
+                units: [...units],
+            }, { force: true });
+            return;
+        }
+
+        if (ev.type === 'scene_done') {
+            completedCount++;
+            unit.status = 'success';
+            unit.verifiedPct = 100;
+            unit.phase = 'done';
+            unit.url = ev.url;
+            await tracker.recordDurationMetric(`renderScenes:scene:${renderMethod}`, Date.now() - sceneStartMs);
+            if (ev.url) await tracker.recordSceneUrl(idx, ev.url);
+            await tracker.saveCheckpoint('renderScenes', ev.sceneId, {
+                url: ev.url,
+                timing: ev.timing,
+                animationStopTime: ev.animationStopTime,
+                soundEvents: ev.soundEvents,
+            });
+            currentActivity = `Rendered ${completedCount}/${total} scenes`;
+            await tracker.updateStage('renderScenes', {
+                status: 'running',
+                measurability: 'direct',
+                verifiedPct: (completedCount / Math.max(1, total)) * 100,
+                completedUnits: completedCount,
+                totalUnits: total,
+                currentPhase: 'scene_done',
+                currentActivity,
+                provider: renderMethod,
+                restoredFromCheckpointCount: restoredCount,
+                units: [...units],
+            }, { force: true });
+            return;
+        }
+
+        if (ev.type === 'scene_failed') {
+            unit.status = 'failure';
+            unit.error = ev.error;
+            await tracker.updateStage('renderScenes', {
+                status: 'failure',
+                measurability: 'direct',
+                verifiedPct: (completedCount / Math.max(1, total)) * 100,
+                completedUnits: completedCount,
+                totalUnits: total,
+                currentPhase: 'failed',
+                currentActivity: `Scene ${idx + 1}/${total} failed: ${ev.error}`,
+                provider: renderMethod,
+                restoredFromCheckpointCount: restoredCount,
+                units: [...units],
+                error: classifyPipelineError(ev.error, tracker.attempt),
+            }, { force: true });
+        }
+    };
+
+    try {
+        await tracker?.updateStage('renderScenes', {
+            status: 'running',
+            measurability: 'direct',
+            verifiedPct: 0,
+            completedUnits: 0,
+            totalUnits: total,
+            currentPhase: 'init',
+            currentActivity,
+            provider: renderMethod,
+            units,
+        }, { force: true });
+
+        const result = await renderScenes({
+            scenes,
+            isShort: false,
+            videoId,
+            onProgress: handleProgress,
+        });
+
+        await tracker?.recordDurationMetric(`renderScenes:${renderMethod}`, Date.now() - stageStartMs);
+        await tracker?.updateStage('renderScenes', {
+            status: 'success',
+            measurability: 'direct',
+            verifiedPct: 100,
+            completedUnits: total,
+            totalUnits: total,
+            currentPhase: 'complete',
+            currentActivity: restoredCount > 0
+                ? `Completed ${total}/${total} scenes (${restoredCount} restored from checkpoint)`
+                : `Rendered all ${total} scenes`,
+            provider: renderMethod,
+            restoredFromCheckpointCount: restoredCount,
+            units,
+        }, { force: true });
+
+        console.error(`✅ Rendered ${result.urls.length} scenes`);
+        return result;
+    } finally {
+        stopHeartbeat?.();
+    }
 }
 
 // Main execution
 (async () => {
+    const tracker = getProgressTracker();
     try {
         const videoId = process.argv[2];
         const scriptData = process.env.SCRIPT_DATA;
@@ -80,6 +347,7 @@ async function renderVideoScenes(videoId: string, scriptData: string) {
         }
 
         await setJobStatus('renderScenes', 'success');
+        await closeProgressTracker();
 
         // Output for GitHub Actions (hex encoded to avoid secret detection patterns)
         console.error(`[DEBUG] About to output clips_urls with ${result.urls?.length || 0} URLs`);
@@ -97,7 +365,22 @@ async function renderVideoScenes(videoId: string, scriptData: string) {
 
         process.exit(0);
     } catch (error) {
-        await setJobStatus('renderScenes', 'failure');
+        await setJobStatus('renderScenes', 'failure').catch(() => {});
+        if (tracker) {
+            const existing = await tracker.getStageRecord('renderScenes').catch(() => null);
+            if (!existing || existing.status !== 'failure') {
+                await tracker.updateStage('renderScenes', {
+                    status: 'failure',
+                    measurability: 'direct',
+                    verifiedPct: existing?.verifiedPct ?? 0,
+                    completedUnits: existing?.completedUnits ?? 0,
+                    totalUnits: existing?.totalUnits ?? 0,
+                    currentActivity: 'Scene rendering failed',
+                    error: classifyPipelineError(error, tracker.attempt),
+                }, { force: true }).catch(() => {});
+            }
+        }
+        await closeProgressTracker();
         console.error('❌ Scene rendering failed:', error);
         process.exit(1);
     }

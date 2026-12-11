@@ -1,48 +1,31 @@
 /**
  * GitHub Actions Script: Process a Single Short (Matrix job entry point)
  * Called by: process-short matrix job
- *
- * Each matrix runner calls this script with its own SHORT_INDEX, so all
- * shorts are rendered/voiced/assembled/uploaded in parallel instead of
- * sequentially (which previously took up to 120 min for 3–5 shorts).
- *
- * Required env vars:
- *   SHORT_INDEX           - 0-based index of the short to process
- *   SCRIPT_DATA           - full script JSON (from generate-script job output)
- *   CLOUDINARY_CLOUD_NAME / CLOUDINARY_API_KEY / CLOUDINARY_API_SECRET
- *   GEMINI_API_KEY_1 / GEMINI_API_KEY_2
- *   YT_CLIENT_ID / YT_CLIENT_SECRET / YT_REFRESH_TOKEN
- *   REDIS_URL
  */
 
 import Redis from 'ioredis';
 import { renderScenes } from '../../workers/video-scene-renderer/src/index';
-import { generateVoiceOvers } from '../../workers/voice-over-generation/src/index';
+import { generateVoiceOvers, VoiceoverCheckpointMap } from '../../workers/voice-over-generation/src/index';
 import { assembleVideo } from '../../workers/video-assembler/src/index';
 import { uploadToYouTube, formatYouTubeTitle } from '../../workers/youtube-upload/src/index';
 import { validateConfig } from '../../shared/config';
 import { getShortsPublishTimeByRank } from '../../shared/services/shorts-publish-time-service';
 import CloudinaryService from '../../shared/services/cloudinary-service';
+import { classifyPipelineError } from '../../shared/progress/error-classifier';
+import type { SubstepProgress } from '../../shared/progress/types';
+import { closeProgressTracker, getProgressTracker } from './utils/status-updater';
 
-/**
- * Convert an IST time string (HH:MM) to a UTC ISO-8601 publish timestamp.
- */
 function getPublishTimeFromISTTime(timeIST: string, dayOffset: number = 0): string {
     const now = new Date();
     const [hours, minutes] = timeIST.split(':').map(Number);
 
-    // IST is UTC+5:30
     const istOffset = 5.5 * 60 * 60 * 1000;
-
-    // Shift 'now' into IST context so date arithmetic is correct
     const istNow = new Date(now.getTime() + istOffset);
 
-    // Set target time within IST context
     const targetIST = new Date(istNow);
     targetIST.setUTCHours(hours, minutes, 0, 0);
     targetIST.setUTCDate(targetIST.getUTCDate() + dayOffset);
 
-    // Convert back to UTC for YouTube API
     return new Date(targetIST.getTime() - istOffset).toISOString();
 }
 
@@ -71,7 +54,6 @@ interface ScriptData {
 /**
  * Atomically updates an existing short entry by shortIndex in Redis list,
  * or appends it if no existing entry with the same shortIndex is found.
- * This prevents rerun runs from creating duplicate entries (e.g. Short 4 for Short 2).
  */
 export async function saveOrUpdateShortInRedis(redis: Redis, videoId: string, shortResult: any) {
     const listKey = `pipeline:shorts:${videoId}`;
@@ -130,6 +112,27 @@ export async function saveOrUpdateShortInRedis(redis: Redis, videoId: string, sh
     }
 }
 
+function buildShortSubsteps(
+    renderPct: number,
+    voPct: number,
+    assemblePct: number,
+    uploadPct: number,
+    failedPhase?: string
+): SubstepProgress[] {
+    const make = (id: string, label: string, pct: number): SubstepProgress => ({
+        id,
+        label,
+        status: failedPhase === id ? 'failure' : pct >= 100 ? 'success' : pct > 0 ? 'running' : 'pending',
+        verifiedPct: Math.max(0, Math.min(100, Math.round(pct))),
+    });
+    return [
+        make('render', 'Scenes', renderPct),
+        make('voiceover', 'Voiceover', voPct),
+        make('assemble', 'Assemble', assemblePct),
+        make('upload', 'YouTube', uploadPct),
+    ];
+}
+
 async function processSingleShort(videoId: string, shortIndex: number, scriptData: string) {
     validateConfig(['cloudinary', 'voiceover', 'youtube']);
 
@@ -142,19 +145,16 @@ async function processSingleShort(videoId: string, shortIndex: number, scriptDat
 
     const short = shorts[shortIndex];
     const shortId = `${videoId}-short-${shortIndex}`;
-
-    console.error(`\n📱 Processing short ${shortIndex + 1}/${shorts.length}: ${short.hook || '(no hook)'}`);
-
-    // Derive title: use hook field if present, otherwise fall back to first scene narration or short id
-    const rawTitle = short.hook
-        || short.scenes.find(s => s.narration)?.narration.slice(0, 60)
-        || shortId;
+    const caption = short.instagramCaption || short.caption || '';
+    const hook = short.hook || '';
+    const rawTitle = hook || short.scenes.find(s => s.narration)?.narration.slice(0, 60) || shortId;
     const shortTitle = formatYouTubeTitle(rawTitle, 100);
-
     const isAiRender = (process.env.SCENE_RENDER_METHOD || '').toLowerCase() === 'ai';
+    const initialProvider = (process.env.VOICEOVER_PROVIDER || 'gemini').toLowerCase() === 'f5' ? 'f5' : 'gemini';
+
+    console.error(`\n📱 Processing short ${shortIndex + 1}/${shorts.length}: ${hook || '(no hook)'}`);
 
     if (!isAiRender) {
-        // ── Validate hook scene ──────────────────────────────────────────────────
         const hookScene = short.scenes[0];
         if (!hookScene || hookScene.id !== 'hook') {
             throw new Error(`Short ${shortIndex + 1} must have first scene with id='hook'`);
@@ -165,102 +165,273 @@ async function processSingleShort(videoId: string, shortIndex: number, scriptDat
         if (hookScene.baseDuration < 0.8 || hookScene.baseDuration > 1.5) {
             console.warn(`⚠️ Hook scene duration ${hookScene.baseDuration}s outside recommended range 0.8–1.5s`);
         }
-
-        console.error(`   Hook scene: ${hookScene.baseDuration}s (no narration)`);
     }
 
     const contentScenes = isAiRender ? short.scenes : short.scenes.slice(1);
-    contentScenes.forEach((scene, idx) => {
-        const totalDuration = scene.baseDuration + scene.holdDuration;
-        const sceneNum = isAiRender ? idx + 1 : idx + 2;
-        console.error(`   Scene ${sceneNum}: ${totalDuration}s (${scene.baseDuration}s base + ${scene.holdDuration}s hold)`);
-    });
+    const tracker = getProgressTracker();
+    const cpScope = `short-${shortIndex}`;
+    const stopHeartbeat = tracker?.startShortHeartbeat(shortIndex);
 
-    // ── 1. Render scenes ─────────────────────────────────────────────────────
-    console.error(`🎬 Rendering ${short.scenes.length} scenes...`);
-    const { urls: clips, timings, animationStopTimes, perSceneSoundEvents } = await renderScenes({
-        scenes: short.scenes,
-        isShort: true,
-        videoId: shortId,
-    });
+    // Weights inside a single short: Render 35%, Voiceover 25%, Assemble 25%, Upload 15%
+    let renderPct = 0;
+    let voPct = 0;
+    let assemblePct = 0;
+    let uploadPct = 0;
+    let currentPhase = 'render';
+    let currentActivity = `Rendering ${short.scenes.length} scenes...`;
+    let activeProvider = initialProvider;
+    let fallbackUsed = false;
 
-    // ── 2. Generate voice-overs ──────────────────────────────────────────────
-    const allNarrations = short.scenes.map(scene => scene.narration);
-    console.error(`🎤 Generating voice-over for ${allNarrations.length} scenes...`);
-    const { urls: voiceovers } = await generateVoiceOvers({
-        perSceneNarration: allNarrations,
-        videoId: shortId,
-        voice: 'Puck',
-        isShort: true,
-    });
-
-    // ── 3. Assemble ──────────────────────────────────────────────────────────
-    console.error(`🧩 Assembling short ${shortIndex + 1}...`);
-    const contentNarrations = contentScenes.map(scene => scene.narration);
-    const fullNarration = contentNarrations.join(' ');
-    const assembled = await assembleVideo({
-        jobId: shortId,
-        videoId: shortId,
-        narration: fullNarration,
-        perSceneNarration: allNarrations,
-        narrationAudios: voiceovers,
-        clips,
-        clipTimings: timings,
-        animationStopTimes,
-        perSceneSoundEvents: perSceneSoundEvents,
-        isShort: true,
-        voiceoverProvider: process.env.VOICEOVER_PROVIDER,
-    });
-
-    // ── 4. Upload to YouTube with ranked schedule time ────────────────────────
-    const shortsRank = Math.min(shortIndex, 4); // cap at rank 4 (5 slots total)
-    const shortsTime = await getShortsPublishTimeByRank(shortsRank);
-    const scheduledPublishTime = getPublishTimeFromISTTime(shortsTime, 0);
-    console.error(`📤 Uploading short ${shortIndex + 1} (Rank ${shortsRank + 1}) → scheduled ${shortsTime} IST (${scheduledPublishTime})...`);
-
-    const { videoId: youtubeId } = await uploadToYouTube({
-        videoUrl: assembled.outputUrl,
-        isShort: true,
-        title: shortTitle,
-        description: data.script.description,
-        tags: data.script.tags,
-        privacyStatus: 'private', // required for scheduled publishing
-        scheduledPublishTime,
-    });
-
-    console.error(`✅ Short ${shortIndex + 1} done: https://youtube.com/watch?v=${youtubeId} (Rank ${shortsRank + 1} – ${shortsTime} IST)`);
-
-    const result = {
-        shortIndex,
-        shortId,
-        youtubeId,
-        videoUrl: assembled.outputUrl,
-        scheduledPublishTime,
-        rank: shortsRank + 1,
-        caption: short.instagramCaption || short.caption || '',
-        status: 'success',
+    const flushShort = async (opts?: { force?: boolean; status?: 'running' | 'retrying' | 'success' | 'failure'; youtubeId?: string; videoUrl?: string; scheduledPublishTime?: string; rank?: number; error?: string; errorRetryable?: boolean }) => {
+        if (!tracker) return;
+        const verifiedPct =
+            renderPct * 0.35 +
+            voPct * 0.25 +
+            assemblePct * 0.25 +
+            uploadPct * 0.15;
+        await tracker.updateShort({
+            shortIndex,
+            shortId,
+            status: opts?.status || 'running',
+            verifiedPct,
+            currentPhase,
+            currentActivity,
+            provider: activeProvider,
+            fallbackUsed,
+            substeps: buildShortSubsteps(renderPct, voPct, assemblePct, uploadPct, opts?.status === 'failure' ? currentPhase : undefined),
+            hook,
+            caption,
+            youtubeId: opts?.youtubeId,
+            videoUrl: opts?.videoUrl,
+            scheduledPublishTime: opts?.scheduledPublishTime,
+            rank: opts?.rank,
+            error: opts?.error,
+            errorRetryable: opts?.errorRetryable,
+        }, { minIntervalMs: opts?.force ? 0 : 1200, force: opts?.force });
     };
 
-    // Persist result to Redis so the pipeline-status API can return it
     try {
-        const redis = new Redis(process.env.REDIS_URL!);
-        await saveOrUpdateShortInRedis(redis, videoId, result);
-        await redis.quit();
-        console.error(`✅ Short ${shortIndex} result stored in Redis`);
-    } catch (redisErr) {
-        console.error(`⚠️  Could not store short result in Redis (non-fatal):`, redisErr);
-    }
+        await flushShort({ force: true });
 
-    // Clean up intermediate scene clips and voiceovers from Cloudinary for this short
-    try {
-        const cloudinaryService = CloudinaryService.getInstance();
-        await cloudinaryService.deleteFilesByUrls([...clips, ...voiceovers]);
-        console.error(`🧹 Cleaned up intermediate Cloudinary clips for short ${shortIndex + 1}`);
-    } catch (cleanupErr) {
-        console.error(`⚠️ Non-fatal Cloudinary cleanup error for short ${shortIndex + 1}:`, cleanupErr);
-    }
+        // ── 1. Render scenes (0% -> 35%) ──────────────────────────────────────
+        let clips: string[];
+        let timings: number[];
+        let animationStopTimes: number[];
+        let perSceneSoundEvents: any[];
 
-    return result;
+        const renderCp = tracker ? await tracker.getCheckpoint(cpScope, 'render') : null;
+        if (renderCp?.extra && Array.isArray(renderCp.extra.urls)) {
+            clips = renderCp.extra.urls as string[];
+            timings = (renderCp.extra.timings as number[]) || [];
+            animationStopTimes = (renderCp.extra.animationStopTimes as number[]) || [];
+            perSceneSoundEvents = (renderCp.extra.perSceneSoundEvents as any[]) || [];
+            renderPct = 100;
+            currentActivity = `Restored ${clips.length} rendered scenes from checkpoint`;
+            await flushShort({ force: true });
+        } else {
+            const totalScenes = short.scenes.length;
+            let scenesDone = 0;
+            const rendered = await renderScenes({
+                scenes: short.scenes,
+                isShort: true,
+                videoId: shortId,
+                onProgress: async (ev) => {
+                    if (ev.type === 'scene_cached' || ev.type === 'scene_done') {
+                        scenesDone++;
+                        renderPct = (scenesDone / Math.max(1, totalScenes)) * 100;
+                        currentActivity = `Rendered ${scenesDone}/${totalScenes} scenes`;
+                        await flushShort({ force: true });
+                    } else if (ev.type === 'frames' && ev.totalFrames) {
+                        const sub = ev.frame! / ev.totalFrames;
+                        renderPct = ((scenesDone + sub * 0.7) / Math.max(1, totalScenes)) * 100;
+                        currentActivity = `Scene ${ev.sceneIndex + 1}/${totalScenes}: frames ${ev.frame}/${ev.totalFrames}`;
+                        await flushShort();
+                    } else if (ev.type === 'ai_html') {
+                        currentActivity = `Scene ${ev.sceneIndex + 1}/${totalScenes}: generating AI graphics...`;
+                        await flushShort({ force: true });
+                    }
+                },
+            });
+            clips = rendered.urls;
+            timings = rendered.timings;
+            animationStopTimes = rendered.animationStopTimes;
+            perSceneSoundEvents = rendered.perSceneSoundEvents;
+            renderPct = 100;
+            await tracker?.saveCheckpoint(cpScope, 'render', {
+                extra: { urls: clips, timings, animationStopTimes, perSceneSoundEvents },
+            });
+            await flushShort({ force: true });
+        }
+
+        // ── 2. Generate voice-overs (35% -> 60%) ──────────────────────────────
+        currentPhase = 'voiceover';
+        const allNarrations = short.scenes.map(scene => scene.narration);
+        const voCheckpoints: VoiceoverCheckpointMap = {};
+        if (tracker) {
+            const stored = await tracker.getAllCheckpoints(`${cpScope}:vo`);
+            for (const [k, cp] of Object.entries(stored)) {
+                const idx = parseInt(k.replace('vo-', ''), 10);
+                if (!isNaN(idx) && cp.url && cp.textHash) {
+                    voCheckpoints[idx] = { url: cp.url, provider: cp.provider || initialProvider, textHash: cp.textHash };
+                }
+            }
+        }
+
+        let voDone = 0;
+        const totalVo = allNarrations.length;
+        const { urls: voiceovers, providerUsed, fallbackUsed: voFallback } = await generateVoiceOvers({
+            perSceneNarration: allNarrations,
+            videoId: shortId,
+            voice: 'Puck',
+            isShort: true,
+            checkpoints: voCheckpoints,
+            onProgress: async (ev) => {
+                activeProvider = ev.provider;
+                if (ev.type === 'provider_fallback') {
+                    fallbackUsed = true;
+                    voDone = 0;
+                    currentActivity = `Switching voiceover to ${ev.fallbackTo?.toUpperCase()} fallback`;
+                    await flushShort({ force: true, status: 'retrying' });
+                } else if (ev.type === 'scene_done' || ev.type === 'scene_cached') {
+                    voDone++;
+                    voPct = (voDone / Math.max(1, totalVo)) * 100;
+                    if (ev.url && ev.textHash && ev.type === 'scene_done') {
+                        await tracker?.saveCheckpoint(`${cpScope}:vo`, `vo-${ev.index}`, {
+                            url: ev.url,
+                            provider: ev.provider,
+                            textHash: ev.textHash,
+                        });
+                    }
+                    currentActivity = `Voiceover ${voDone}/${totalVo} tracks (${ev.provider.toUpperCase()})`;
+                    await flushShort({ force: true });
+                } else if (ev.type === 'scene_start') {
+                    currentActivity = `Synthesizing track ${ev.index + 1}/${totalVo} (${ev.provider.toUpperCase()})...`;
+                    await flushShort();
+                }
+            },
+        });
+        activeProvider = providerUsed;
+        fallbackUsed = voFallback;
+        voPct = 100;
+        await flushShort({ force: true });
+
+        // ── 3. Assemble (60% -> 85%) ──────────────────────────────────────────
+        currentPhase = 'assemble';
+        let assembledUrl: string;
+        const assembleCp = tracker ? await tracker.getCheckpoint(cpScope, 'assemble') : null;
+        if (assembleCp?.url) {
+            assembledUrl = assembleCp.url;
+            assemblePct = 100;
+            currentActivity = 'Restored assembled short from checkpoint';
+            await flushShort({ force: true });
+        } else {
+            const contentNarrations = contentScenes.map(scene => scene.narration);
+            const fullNarration = contentNarrations.join(' ');
+            const assembled = await assembleVideo({
+                jobId: shortId,
+                videoId: shortId,
+                narration: fullNarration,
+                perSceneNarration: allNarrations,
+                narrationAudios: voiceovers,
+                clips,
+                clipTimings: timings,
+                animationStopTimes,
+                perSceneSoundEvents,
+                isShort: true,
+                voiceoverProvider: process.env.VOICEOVER_PROVIDER,
+                onProgress: async (ev) => {
+                    assemblePct = ev.verifiedPct;
+                    currentActivity = ev.activity;
+                    await flushShort({ force: ev.phase === 'complete' });
+                },
+            });
+            assembledUrl = assembled.outputUrl;
+            assemblePct = 100;
+            await tracker?.saveCheckpoint(cpScope, 'assemble', { url: assembledUrl });
+            await flushShort({ force: true });
+        }
+
+        // ── 4. Upload to YouTube (85% -> 100%) ────────────────────────────────
+        currentPhase = 'upload';
+        const shortsRank = Math.min(shortIndex, 4);
+        const shortsTime = await getShortsPublishTimeByRank(shortsRank);
+        const scheduledPublishTime = getPublishTimeFromISTTime(shortsTime, 0);
+        const uploadCp = tracker ? await tracker.getCheckpoint(cpScope, 'upload') : null;
+
+        const { videoId: youtubeId } = await uploadToYouTube({
+            videoUrl: assembledUrl,
+            isShort: true,
+            title: shortTitle,
+            description: data.script.description,
+            tags: data.script.tags,
+            privacyStatus: 'private',
+            scheduledPublishTime,
+            existingYoutubeId: uploadCp?.youtubeId,
+            onYoutubeIdCreated: async (ytId) => {
+                await tracker?.saveCheckpoint(cpScope, 'upload', { youtubeId: ytId });
+            },
+            onProgress: async (ev) => {
+                uploadPct = ev.verifiedPct;
+                currentActivity = ev.activity;
+                await flushShort({ force: ev.phase === 'complete' });
+            },
+        });
+
+        uploadPct = 100;
+        currentPhase = 'complete';
+        currentActivity = `Uploaded & scheduled (${shortsTime} IST)`;
+
+        const result = {
+            shortIndex,
+            shortId,
+            youtubeId,
+            videoUrl: assembledUrl,
+            scheduledPublishTime,
+            rank: shortsRank + 1,
+            caption,
+            hook,
+            status: 'success' as const,
+        };
+
+        await flushShort({
+            force: true,
+            status: 'success',
+            youtubeId,
+            videoUrl: assembledUrl,
+            scheduledPublishTime,
+            rank: shortsRank + 1,
+        });
+
+        try {
+            const redis = new Redis(process.env.REDIS_URL!);
+            await saveOrUpdateShortInRedis(redis, videoId, result);
+            await redis.quit();
+            console.error(`✅ Short ${shortIndex} result stored in Redis`);
+        } catch (redisErr) {
+            console.error(`⚠️  Could not store short result in Redis (non-fatal):`, redisErr);
+        }
+
+        try {
+            const cloudinaryService = CloudinaryService.getInstance();
+            await cloudinaryService.deleteFilesByUrls([...clips, ...voiceovers]);
+            console.error(`🧹 Cleaned up intermediate Cloudinary clips for short ${shortIndex + 1}`);
+        } catch (cleanupErr) {
+            console.error(`⚠️ Non-fatal Cloudinary cleanup error for short ${shortIndex + 1}:`, cleanupErr);
+        }
+
+        return result;
+    } catch (err: any) {
+        const errInfo = classifyPipelineError(err, tracker?.attempt || 1);
+        await flushShort({
+            force: true,
+            status: 'failure',
+            error: errInfo.message,
+            errorRetryable: errInfo.retryable,
+        }).catch(() => {});
+        throw err;
+    } finally {
+        stopHeartbeat?.();
+    }
 }
 
 // ── Main ──────────────────────────────────────────────────────────────────────
@@ -279,7 +450,6 @@ async function processSingleShort(videoId: string, shortIndex: number, scriptDat
             throw new Error(`Invalid SHORT_INDEX: "${shortIndexStr}"`);
         }
 
-        // Record this short as running without overwriting sibling shorts' completion state
         if (process.env.REDIS_URL) {
             try {
                 const redis = new Redis(process.env.REDIS_URL);
@@ -297,6 +467,7 @@ async function processSingleShort(videoId: string, shortIndex: number, scriptDat
         }
 
         const result = await processSingleShort(videoId, shortIndex, scriptData);
+        await closeProgressTracker();
         console.log(JSON.stringify(result, null, 2));
         process.exit(0);
     } catch (error: any) {
@@ -316,14 +487,13 @@ async function processSingleShort(videoId: string, shortIndex: number, scriptDat
                     };
                     await saveOrUpdateShortInRedis(redis, videoId, failureResult);
                 }
-                // Do not set jobs.shortsProcessing to 'failure' here: sibling shorts may still be running.
-                // shorts-status-update sets the aggregate job status after all matrix jobs finish.
                 await redis.quit();
                 console.error(`⚠️ Recorded failure for short ${shortIndex} to Redis`);
             } catch (redisErr) {
                 console.error('⚠️ Could not store short failure to Redis:', redisErr);
             }
         }
+        await closeProgressTracker();
         process.exit(1);
     }
 })();

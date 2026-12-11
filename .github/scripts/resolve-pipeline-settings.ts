@@ -1,5 +1,5 @@
 import Redis from 'ioredis';
-import { initPipeline } from './utils/status-updater';
+import { closeProgressTracker, getProgressTracker, initPipeline } from './utils/status-updater';
 
 const VOICEOVER_PROVIDER_KEY = 'settings:voiceover_provider';
 const SCENE_RENDER_METHOD_KEY = 'settings:scene_render_method';
@@ -33,13 +33,6 @@ async function main(): Promise<void> {
     try {
         if (!process.env.REDIS_URL) {
             throw new Error('REDIS_URL is not configured');
-        }
-
-        // Initialize pipeline status to 'running' right at workflow startup
-        try {
-            await initPipeline('generating...', 'Daily Video Pipeline', process.env.GITHUB_RUN_ID);
-        } catch (initErr) {
-            console.error('[resolve-pipeline-settings] Non-fatal initPipeline error:', initErr);
         }
 
         redis = new Redis(process.env.REDIS_URL, {
@@ -76,10 +69,36 @@ async function main(): Promise<void> {
             validRedisVoiceover && validRedisRenderMethod
                 ? 'redis'
                 : 'redis with environment fallback';
+
+        // Initialize run state once with resolved providers (populate-ideas depends on this job)
+        try {
+            await initPipeline('pending...', 'Daily Video Pipeline', process.env.GITHUB_RUN_ID, {
+                voiceoverProvider,
+                sceneRenderMethod,
+            });
+            const tracker = getProgressTracker();
+            if (tracker) {
+                await tracker.updateStage(
+                    'pipelineSettings',
+                    {
+                        status: 'success',
+                        measurability: 'direct',
+                        verifiedPct: 100,
+                        completedUnits: 1,
+                        totalUnits: 1,
+                        currentActivity: `Resolved settings (voiceover=${voiceoverProvider}, render=${sceneRenderMethod})`,
+                    },
+                    { force: true }
+                );
+            }
+        } catch (initErr) {
+            console.error('[resolve-pipeline-settings] Non-fatal initPipeline error:', initErr);
+        }
     } catch (error) {
         console.error('Could not resolve pipeline settings from Redis; using environment fallback.', error);
     } finally {
         redis?.disconnect();
+        await closeProgressTracker();
     }
 
     console.error(
