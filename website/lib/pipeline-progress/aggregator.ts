@@ -269,45 +269,83 @@ function buildStageView(
     };
 }
 
+function resetToPending(stage: StageProgressView, activity: string): void {
+    stage.status = 'pending';
+    stage.verifiedPct = 0;
+    stage.estimatedPct = 0;
+    stage.displayPct = 0;
+    stage.isEstimated = false;
+    stage.completedUnits = 0;
+    stage.currentPhase = 'pending';
+    stage.currentActivity = activity;
+}
+
 function applyDependencyBlocking(
-    stages: Record<VisibleStageId, StageProgressView>
+    stages: Record<VisibleStageId, StageProgressView>,
+    legitimateSkippedStages: Set<VisibleStageId>
 ): void {
     const failedOrBlocked = (id: VisibleStageId) =>
         stages[id].status === 'failure' || stages[id].status === 'blocked' || stages[id].status === 'cancelled';
+    const isNotSucceeded = (id: VisibleStageId) => stages[id].status !== 'success';
+    const canBlockOrReset = (id: VisibleStageId) =>
+        !legitimateSkippedStages.has(id) && (stages[id].status === 'pending' || stages[id].status === 'skipped');
 
     if (failedOrBlocked('populateIdeas')) {
-        if (stages.generateScript.status === 'pending') {
+        if (canBlockOrReset('generateScript')) {
             stages.generateScript.status = 'blocked';
             stages.generateScript.currentActivity = 'Blocked: Populate Ideas failed';
         }
+    } else if (isNotSucceeded('populateIdeas') && stages.generateScript.status === 'skipped') {
+        resetToPending(stages.generateScript, 'Waiting for Populate Ideas');
     }
 
     if (failedOrBlocked('generateScript')) {
         for (const id of ['renderScenes', 'generateVoiceover', 'generateThumbnail', 'assembleLongForm', 'uploadYoutube', 'shortsProcessing'] as VisibleStageId[]) {
-            if (stages[id].status === 'pending') {
+            if (canBlockOrReset(id)) {
                 stages[id].status = 'blocked';
                 stages[id].currentActivity = 'Blocked: Script generation failed';
             }
         }
         return;
+    } else if (isNotSucceeded('generateScript')) {
+        for (const id of ['renderScenes', 'generateVoiceover', 'generateThumbnail', 'assembleLongForm', 'uploadYoutube', 'shortsProcessing'] as VisibleStageId[]) {
+            if (stages[id].status === 'skipped' && !legitimateSkippedStages.has(id)) {
+                resetToPending(stages[id], 'Waiting for Script generation');
+            }
+        }
     }
 
     if (failedOrBlocked('renderScenes') || failedOrBlocked('generateVoiceover')) {
-        if (stages.assembleLongForm.status === 'pending') {
+        if (canBlockOrReset('assembleLongForm')) {
             stages.assembleLongForm.status = 'blocked';
             stages.assembleLongForm.currentActivity = failedOrBlocked('renderScenes')
                 ? 'Blocked: Scene rendering failed'
                 : 'Blocked: Voiceover generation failed';
         }
-        if (stages.uploadYoutube.status === 'pending') {
+        if (canBlockOrReset('uploadYoutube')) {
             stages.uploadYoutube.status = 'blocked';
             stages.uploadYoutube.currentActivity = 'Blocked: Video assembly cannot run';
         }
+    } else if (isNotSucceeded('renderScenes') || isNotSucceeded('generateVoiceover')) {
+        if (stages.assembleLongForm.status === 'skipped') {
+            resetToPending(stages.assembleLongForm, 'Waiting for scenes and voiceover');
+        }
+        if (stages.uploadYoutube.status === 'skipped') {
+            resetToPending(stages.uploadYoutube, 'Waiting for video assembly');
+        }
     }
 
-    if (failedOrBlocked('assembleLongForm') && stages.uploadYoutube.status === 'pending') {
+    if (failedOrBlocked('assembleLongForm') && canBlockOrReset('uploadYoutube')) {
         stages.uploadYoutube.status = 'blocked';
         stages.uploadYoutube.currentActivity = 'Blocked: Video assembly failed';
+    }
+
+    // Required stages never legitimately terminate as 'skipped' — if not blocked above,
+    // convert any stale 'skipped' state (e.g. from an earlier failed attempt before rerun) to 'pending'.
+    for (const id of VISIBLE_STAGE_IDS) {
+        if (stages[id].status === 'skipped' && !legitimateSkippedStages.has(id)) {
+            resetToPending(stages[id], 'Waiting for runner to start');
+        }
     }
     // Note: generateThumbnail failure intentionally does NOT block uploadYoutube.
 }
@@ -321,14 +359,11 @@ export function computePipelineProgress(input: AggregatePipelineInput): Pipeline
     const shortsCount = Math.max(0, input.expectedShorts ?? shortsRaw.length);
 
     const scriptStatus = records.generateScript?.status ?? mapLegacyJobStatus(legacyJobs.generateScript);
+    // Only shortsProcessing with 0 shorts has genuinely 0 work; downstream required stages
+    // skipped due to upstream failure or stale rerun status must keep their DAG weights.
     const skippedStages = new Set<VisibleStageId>();
-    if (scriptStatus === 'success' && shortsCount === 0) {
+    if (scriptStatus === 'success' && (shortsCount === 0 || records.shortsProcessing?.status === 'skipped' || legacyJobs.shortsProcessing === 'skipped')) {
         skippedStages.add('shortsProcessing');
-    }
-    for (const id of VISIBLE_STAGE_IDS) {
-        if (records[id]?.status === 'skipped' || legacyJobs[id] === 'skipped') {
-            skippedStages.add(id);
-        }
     }
 
     const weights = computeStageWeights({
@@ -424,8 +459,8 @@ export function computePipelineProgress(input: AggregatePipelineInput): Pipeline
         }
     }
 
-    // Apply upstream dependency blocking after building base views
-    applyDependencyBlocking(stages);
+    // Apply upstream dependency blocking and clear stale downstream 'skipped' states
+    applyDependencyBlocking(stages, skippedStages);
 
     // Internal-only stages (not counted in the 8 visible stages or 100% weight)
     const internalStages: Partial<Record<InternalStageId, StageProgressView>> = {};
@@ -473,15 +508,36 @@ export function computePipelineProgress(input: AggregatePipelineInput): Pipeline
         }
     }
 
-    const allDone = completedStages + skippedStagesCount === VISIBLE_STAGE_IDS.length;
-    const verifiedRounded = allDone ? 100 : Math.min(99.9, Math.round(overallVerified * 10) / 10);
+    const linkShortsStatus = internalStages.linkShorts?.status;
+    const linkShortsActive =
+        linkShortsStatus === 'running' ||
+        linkShortsStatus === 'retrying' ||
+        (!skippedStages.has('shortsProcessing') &&
+            stages.uploadYoutube.status === 'success' &&
+            stages.shortsProcessing.status === 'success' &&
+            input.overallStatusRaw === 'running' &&
+            linkShortsStatus !== 'success' &&
+            linkShortsStatus !== 'failure' &&
+            linkShortsStatus !== 'skipped');
+
+    if (linkShortsActive) {
+        activeActivities.push(
+            internalStages.linkShorts?.currentActivity
+                ? `Link Shorts: ${internalStages.linkShorts.currentActivity}`
+                : 'Link Shorts: Linking shorts to long-form video...'
+        );
+    }
+
+    const allVisibleDone = completedStages + skippedStagesCount === VISIBLE_STAGE_IDS.length;
+    const allDone = allVisibleDone && !linkShortsActive && input.overallStatusRaw !== 'running';
+    const verifiedRounded = allDone ? 100 : Math.min(99, Math.round(overallVerified * 10) / 10);
     const estimatedRounded = allDone ? 0 : Math.round(overallEstimated * 10) / 10;
     const displayRounded = allDone
         ? 100
         : Math.min(99, Math.round((verifiedRounded + estimatedRounded) * 10) / 10);
 
     let overallStatus: PipelineProgressSummary['overallStatus'] = 'success';
-    if (runningStages > 0 || input.overallStatusRaw === 'running') {
+    if (runningStages > 0 || linkShortsActive || input.overallStatusRaw === 'running') {
         overallStatus = 'running';
     } else if (failedStages > 0 || input.overallStatusRaw === 'failure') {
         const onlyNonBlockingFailed =

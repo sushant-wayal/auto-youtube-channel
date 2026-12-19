@@ -784,6 +784,8 @@ function PipelineSection() {
     }, [hasActiveRun, load]);
 
     const stageView = (id: VisibleStageId) => progress?.stages?.[id];
+    const assembleCompleted = (stageView('assembleLongForm')?.status ?? status?.jobs?.assembleLongForm) === 'success';
+    const uploadCompleted = (stageView('uploadYoutube')?.status ?? status?.jobs?.uploadYoutube) === 'success';
 
     const jobItems = status ? [
         {
@@ -876,9 +878,13 @@ function PipelineSection() {
             icon: <Settings2 size={16} />,
             result: status.jobs.assembleLongForm,
             stage: stageView('assembleLongForm'),
-            content: status.videoUrl
+            content: assembleCompleted && status.videoUrl
                 ? <AssembledVideoOutput url={status.videoUrl} />
-                : <p className="text-xs text-gray-500 italic">No assembled video URL.</p>,
+                : <p className="text-xs text-gray-500 italic">
+                    {stageView('assembleLongForm')?.status === 'running'
+                        ? 'Video assembly is currently running...'
+                        : 'No assembled video available for this run yet.'}
+                  </p>,
         },
         {
             key: 'generateThumbnail' as VisibleStageId,
@@ -896,9 +902,13 @@ function PipelineSection() {
             icon: <Youtube size={16} />,
             result: status.jobs.uploadYoutube,
             stage: stageView('uploadYoutube'),
-            content: status.youtubeId
+            content: uploadCompleted && status.youtubeId
                 ? <div className="flex"><YouTubeButton youtubeId={status.youtubeId} /></div>
-                : <p className="text-xs text-gray-500 italic">No YouTube ID available.</p>,
+                : <p className="text-xs text-gray-500 italic">
+                    {stageView('uploadYoutube')?.status === 'running'
+                        ? 'Uploading video to YouTube...'
+                        : 'Not uploaded to YouTube yet.'}
+                  </p>,
         },
         {
             key: 'shortsProcessing' as VisibleStageId,
@@ -1077,7 +1087,7 @@ function PipelineSection() {
                                         </div>
                                     )}
                                 </div>
-                                {status.youtubeId && (
+                                {uploadCompleted && status.youtubeId && (
                                     <div className="shrink-0">
                                         <YouTubeButton youtubeId={status.youtubeId} />
                                     </div>
@@ -1085,7 +1095,7 @@ function PipelineSection() {
                             </div>
 
                             {/* Actions Row (Re-run Failed Jobs & Review Master) */}
-                            {(isPipelineFailed || status.videoUrl) && (
+                            {(isPipelineFailed || (assembleCompleted && status.videoUrl)) && (
                                 <div className="mt-3 pt-3 border-t border-red-200/60 flex flex-wrap items-center justify-between gap-2">
                                     {isPipelineFailed ? (
                                         <div className="flex flex-wrap items-center gap-2">
@@ -1105,7 +1115,7 @@ function PipelineSection() {
                                         </div>
                                     ) : <div />}
 
-                                    {status.videoUrl && (
+                                    {assembleCompleted && status.videoUrl && (
                                         <a
                                             href={status.videoUrl}
                                             target="_blank"

@@ -27,16 +27,21 @@ interface ScriptData {
 
 function buildAssemblySubsteps(activePhase: VideoAssemblyProgressEvent['phase'], verifiedPct: number): SubstepProgress[] {
     const phases: Array<{ id: string; label: string; threshold: number }> = [
-        { id: 'scene_prep', label: 'Normalize & SFX', threshold: 50 },
-        { id: 'concat', label: 'Concat Clips', threshold: 60 },
-        { id: 'bgm_mix', label: 'Mix Music', threshold: 70 },
-        { id: 'branding', label: 'Intro/Outro', threshold: 80 },
+        { id: 'scene_prep', label: 'Normalize & SFX', threshold: 45 },
+        { id: 'concat', label: 'Concat Clips', threshold: 52 },
+        { id: 'bgm_mix', label: 'Mix Music', threshold: 60 },
+        { id: 'branding', label: 'Intro/Outro', threshold: 86 },
         { id: 'upload', label: 'Upload Master', threshold: 100 },
     ];
     return phases.map((p, idx) => {
         const prevThreshold = idx === 0 ? 0 : phases[idx - 1].threshold;
         const done = verifiedPct >= p.threshold;
-        const active = !done && (activePhase === p.id || (verifiedPct >= prevThreshold && verifiedPct < p.threshold) || (activePhase === 'compress' && p.id === 'upload'));
+        const active =
+            !done &&
+            (activePhase === p.id ||
+                (activePhase === 'finalize' && p.id === 'branding') ||
+                (activePhase === 'compress' && p.id === 'upload') ||
+                (verifiedPct >= prevThreshold && verifiedPct < p.threshold));
         const localPct = done
             ? 100
             : active
@@ -106,7 +111,7 @@ async function assembleMainVideo(
                 currentActivity = ev.activity;
                 const substeps = buildAssemblySubsteps(ev.phase, ev.verifiedPct);
                 const completedMacro = substeps.filter(s => s.status === 'success').length;
-                const isMilestone = ev.phase !== 'scene_prep' || ev.phaseRatio === undefined || ev.phaseRatio === 1;
+                const isMilestone = ev.phaseRatio === undefined || ev.phaseRatio === 0 || ev.phaseRatio >= 1;
                 await tracker.updateStage('assembleLongForm', {
                     status: 'running',
                     measurability: 'partial',

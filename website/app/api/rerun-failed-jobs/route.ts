@@ -123,12 +123,14 @@ export async function POST(req: NextRequest) {
             });
             await redis.expire(`pipeline:run:${runIdStr}:meta`, 60 * 60 * 24 * 7);
 
-            // Reset failed/blocked stage records while preserving verifiedPct and checkpoints
+            // Reset failed/cancelled stages to 'running' (preserving verifiedPct & checkpoints),
+            // and reset downstream blocked/skipped stages (except shortsProcessing with 0 shorts) back to 'pending'
             const runStages = await redis.hgetall(`pipeline:run:${runIdStr}:stages`);
+            const jobsToDeleteFromLegacy: string[] = [];
             for (const [stageId, raw] of Object.entries(runStages)) {
                 try {
                     const parsed = JSON.parse(raw);
-                    if (parsed.status === 'failure' || parsed.status === 'blocked' || parsed.status === 'cancelled') {
+                    if (parsed.status === 'failure' || parsed.status === 'cancelled') {
                         parsed.status = 'running';
                         parsed.attempt = nextAttempt;
                         parsed.seq = Date.now();
@@ -139,16 +141,39 @@ export async function POST(req: NextRequest) {
                         parsed.heartbeatAt = new Date().toISOString();
                         parsed.updatedAt = parsed.heartbeatAt;
                         await redis.hset(`pipeline:run:${runIdStr}:stages`, stageId, JSON.stringify(parsed));
+                    } else if (
+                        parsed.status === 'blocked' ||
+                        (parsed.status === 'skipped' && !(stageId === 'shortsProcessing' && (parsed.totalUnits ?? 0) === 0))
+                    ) {
+                        parsed.status = 'pending';
+                        parsed.attempt = nextAttempt;
+                        parsed.seq = Date.now();
+                        parsed.verifiedPct = 0;
+                        parsed.completedUnits = 0;
+                        parsed.error = undefined;
+                        parsed.phaseStartedAt = undefined;
+                        parsed.expectedPhaseDurationMs = undefined;
+                        parsed.completedAt = undefined;
+                        parsed.currentPhase = 'pending';
+                        parsed.currentActivity = 'Waiting for upstream stages';
+                        parsed.updatedAt = new Date().toISOString();
+                        await redis.hset(`pipeline:run:${runIdStr}:stages`, stageId, JSON.stringify(parsed));
+                        jobsToDeleteFromLegacy.push(stageId);
                     }
                 } catch {}
             }
             await redis.expire(`pipeline:run:${runIdStr}:stages`, 60 * 60 * 24 * 7);
 
-            // Reset failed jobs to 'running' (keep voiceoverUrls & sceneUrls — checkpoints reuse them!)
+            // Reset failed jobs to 'running' & clear downstream skipped jobs (keep voiceoverUrls & sceneUrls — checkpoints reuse them!)
             const existingJobs = await redis.hgetall('pipeline:status:jobs');
             for (const [jobName, jobStatus] of Object.entries(existingJobs)) {
-                if (jobStatus === 'failure') {
+                if (jobStatus === 'failure' || jobStatus === 'cancelled') {
                     await redis.hset('pipeline:status:jobs', jobName, 'running');
+                } else if (
+                    jobStatus === 'skipped' &&
+                    (jobsToDeleteFromLegacy.includes(jobName) || ['assembleLongForm', 'uploadYoutube', 'linkShorts'].includes(jobName))
+                ) {
+                    await redis.hdel('pipeline:status:jobs', jobName);
                 }
             }
 

@@ -210,6 +210,13 @@ async function testStaleRunWebhookIsolation() {
 
     const { POST, GET } = await import('../website/app/api/pipeline-status/route');
 
+    // Legacy metadata left over from run-100 must NOT leak into run-200 GET response
+    const legacyMeta = new Map<string, string>();
+    legacyMeta.set('runId', 'run-100');
+    legacyMeta.set('videoUrl', 'https://cdn/old-run-100.mp4');
+    legacyMeta.set('youtubeId', 'yt-old-100');
+    MockRedisApi.store.hashes.set('pipeline:status:metadata', legacyMeta);
+
     // Delayed failure webhook arrives for old run-100
     const oldWebhookReq = {
         headers: new Headers({ authorization: 'Bearer sec-123' }),
@@ -225,12 +232,14 @@ async function testStaleRunWebhookIsolation() {
     const postRes: any = await POST(oldWebhookReq);
     assert.strictEqual(postRes.status, 200);
 
-    // Active run-200 must remain running and untouched!
+    // Active run-200 must remain running and must NOT inherit old run-100 links!
     const getRes: any = await GET();
     assert.strictEqual(getRes.body.status.runId, 'run-200');
     assert.strictEqual(getRes.body.status.overallStatus, 'running');
     assert.strictEqual(getRes.body.status.videoTitle, 'Active Run 200');
     assert.strictEqual(getRes.body.status.progress.runId, 'run-200');
+    assert.strictEqual(getRes.body.status.videoUrl, null, 'Must not leak videoUrl from older run-100');
+    assert.strictEqual(getRes.body.status.youtubeId, null, 'Must not leak youtubeId from older run-100');
 }
 
 async function main() {

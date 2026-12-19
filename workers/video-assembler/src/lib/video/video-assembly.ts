@@ -130,8 +130,8 @@ export class VideoAssemblyService {
 
         for (let i = 0; i < input.clips.length; i++) {
             const totalClips = input.clips.length;
-            const sceneBasePct = (i / Math.max(1, totalClips)) * 50;
-            const sceneSpanPct = 50 / Math.max(1, totalClips);
+            const sceneBasePct = (i / Math.max(1, totalClips)) * 45;
+            const sceneSpanPct = 45 / Math.max(1, totalClips);
 
             const clipUrl = input.clips[i];
 
@@ -244,7 +244,7 @@ export class VideoAssemblyService {
 
             await input.onProgress?.({
                 phase: 'scene_prep',
-                verifiedPct: ((i + 1) / Math.max(1, input.clips.length)) * 50,
+                verifiedPct: ((i + 1) / Math.max(1, input.clips.length)) * 45,
                 sceneIndex: i,
                 totalScenes: input.clips.length,
                 activity: `Prepared scene ${i + 1}/${input.clips.length}`,
@@ -266,13 +266,23 @@ export class VideoAssemblyService {
             throw new Error('No prepared scene clips available for concatenation');
         }
 
+        const totalScenesDurationMs = Math.max(1000, sceneDurations.reduce((a, b) => a + b, 0) * 1000);
         console.error(`🔗 Concatenating ${preparedSceneClips.length} prepared scenes in a single pass...`);
         await input.onProgress?.({
             phase: 'concat',
-            verifiedPct: 50,
+            verifiedPct: 45,
+            phaseRatio: 0,
             activity: `Concatenating ${preparedSceneClips.length} scenes...`,
         });
-        await this.concatClips(preparedSceneClips, combinedPath);
+        await this.concatClips(preparedSceneClips, combinedPath, false, (outTimeMs) => {
+            const ratio = Math.max(0, Math.min(1, outTimeMs / totalScenesDurationMs));
+            void input.onProgress?.({
+                phase: 'concat',
+                verifiedPct: 45 + ratio * 7,
+                phaseRatio: ratio,
+                activity: `Concatenating ${preparedSceneClips.length} scenes (${Math.round(ratio * 100)}%)...`,
+            });
+        });
 
         await Promise.allSettled(preparedSceneClips.map(scenePath => fsPromises.unlink(scenePath)));
 
@@ -283,10 +293,12 @@ export class VideoAssemblyService {
         console.error(`🎵 Adding background music to video...`);
         await input.onProgress?.({
             phase: 'bgm_mix',
-            verifiedPct: 60,
+            verifiedPct: 52,
+            phaseRatio: 0,
             activity: 'Mixing background music & narration...',
         });
         const combinedDuration = await getVideoDuration(combinedPath);
+        const combinedDurationMs = Math.max(1000, combinedDuration * 1000);
         let mixedAudioPath: string;
 
         if (input.music) {
@@ -296,7 +308,16 @@ export class VideoAssemblyService {
                 input.music,
                 combinedDuration,
                 outputDir,
-                input.voiceoverProvider
+                input.voiceoverProvider,
+                (outTimeMs) => {
+                    const ratio = Math.max(0, Math.min(1, outTimeMs / combinedDurationMs));
+                    void input.onProgress?.({
+                        phase: 'bgm_mix',
+                        verifiedPct: 52 + ratio * 5,
+                        phaseRatio: ratio * 0.7,
+                        activity: `Mixing background music (${Math.round(ratio * 100)}%)...`,
+                    });
+                }
             );
         } else {
             console.error(`  🔇 No music provided, preserving scene narration audio...`);
@@ -310,6 +331,15 @@ export class VideoAssemblyService {
             await runFFmpeg({
                 inputs: [combinedPath, mixedAudioPath],
                 output: combinedWithMusic,
+                onProgress: (outTimeMs) => {
+                    const ratio = Math.max(0, Math.min(1, outTimeMs / combinedDurationMs));
+                    void input.onProgress?.({
+                        phase: 'bgm_mix',
+                        verifiedPct: 57 + ratio * 3,
+                        phaseRatio: 0.7 + ratio * 0.3,
+                        activity: `Muxing audio track (${Math.round(ratio * 100)}%)...`,
+                    });
+                },
                 args: [
                     "-threads", "1",
                     "-map", "0:v:0",
@@ -332,8 +362,9 @@ export class VideoAssemblyService {
         console.error(`🎬 Checking for intro/outro branding...`);
         await input.onProgress?.({
             phase: 'branding',
-            verifiedPct: 70,
-            activity: input.isShort ? 'Finalizing vertical video...' : 'Applying intro/outro branding...',
+            verifiedPct: 60,
+            phaseRatio: 0,
+            activity: input.isShort ? 'Preparing vertical video...' : 'Applying intro/outro branding...',
         });
         const normalizedDir = path.join(outputDir, 'normalized');
         await fsPromises.mkdir(normalizedDir, { recursive: true });
@@ -342,15 +373,35 @@ export class VideoAssemblyService {
 
         if (!input.isShort && (input.branding?.intro || input.branding?.outro)) {
             console.error(`  🎞️  Adding intro/outro branding with seamless re-encode...`);
+            const introDur = input.branding?.intro ? await getVideoDuration(input.branding.intro).catch(() => 8) : 0;
+            const outroDur = input.branding?.outro ? await getVideoDuration(input.branding.outro).catch(() => 8) : 0;
             const clips = await this.addIntroOutroWithOriginalAudio(
                 combinedWithMusic,
                 input.branding?.intro,
                 input.branding?.outro,
-                outputDir
+                outputDir,
+                (step, ratio) => {
+                    const pct = step === 'intro' ? 60 + ratio * 3 : 63 + ratio * 3;
+                    void input.onProgress?.({
+                        phase: 'branding',
+                        verifiedPct: pct,
+                        phaseRatio: (pct - 60) / 24,
+                        activity: `Normalizing ${step} clip (${Math.round(ratio * 100)}%)...`,
+                    });
+                }
             );
 
+            const totalBrandMs = Math.max(1000, (introDur + combinedDuration + outroDur) * 1000);
             const withBranding = path.join(outputDir, "with_branding.mp4");
-            await this.concatClips(clips, withBranding, true);
+            await this.concatClips(clips, withBranding, true, (outTimeMs) => {
+                const ratio = Math.max(0, Math.min(1, outTimeMs / totalBrandMs));
+                void input.onProgress?.({
+                    phase: 'branding',
+                    verifiedPct: 66 + ratio * 18,
+                    phaseRatio: 0.25 + ratio * 0.75,
+                    activity: `Applying intro/outro branding (${Math.round(ratio * 100)}%)...`,
+                });
+            });
             finalVideo = withBranding;
         }
 
@@ -361,13 +412,22 @@ export class VideoAssemblyService {
         console.error(`🏷️  Finalizing video output...`);
         await input.onProgress?.({
             phase: 'finalize',
-            verifiedPct: 78,
+            verifiedPct: 84,
+            phaseRatio: 0,
             activity: input.isShort ? 'Overlaying channel logo...' : 'Finalizing master video...',
         });
         const finalOutput = path.join(outputDir, "final.mp4");
         if (input.isShort) {
             console.error(`  📱 Overlaying logo for Shorts format...`);
-            await this.overlayLogo(finalVideo, input.branding?.logo, finalOutput);
+            await this.overlayLogo(finalVideo, input.branding?.logo, finalOutput, (outTimeMs) => {
+                const ratio = Math.max(0, Math.min(1, outTimeMs / combinedDurationMs));
+                void input.onProgress?.({
+                    phase: 'finalize',
+                    verifiedPct: 84 + ratio * 2,
+                    phaseRatio: ratio,
+                    activity: `Overlaying channel logo (${Math.round(ratio * 100)}%)...`,
+                });
+            });
         } else {
             await fsPromises.copyFile(finalVideo, finalOutput);
         }
@@ -584,15 +644,19 @@ export class VideoAssemblyService {
         mainVideoPath: string,
         introPath: string | undefined,
         outroPath: string | undefined,
-        outputDir: string
+        outputDir: string,
+        onStepProgress?: (step: 'intro' | 'outro', ratio: number) => void
     ): Promise<string[]> {
         const result: string[] = [];
 
         // Normalize intro if exists (keeping original audio)
         if (introPath) {
+            const introDurMs = Math.max(1000, (await getVideoDuration(introPath).catch(() => 8)) * 1000);
             const normalizedIntro = path.join(outputDir, 'normalized', 'intro.mp4');
             console.error('  Normalizing intro video (preserving original audio)...');
-            await this.normalizeClipWithAudio(introPath, normalizedIntro);
+            await this.normalizeClipWithAudio(introPath, normalizedIntro, (outTimeMs) => {
+                onStepProgress?.('intro', Math.max(0, Math.min(1, outTimeMs / introDurMs)));
+            });
             result.push(normalizedIntro);
             console.error('  ✓ Intro added with original audio');
         }
@@ -602,9 +666,12 @@ export class VideoAssemblyService {
 
         // Normalize outro if exists (keeping original audio)
         if (outroPath) {
+            const outroDurMs = Math.max(1000, (await getVideoDuration(outroPath).catch(() => 8)) * 1000);
             const normalizedOutro = path.join(outputDir, 'normalized', 'outro.mp4');
             console.error('  Normalizing outro video (preserving original audio)...');
-            await this.normalizeClipWithAudio(outroPath, normalizedOutro);
+            await this.normalizeClipWithAudio(outroPath, normalizedOutro, (outTimeMs) => {
+                onStepProgress?.('outro', Math.max(0, Math.min(1, outTimeMs / outroDurMs)));
+            });
             result.push(normalizedOutro);
             console.error('  ✓ Outro added with original audio');
         }
@@ -615,10 +682,11 @@ export class VideoAssemblyService {
     /**
      * Normalize a clip to 1920x1080 while preserving original audio
      */
-    async normalizeClipWithAudio(inputPath: string, outputPath: string): Promise<void> {
+    async normalizeClipWithAudio(inputPath: string, outputPath: string, onProgress?: (outTimeMs: number) => void): Promise<void> {
         await runFFmpeg({
             inputs: [inputPath],
             output: outputPath,
+            onProgress,
             args: [
                 '-threads', '1',
                 '-vf', 'scale=1920:1080:force_original_aspect_ratio=decrease,pad=1920:1080:(ow-iw)/2:(oh-ih)/2:black,fps=30',
@@ -674,7 +742,8 @@ export class VideoAssemblyService {
         musicPath: string,
         videoDuration: number,
         outputDir: string,
-        voiceoverProvider?: string
+        voiceoverProvider?: string,
+        onProgress?: (outTimeMs: number) => void
     ): Promise<string> {
         const outputPath = path.join(outputDir, 'final_audio.mp3');
 
@@ -719,6 +788,7 @@ export class VideoAssemblyService {
         await runFFmpeg({
             inputs: [narrationPath, musicPath],
             output: outputPath,
+            onProgress,
             args: [
                 '-threads', '1',
                 '-filter_complex', filterComplex,
@@ -733,7 +803,7 @@ export class VideoAssemblyService {
         return outputPath;
     }
 
-    async concatClips(clips: string[], outputPath: string, forceReencode: boolean = false): Promise<void> {
+    async concatClips(clips: string[], outputPath: string, forceReencode: boolean = false, onProgress?: (outTimeMs: number) => void): Promise<void> {
         if (clips.length === 0) {
             throw new Error('No clips to concatenate');
         }
@@ -755,6 +825,7 @@ export class VideoAssemblyService {
                 await runFFmpeg({
                     inputs: [],
                     output: outputPath,
+                    onProgress,
                     args: [
                         '-threads', '1',
                         '-f', 'concat',
@@ -776,6 +847,7 @@ export class VideoAssemblyService {
             await runFFmpeg({
                 inputs: [],
                 output: outputPath,
+                onProgress,
                 args: [
                     '-threads', '1',
                     '-f', 'concat',
@@ -790,6 +862,7 @@ export class VideoAssemblyService {
             await runFFmpeg({
                 inputs: [],
                 output: outputPath,
+                onProgress,
                 args: [
                     '-threads', '1',
                     '-f', 'concat',
@@ -920,7 +993,8 @@ export class VideoAssemblyService {
     async overlayLogo(
         videoPath: string,
         logoPath: string | undefined,
-        outputPath: string
+        outputPath: string,
+        onProgress?: (outTimeMs: number) => void
     ): Promise<void> {
         if (!logoPath) {
             await fsPromises.copyFile(videoPath, outputPath);
@@ -937,6 +1011,7 @@ export class VideoAssemblyService {
         await runFFmpeg({
             inputs: [videoPath, logoPath],
             output: outputPath,
+            onProgress,
             args: [
                 '-threads', '1',
                 '-filter_complex',

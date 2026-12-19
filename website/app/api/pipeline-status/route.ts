@@ -399,9 +399,11 @@ export async function GET(req?: NextRequest) {
             targetRunId ? redis.hgetall(`pipeline:run:${targetRunId}:voiceover_urls`) : Promise.resolve({} as Record<string, string>),
         ]);
 
-        // Merge run-scoped metadata on top of legacy metadata
+        // Merge run-scoped metadata on top of legacy metadata only when legacy belongs to the same run (or no run metadata exists)
+        const legacyBelongsToTargetRun =
+            !hasRunMeta || !legacyMetadata?.runId || String(legacyMetadata.runId) === String(targetRunId);
         const metadata: Record<string, string> = {
-            ...(legacyMetadata || {}),
+            ...(legacyBelongsToTargetRun && legacyMetadata ? legacyMetadata : {}),
             ...(hasRunMeta ? runMeta : {}),
         };
         const effectiveRunId = targetRunId || metadata.runId || 'latest';

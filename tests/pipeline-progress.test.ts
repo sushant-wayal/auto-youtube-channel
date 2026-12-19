@@ -327,6 +327,127 @@ async function testErrorClassificationAndIndeterminate() {
     assert.strictEqual(unpred.stages.populateIdeas.estimatedPct, 0, 'Unpredictable stage must not invent percentage estimates');
 }
 
+async function testSkippedDownstreamAndLinkShortsGuard() {
+    console.log('🧪 Test 7: Downstream skipped stages keep weight, linkShorts holds <100%, and initRun clears stale links...');
+    const now = Date.now();
+    const beat = new Date(now).toISOString();
+
+    // Case A: Attempt 1 failed at 6/7 renderScenes; GitHub Actions marked assembleLongForm & uploadYoutube 'skipped'
+    const attempt1Fail = computePipelineProgress({
+        runId: 'r-skip',
+        attempt: 1,
+        videoId: 'v-skip',
+        videoTitle: 'Skip Test',
+        overallStatusRaw: 'failure',
+        expectedScenes: 7,
+        expectedShorts: 3,
+        stageRecords: {
+            populateIdeas: { stageId: 'populateIdeas', runId: 'r-skip', attempt: 1, seq: 1, status: 'success', measurability: 'partial', verifiedPct: 100, completedUnits: 1, totalUnits: 1, currentActivity: 'Done', heartbeatAt: beat, staleAfterMs: 90_000, updatedAt: beat },
+            generateScript: { stageId: 'generateScript', runId: 'r-skip', attempt: 1, seq: 2, status: 'success', measurability: 'opaque', verifiedPct: 100, completedUnits: 1, totalUnits: 1, currentActivity: 'Done', heartbeatAt: beat, staleAfterMs: 90_000, updatedAt: beat },
+            renderScenes: { stageId: 'renderScenes', runId: 'r-skip', attempt: 1, seq: 3, status: 'failure', measurability: 'direct', verifiedPct: 85.71, completedUnits: 6, totalUnits: 7, currentActivity: 'Failed at scene 7', heartbeatAt: beat, staleAfterMs: 90_000, updatedAt: beat },
+            generateVoiceover: { stageId: 'generateVoiceover', runId: 'r-skip', attempt: 1, seq: 4, status: 'success', measurability: 'partial', verifiedPct: 100, completedUnits: 7, totalUnits: 7, currentActivity: 'Done', heartbeatAt: beat, staleAfterMs: 90_000, updatedAt: beat },
+            generateThumbnail: { stageId: 'generateThumbnail', runId: 'r-skip', attempt: 1, seq: 5, status: 'success', measurability: 'partial', verifiedPct: 100, completedUnits: 1, totalUnits: 1, currentActivity: 'Done', heartbeatAt: beat, staleAfterMs: 90_000, updatedAt: beat },
+            assembleLongForm: { stageId: 'assembleLongForm', runId: 'r-skip', attempt: 1, seq: 6, status: 'skipped', measurability: 'partial', verifiedPct: 0, completedUnits: 0, totalUnits: 5, currentActivity: 'Skipped', heartbeatAt: beat, staleAfterMs: 90_000, updatedAt: beat },
+            uploadYoutube: { stageId: 'uploadYoutube', runId: 'r-skip', attempt: 1, seq: 7, status: 'skipped', measurability: 'direct', verifiedPct: 0, completedUnits: 0, totalUnits: 4, currentActivity: 'Skipped', heartbeatAt: beat, staleAfterMs: 90_000, updatedAt: beat },
+            shortsProcessing: { stageId: 'shortsProcessing', runId: 'r-skip', attempt: 1, seq: 8, status: 'success', measurability: 'direct', verifiedPct: 100, completedUnits: 3, totalUnits: 3, currentActivity: 'Done', heartbeatAt: beat, staleAfterMs: 90_000, updatedAt: beat },
+        },
+        nowMs: now,
+    });
+    assert.strictEqual(attempt1Fail.stages.assembleLongForm.status, 'blocked');
+    assert.strictEqual(attempt1Fail.stages.uploadYoutube.status, 'blocked');
+    assert(attempt1Fail.stages.assembleLongForm.weightPct > 8, 'Blocked/skipped assembly must keep non-zero weight');
+    assert(attempt1Fail.stages.uploadYoutube.weightPct > 5, 'Blocked/skipped upload must keep non-zero weight');
+    assert(attempt1Fail.overall.displayPct < 82, `Overall must reflect missing assembly+upload, got ${attempt1Fail.overall.displayPct}`);
+
+    // Case B: Render finished while assemble & upload are still pending/stale-skipped -> never 100%, never drops when assemble starts
+    const renderDoneBeforeAssemble = computePipelineProgress({
+        runId: 'r-skip',
+        attempt: 2,
+        videoId: 'v-skip',
+        videoTitle: 'Skip Test',
+        overallStatusRaw: 'running',
+        expectedScenes: 7,
+        expectedShorts: 3,
+        stageRecords: {
+            populateIdeas: { stageId: 'populateIdeas', runId: 'r-skip', attempt: 2, seq: 1, status: 'success', measurability: 'partial', verifiedPct: 100, completedUnits: 1, totalUnits: 1, currentActivity: 'Done', heartbeatAt: beat, staleAfterMs: 90_000, updatedAt: beat },
+            generateScript: { stageId: 'generateScript', runId: 'r-skip', attempt: 2, seq: 2, status: 'success', measurability: 'opaque', verifiedPct: 100, completedUnits: 1, totalUnits: 1, currentActivity: 'Done', heartbeatAt: beat, staleAfterMs: 90_000, updatedAt: beat },
+            renderScenes: { stageId: 'renderScenes', runId: 'r-skip', attempt: 2, seq: 3, status: 'success', measurability: 'direct', verifiedPct: 100, completedUnits: 7, totalUnits: 7, currentActivity: 'Done', heartbeatAt: beat, staleAfterMs: 90_000, updatedAt: beat },
+            generateVoiceover: { stageId: 'generateVoiceover', runId: 'r-skip', attempt: 2, seq: 4, status: 'success', measurability: 'partial', verifiedPct: 100, completedUnits: 7, totalUnits: 7, currentActivity: 'Done', heartbeatAt: beat, staleAfterMs: 90_000, updatedAt: beat },
+            generateThumbnail: { stageId: 'generateThumbnail', runId: 'r-skip', attempt: 2, seq: 5, status: 'success', measurability: 'partial', verifiedPct: 100, completedUnits: 1, totalUnits: 1, currentActivity: 'Done', heartbeatAt: beat, staleAfterMs: 90_000, updatedAt: beat },
+            assembleLongForm: { stageId: 'assembleLongForm', runId: 'r-skip', attempt: 1, seq: 6, status: 'skipped', measurability: 'partial', verifiedPct: 0, completedUnits: 0, totalUnits: 5, currentActivity: 'Skipped', heartbeatAt: beat, staleAfterMs: 90_000, updatedAt: beat },
+            uploadYoutube: { stageId: 'uploadYoutube', runId: 'r-skip', attempt: 1, seq: 7, status: 'skipped', measurability: 'direct', verifiedPct: 0, completedUnits: 0, totalUnits: 4, currentActivity: 'Skipped', heartbeatAt: beat, staleAfterMs: 90_000, updatedAt: beat },
+            shortsProcessing: { stageId: 'shortsProcessing', runId: 'r-skip', attempt: 2, seq: 8, status: 'success', measurability: 'direct', verifiedPct: 100, completedUnits: 3, totalUnits: 3, currentActivity: 'Done', heartbeatAt: beat, staleAfterMs: 90_000, updatedAt: beat },
+        },
+        nowMs: now,
+    });
+    assert.strictEqual(renderDoneBeforeAssemble.stages.assembleLongForm.status, 'pending');
+    assert.strictEqual(renderDoneBeforeAssemble.stages.uploadYoutube.status, 'pending');
+    assert(renderDoneBeforeAssemble.overall.displayPct < 85, `Overall must not jump to 100% before assembly/upload, got ${renderDoneBeforeAssemble.overall.displayPct}`);
+
+    const assembleStarted = computePipelineProgress({
+        runId: 'r-skip',
+        attempt: 2,
+        videoId: 'v-skip',
+        videoTitle: 'Skip Test',
+        overallStatusRaw: 'running',
+        expectedScenes: 7,
+        expectedShorts: 3,
+        stageRecords: {
+            populateIdeas: { stageId: 'populateIdeas', runId: 'r-skip', attempt: 2, seq: 1, status: 'success', measurability: 'partial', verifiedPct: 100, completedUnits: 1, totalUnits: 1, currentActivity: 'Done', heartbeatAt: beat, staleAfterMs: 90_000, updatedAt: beat },
+            generateScript: { stageId: 'generateScript', runId: 'r-skip', attempt: 2, seq: 2, status: 'success', measurability: 'opaque', verifiedPct: 100, completedUnits: 1, totalUnits: 1, currentActivity: 'Done', heartbeatAt: beat, staleAfterMs: 90_000, updatedAt: beat },
+            renderScenes: { stageId: 'renderScenes', runId: 'r-skip', attempt: 2, seq: 3, status: 'success', measurability: 'direct', verifiedPct: 100, completedUnits: 7, totalUnits: 7, currentActivity: 'Done', heartbeatAt: beat, staleAfterMs: 90_000, updatedAt: beat },
+            generateVoiceover: { stageId: 'generateVoiceover', runId: 'r-skip', attempt: 2, seq: 4, status: 'success', measurability: 'partial', verifiedPct: 100, completedUnits: 7, totalUnits: 7, currentActivity: 'Done', heartbeatAt: beat, staleAfterMs: 90_000, updatedAt: beat },
+            generateThumbnail: { stageId: 'generateThumbnail', runId: 'r-skip', attempt: 2, seq: 5, status: 'success', measurability: 'partial', verifiedPct: 100, completedUnits: 1, totalUnits: 1, currentActivity: 'Done', heartbeatAt: beat, staleAfterMs: 90_000, updatedAt: beat },
+            assembleLongForm: { stageId: 'assembleLongForm', runId: 'r-skip', attempt: 2, seq: 9, status: 'running', measurability: 'partial', verifiedPct: 0, completedUnits: 0, totalUnits: 5, currentActivity: 'Preparing assembly...', heartbeatAt: beat, staleAfterMs: 90_000, updatedAt: beat },
+            uploadYoutube: { stageId: 'uploadYoutube', runId: 'r-skip', attempt: 1, seq: 7, status: 'skipped', measurability: 'direct', verifiedPct: 0, completedUnits: 0, totalUnits: 4, currentActivity: 'Skipped', heartbeatAt: beat, staleAfterMs: 90_000, updatedAt: beat },
+            shortsProcessing: { stageId: 'shortsProcessing', runId: 'r-skip', attempt: 2, seq: 8, status: 'success', measurability: 'direct', verifiedPct: 100, completedUnits: 3, totalUnits: 3, currentActivity: 'Done', heartbeatAt: beat, staleAfterMs: 90_000, updatedAt: beat },
+        },
+        nowMs: now,
+    });
+    assert(assembleStarted.overall.displayPct >= renderDoneBeforeAssemble.overall.displayPct, 'Starting assembly must never drop overall % backward');
+
+    // Case C: linkShorts still running holds overall at <= 99% instead of 100%
+    const linkingRunning = computePipelineProgress({
+        runId: 'r-link',
+        attempt: 1,
+        videoId: 'v-link',
+        videoTitle: 'Link Test',
+        overallStatusRaw: 'running',
+        expectedScenes: 7,
+        expectedShorts: 2,
+        stageRecords: {
+            populateIdeas: { stageId: 'populateIdeas', runId: 'r-link', attempt: 1, seq: 1, status: 'success', measurability: 'partial', verifiedPct: 100, completedUnits: 1, totalUnits: 1, currentActivity: 'Done', heartbeatAt: beat, staleAfterMs: 90_000, updatedAt: beat },
+            generateScript: { stageId: 'generateScript', runId: 'r-link', attempt: 1, seq: 2, status: 'success', measurability: 'opaque', verifiedPct: 100, completedUnits: 1, totalUnits: 1, currentActivity: 'Done', heartbeatAt: beat, staleAfterMs: 90_000, updatedAt: beat },
+            renderScenes: { stageId: 'renderScenes', runId: 'r-link', attempt: 1, seq: 3, status: 'success', measurability: 'direct', verifiedPct: 100, completedUnits: 7, totalUnits: 7, currentActivity: 'Done', heartbeatAt: beat, staleAfterMs: 90_000, updatedAt: beat },
+            generateVoiceover: { stageId: 'generateVoiceover', runId: 'r-link', attempt: 1, seq: 4, status: 'success', measurability: 'partial', verifiedPct: 100, completedUnits: 7, totalUnits: 7, currentActivity: 'Done', heartbeatAt: beat, staleAfterMs: 90_000, updatedAt: beat },
+            generateThumbnail: { stageId: 'generateThumbnail', runId: 'r-link', attempt: 1, seq: 5, status: 'success', measurability: 'partial', verifiedPct: 100, completedUnits: 1, totalUnits: 1, currentActivity: 'Done', heartbeatAt: beat, staleAfterMs: 90_000, updatedAt: beat },
+            assembleLongForm: { stageId: 'assembleLongForm', runId: 'r-link', attempt: 1, seq: 6, status: 'success', measurability: 'partial', verifiedPct: 100, completedUnits: 5, totalUnits: 5, currentActivity: 'Done', heartbeatAt: beat, staleAfterMs: 90_000, updatedAt: beat },
+            uploadYoutube: { stageId: 'uploadYoutube', runId: 'r-link', attempt: 1, seq: 7, status: 'success', measurability: 'direct', verifiedPct: 100, completedUnits: 4, totalUnits: 4, currentActivity: 'Done', heartbeatAt: beat, staleAfterMs: 90_000, updatedAt: beat },
+            shortsProcessing: { stageId: 'shortsProcessing', runId: 'r-link', attempt: 1, seq: 8, status: 'success', measurability: 'direct', verifiedPct: 100, completedUnits: 2, totalUnits: 2, currentActivity: 'Done', heartbeatAt: beat, staleAfterMs: 90_000, updatedAt: beat },
+            linkShorts: { stageId: 'linkShorts', runId: 'r-link', attempt: 1, seq: 9, status: 'running', measurability: 'direct', verifiedPct: 50, completedUnits: 1, totalUnits: 2, currentActivity: 'Linking Short #2...', heartbeatAt: beat, staleAfterMs: 90_000, updatedAt: beat },
+        },
+        nowMs: now,
+    });
+    assert.strictEqual(linkingRunning.overallStatus, 'running');
+    assert(linkingRunning.overall.displayPct < 100, 'Overall must remain < 100% while linkShorts is still running');
+
+    // Case D: initRun wipes stale pipeline:status:metadata videoUrl/youtubeId from prior runs
+    const redis = new InMemoryRedis();
+    await redis.hset('pipeline:status:metadata', {
+        runId: 'old-run',
+        videoId: 'old-vid',
+        videoUrl: 'https://cdn/old-master.mp4',
+        youtubeId: 'old-yt-id',
+        thumbnailUrl: 'https://cdn/old-thumb.jpg',
+    });
+    const newRun = new PipelineProgressTracker({ redis: redis as any, runId: 'new-run', attempt: 1 });
+    await newRun.initRun({ videoId: 'pending...', videoTitle: 'Daily Video Pipeline' });
+    const cleanedMeta = await redis.hgetall('pipeline:status:metadata');
+    assert.strictEqual(cleanedMeta.videoUrl, undefined, 'initRun must clear stale videoUrl');
+    assert.strictEqual(cleanedMeta.youtubeId, undefined, 'initRun must clear stale youtubeId');
+    assert.strictEqual(cleanedMeta.thumbnailUrl, undefined, 'initRun must clear stale thumbnailUrl');
+}
+
 async function main() {
     await testBoundedEstimateAndStaleFreeze();
     await testHistoricalDurationRecalibration();
@@ -334,6 +455,7 @@ async function main() {
     await testDependencyBlockingAndNonBlockingThumbnail();
     await testAtomicGuardsAndCheckpoints();
     await testErrorClassificationAndIndeterminate();
+    await testSkippedDownstreamAndLinkShortsGuard();
     console.log('\n🎉 ALL PIPELINE PROGRESS ENGINE & RELIABILITY TESTS PASSED!');
 }
 

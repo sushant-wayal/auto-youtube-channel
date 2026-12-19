@@ -241,6 +241,11 @@ async function processSingleShort(videoId: string, shortIndex: number, scriptDat
                         renderPct = (scenesDone / Math.max(1, totalScenes)) * 100;
                         currentActivity = `Rendered ${scenesDone}/${totalScenes} scenes`;
                         await flushShort({ force: true });
+                    } else if (ev.type === 'render_prep') {
+                        const sub = isAiRender ? 0.30 : 0.05;
+                        renderPct = ((scenesDone + sub) / Math.max(1, totalScenes)) * 100;
+                        currentActivity = `Scene ${ev.sceneIndex + 1}/${totalScenes}: launching renderer...`;
+                        await flushShort({ force: true });
                     } else if (ev.type === 'frames' && ev.totalFrames) {
                         const sub = ev.frame! / ev.totalFrames;
                         renderPct = ((scenesDone + sub * 0.7) / Math.max(1, totalScenes)) * 100;

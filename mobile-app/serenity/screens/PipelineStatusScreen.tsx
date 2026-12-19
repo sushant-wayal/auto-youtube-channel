@@ -665,6 +665,8 @@ export default function PipelineStatusScreen() {
 
     // Re-run is only available when the pipeline has failed and is not fully completed
     const isPipelineFailed = (activeData.overallStatus === 'failure' || failedJobsCount > 0 || progress?.overallStatus === 'partial_failure') && completedJobsCount < totalStagesCount;
+    const isAssembleComplete = (progress?.stages?.assembleLongForm?.status ?? activeData.jobs?.assembleLongForm) === 'success';
+    const isUploadComplete = (progress?.stages?.uploadYoutube?.status ?? activeData.jobs?.uploadYoutube) === 'success';
 
     const isLongFormPublished = (): boolean => {
         if (!activeData.youtubeId) return false;
@@ -819,7 +821,7 @@ export default function PipelineStatusScreen() {
                         ) : null}
                     </View>
 
-                    {(isPipelineFailed || activeData.videoUrl) ? (
+                    {(isPipelineFailed || (isAssembleComplete && activeData.videoUrl)) ? (
                         <View style={styles.heroActionsRow}>
                             {isPipelineFailed ? (
                                 <TouchableOpacity
@@ -839,7 +841,7 @@ export default function PipelineStatusScreen() {
                                 </TouchableOpacity>
                             ) : null}
 
-                            {activeData.videoUrl ? (
+                            {isAssembleComplete && activeData.videoUrl ? (
                                 <TouchableOpacity
                                     style={styles.heroPrimaryBtn}
                                     onPress={() => {
@@ -1401,7 +1403,7 @@ export default function PipelineStatusScreen() {
                                 />
 
                                 {expandedSteps[5] ? (
-                                    activeData.videoUrl ? (
+                                    isAssembleComplete && activeData.videoUrl ? (
                                         <View style={styles.videoPlayerFrame}>
                                             <VideoView
                                                 player={assembledVideoPlayer}
@@ -1771,7 +1773,7 @@ export default function PipelineStatusScreen() {
                                 />
 
                                 {expandedSteps[7] ? (
-                                    activeData.youtubeId ? (
+                                    isUploadComplete && activeData.youtubeId ? (
                                         <View style={styles.stepInnerBox}>
                                             <View style={styles.innerBoxMetaRow}>
                                                 <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>

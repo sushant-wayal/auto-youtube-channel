@@ -15,6 +15,7 @@ export interface SceneRenderProgressEvent {
     | 'scene_start'
     | 'ticket_wait'
     | 'ai_html'
+    | 'render_prep'
     | 'frames'
     | 'encode'
     | 'upload'
@@ -26,6 +27,7 @@ export interface SceneRenderProgressEvent {
   frame?: number;
   totalFrames?: number;
   encodeRatio?: number;
+  uploadRatio?: number;
   url?: string;
   timing?: number;
   animationStopTime?: number;
@@ -156,6 +158,13 @@ export class ClipsRenderService {
             animationStopTime = rendered.animationStopTime;
           }
 
+          await this.onProgress?.({
+            type: 'render_prep',
+            sceneIndex: i,
+            totalScenes: this.scenes.length,
+            sceneId: scene.id,
+          });
+
           const outPath = path.join(
             outputDir,
             `scene_${String(i).padStart(3, "0")}.mp4`
@@ -197,12 +206,23 @@ export class ClipsRenderService {
             sceneIndex: i,
             totalScenes: this.scenes.length,
             sceneId: scene.id,
+            uploadRatio: 0,
           });
 
           const result = await this.cloudinaryService.uploadVideo(
             outPath,
             "scenes",
-            `${this.jobId}_scene_${scene.id}`
+            `${this.jobId}_scene_${scene.id}`,
+            (uploadedBytes, totalBytes) => {
+              const uploadRatio = totalBytes > 0 ? Math.min(1, uploadedBytes / totalBytes) : 0;
+              void this.onProgress?.({
+                type: 'upload',
+                sceneIndex: i,
+                totalScenes: this.scenes.length,
+                sceneId: scene.id,
+                uploadRatio,
+              });
+            }
           );
 
           fs.unlinkSync(outPath);

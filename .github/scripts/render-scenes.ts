@@ -108,10 +108,11 @@ async function renderVideoScenes(videoId: string, scriptData: string) {
                 status: 'running',
                 measurability: 'direct',
                 verifiedPct: basePct,
+                // Bound initial prep estimate to first 5% of the scene so later phases stay strictly monotonic
                 activeUnitBasePct: basePct,
-                activeUnitSpanPct: perSceneShare,
+                activeUnitSpanPct: perSceneShare * 0.05,
                 phaseStartedAt: new Date().toISOString(),
-                expectedPhaseDurationMs: expectedSceneMs,
+                expectedPhaseDurationMs: Math.min(10_000, expectedSceneMs),
                 completedUnits: completedCount,
                 totalUnits: total,
                 currentPhase: 'scene_start',
@@ -130,6 +131,10 @@ async function renderVideoScenes(videoId: string, scriptData: string) {
                 status: 'running',
                 measurability: 'partial',
                 verifiedPct: basePct,
+                activeUnitBasePct: basePct,
+                activeUnitSpanPct: perSceneShare * 0.05,
+                phaseStartedAt: new Date().toISOString(),
+                expectedPhaseDurationMs: 15_000,
                 completedUnits: completedCount,
                 totalUnits: total,
                 currentPhase: 'ticket_wait',
@@ -143,13 +148,16 @@ async function renderVideoScenes(videoId: string, scriptData: string) {
 
         if (ev.type === 'ai_html') {
             unit.phase = 'ai_html';
+            unit.verifiedPct = 5;
             currentActivity = `Scene ${idx + 1}/${total}: generating AI motion graphics...`;
+            const aiBasePct = basePct + perSceneShare * 0.05;
             await tracker.updateStage('renderScenes', {
                 status: 'running',
                 measurability: 'partial',
-                verifiedPct: basePct,
-                activeUnitBasePct: basePct,
-                activeUnitSpanPct: perSceneShare * 0.3,
+                verifiedPct: aiBasePct,
+                // Max estimate stays <= 28% (5% + 0.92 * 25%) so transition to frames at 30% never drops backward
+                activeUnitBasePct: aiBasePct,
+                activeUnitSpanPct: perSceneShare * 0.25,
                 phaseStartedAt: new Date().toISOString(),
                 expectedPhaseDurationMs: expectedAiHtmlMs,
                 completedUnits: completedCount,
@@ -163,10 +171,30 @@ async function renderVideoScenes(videoId: string, scriptData: string) {
             return;
         }
 
+        if (ev.type === 'render_prep') {
+            const prepUnitPct = renderMethod === 'ai' ? 30 : 5;
+            unit.phase = 'render_prep';
+            unit.verifiedPct = prepUnitPct;
+            currentActivity = `Scene ${idx + 1}/${total}: launching frame renderer...`;
+            await tracker.updateStage('renderScenes', {
+                status: 'running',
+                measurability: 'direct',
+                verifiedPct: basePct + (prepUnitPct / 100) * perSceneShare,
+                completedUnits: completedCount,
+                totalUnits: total,
+                currentPhase: 'render_prep',
+                currentActivity,
+                provider: renderMethod,
+                restoredFromCheckpointCount: restoredCount,
+                units: [...units],
+            }, { force: true });
+            return;
+        }
+
         if (ev.type === 'frames' && ev.totalFrames) {
             const frameRatio = ev.frame! / ev.totalFrames;
-            const subOffset = renderMethod === 'ai' ? 0.30 : 0;
-            const frameWeight = renderMethod === 'ai' ? 0.45 : 0.70;
+            const subOffset = renderMethod === 'ai' ? 0.30 : 0.05;
+            const frameWeight = renderMethod === 'ai' ? 0.45 : 0.65;
             const unitPct = Math.round((subOffset + frameRatio * frameWeight) * 100);
             unit.phase = 'frames';
             unit.verifiedPct = unitPct;
@@ -209,13 +237,17 @@ async function renderVideoScenes(videoId: string, scriptData: string) {
         }
 
         if (ev.type === 'upload') {
+            const ratio = Math.max(0, Math.min(1, ev.uploadRatio ?? 0));
+            const unitPct = Math.round(90 + ratio * 10);
             unit.phase = 'upload';
-            unit.verifiedPct = 90;
-            currentActivity = `Scene ${idx + 1}/${total}: uploading clip to Cloudinary...`;
+            unit.verifiedPct = unitPct;
+            currentActivity = ratio > 0
+                ? `Scene ${idx + 1}/${total}: uploading clip (${Math.round(ratio * 100)}%)...`
+                : `Scene ${idx + 1}/${total}: uploading clip to Cloudinary...`;
             await tracker.updateStage('renderScenes', {
                 status: 'running',
                 measurability: 'direct',
-                verifiedPct: basePct + 0.90 * perSceneShare,
+                verifiedPct: basePct + (unitPct / 100) * perSceneShare,
                 completedUnits: completedCount,
                 totalUnits: total,
                 currentPhase: 'upload',
@@ -223,7 +255,7 @@ async function renderVideoScenes(videoId: string, scriptData: string) {
                 provider: renderMethod,
                 restoredFromCheckpointCount: restoredCount,
                 units: [...units],
-            }, { force: true });
+            }, ratio === 0 || ratio >= 1 ? { force: true } : { throttleKey: `renderScenes:upload:${idx}`, minIntervalMs: 1200 });
             return;
         }
 

@@ -284,6 +284,16 @@ export class PipelineProgressTracker {
         multi.expire(runMetaKey(this.runId), PIPELINE_TTL_SECONDS);
 
         // Legacy projection for external readers (cleanup-cloudinary, Jarvis)
+        // Clear old metadata keys first so previous runs' videoUrl/youtubeId/thumbnailUrl never leak into the new run
+        multi.del(
+            'pipeline:status:metadata',
+            'pipeline:thumbnail:ab_test',
+            'pipeline:status:jobs',
+            'pipeline:status:sceneUrls',
+            'pipeline:status:voiceoverUrls',
+            'pipeline:status:ideasAdded',
+            'pipeline:status:thumbnail_variations'
+        );
         multi.set('pipeline:status:overall', 'running', 'EX', PIPELINE_TTL_SECONDS);
         multi.hset('pipeline:status:metadata', {
             videoId: fields.videoId,
@@ -293,13 +303,6 @@ export class PipelineProgressTracker {
             attempt: String(this.attempt),
         });
         multi.expire('pipeline:status:metadata', PIPELINE_TTL_SECONDS);
-        multi.del(
-            'pipeline:status:jobs',
-            'pipeline:status:sceneUrls',
-            'pipeline:status:voiceoverUrls',
-            'pipeline:status:ideasAdded',
-            'pipeline:status:thumbnail_variations'
-        );
         await multi.exec();
     }
 
