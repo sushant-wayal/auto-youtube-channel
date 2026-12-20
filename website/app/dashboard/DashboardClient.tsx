@@ -753,7 +753,7 @@ function PipelineSection() {
     useEffect(() => {
         let timerId: ReturnType<typeof setTimeout> | null = null;
         let cancelled = false;
-        const pollMs = hasActiveRun ? 3000 : 10000;
+        const pollMs = hasActiveRun ? 10000 : 120000;
 
         const scheduleNext = () => {
             if (cancelled || document.hidden) return;

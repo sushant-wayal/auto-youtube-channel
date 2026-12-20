@@ -33,7 +33,7 @@ export interface AggregatePipelineInput {
     nowMs?: number;
 }
 
-const DEFAULT_STALE_MS = 90_000;
+const DEFAULT_STALE_MS = 180_000;
 
 /**
  * Prefix-locked workload weights across the 8 visible stages.

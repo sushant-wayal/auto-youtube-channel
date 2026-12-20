@@ -18,10 +18,25 @@ const EXPO_PUSH_API = 'https://exp.host/--/api/v2/push/send';
 
 const WEBHOOK_SECRET = process.env.PIPELINE_WEBHOOK_SECRET;
 
+let sharedRedis: Redis | null = null;
+let sharedRedisUrl: string | null = null;
+
+const RUNNING_CACHE_TTL_MS = 5_000;
+const IDLE_CACHE_TTL_MS = 30_000;
+// shortcut: per-instance cache (not shared across cold/parallel serverless instances); move to CDN/edge cache if multi-viewer traffic grows
+const statusResponseCache = new Map<string, { body: unknown; expiresAt: number }>();
+
 function getRedisClient() {
     const redisUrl = process.env.REDIS_URL;
     if (!redisUrl) throw new Error('REDIS_URL not configured');
-    return new Redis(redisUrl);
+    if (!sharedRedis || sharedRedisUrl !== redisUrl || sharedRedis.status === 'end') {
+        sharedRedis = new Redis(redisUrl, { maxRetriesPerRequest: 2 });
+        sharedRedis.on?.('error', (err) => {
+            console.error('[pipeline-status] Redis error:', err?.message || err);
+        });
+        sharedRedisUrl = redisUrl;
+    }
+    return sharedRedis;
 }
 
 async function sendPushNotification(
@@ -329,12 +344,11 @@ export async function POST(req: NextRequest) {
             }
         }
 
+        statusResponseCache.clear();
         return NextResponse.json({ ok: true });
     } catch (err: any) {
         console.error('[pipeline-status] Error:', err);
         return NextResponse.json({ ok: false, error: err.message }, { status: 500 });
-    } finally {
-        await redis?.quit();
     }
 }
 
@@ -342,10 +356,7 @@ const NO_STORE_HEADERS = { 'Cache-Control': 'no-store' };
 
 // GET /api/pipeline-status  — polled by the dashboard and mobile app (optional ?runId=...)
 export async function GET(req?: NextRequest) {
-    let redis: Redis | null = null;
     try {
-        redis = getRedisClient();
-
         let requestedRunId: string | null = null;
         if (req?.url) {
             try {
@@ -354,6 +365,14 @@ export async function GET(req?: NextRequest) {
                 requestedRunId = null;
             }
         }
+
+        const cacheKey = requestedRunId || '__active__';
+        const cached = statusResponseCache.get(cacheKey);
+        if (cached && cached.expiresAt > Date.now()) {
+            return NextResponse.json(cached.body, { headers: NO_STORE_HEADERS });
+        }
+
+        const redis = getRedisClient();
 
         const [overall, activeRunId] = await Promise.all([
             redis.get('pipeline:status:overall'),
@@ -367,7 +386,9 @@ export async function GET(req?: NextRequest) {
         if (!overall && !hasRunMeta) {
             const raw = await redis.get(PIPELINE_STATUS_KEY);
             if (!raw) {
-                return NextResponse.json({ ok: true, status: null }, { headers: NO_STORE_HEADERS });
+                const body = { ok: true, status: null };
+                statusResponseCache.set(cacheKey, { body, expiresAt: Date.now() + IDLE_CACHE_TTL_MS });
+                return NextResponse.json(body, { headers: NO_STORE_HEADERS });
             }
             const parsed = JSON.parse(raw);
             if (parsed && Array.isArray(parsed.shorts) && Array.isArray(parsed.shortCaptions)) {
@@ -376,7 +397,10 @@ export async function GET(req?: NextRequest) {
                     caption: s.caption || parsed.shortCaptions[s.shortIndex ?? idx] || '',
                 }));
             }
-            return NextResponse.json({ ok: true, status: parsed }, { headers: NO_STORE_HEADERS });
+            const body = { ok: true, status: parsed };
+            const ttl = parsed?.overallStatus === 'running' ? RUNNING_CACHE_TTL_MS : IDLE_CACHE_TTL_MS;
+            statusResponseCache.set(cacheKey, { body, expiresAt: Date.now() + ttl });
+            return NextResponse.json(body, { headers: NO_STORE_HEADERS });
         }
 
         const [
@@ -653,11 +677,12 @@ export async function GET(req?: NextRequest) {
             progress,
         };
 
-        return NextResponse.json({ ok: true, status }, { headers: NO_STORE_HEADERS });
+        const body = { ok: true, status };
+        const ttl = computedOverall === 'running' ? RUNNING_CACHE_TTL_MS : IDLE_CACHE_TTL_MS;
+        statusResponseCache.set(cacheKey, { body, expiresAt: Date.now() + ttl });
+        return NextResponse.json(body, { headers: NO_STORE_HEADERS });
     } catch (err: any) {
         console.error('[pipeline-status] Error:', err);
         return NextResponse.json({ ok: false, error: err.message }, { status: 500, headers: NO_STORE_HEADERS });
-    } finally {
-        await redis?.quit();
     }
 }

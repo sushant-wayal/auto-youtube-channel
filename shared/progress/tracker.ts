@@ -14,7 +14,7 @@ import {
 
 export const PIPELINE_TTL_SECONDS = 60 * 60 * 24 * 7; // 7 days
 export const METRICS_TTL_SECONDS = 60 * 60 * 24 * 30; // 30 days
-export const DEFAULT_HEARTBEAT_INTERVAL_MS = 15_000;
+export const DEFAULT_HEARTBEAT_INTERVAL_MS = 60_000;
 
 export function runMetaKey(runId: string): string {
     return `pipeline:run:${runId}:meta`;
@@ -363,7 +363,7 @@ export class PipelineProgressTracker {
             units: input.units,
             substeps: input.substeps,
             heartbeatAt: nowIso,
-            staleAfterMs: input.staleAfterMs ?? 90_000,
+            staleAfterMs: input.staleAfterMs ?? 180_000,
             startedAt: input.startedAt ?? (input.status === 'running' ? nowIso : undefined),
             completedAt: input.completedAt ?? (['success', 'failure', 'skipped', 'cancelled'].includes(input.status) ? nowIso : undefined),
             updatedAt: nowIso,
@@ -479,7 +479,7 @@ export class PipelineProgressTracker {
             fallbackUsed: input.fallbackUsed,
             substeps: input.substeps,
             heartbeatAt: nowIso,
-            staleAfterMs: input.staleAfterMs ?? 90_000,
+            staleAfterMs: input.staleAfterMs ?? 180_000,
             startedAt: input.startedAt ?? (input.status === 'running' ? nowIso : undefined),
             completedAt: input.completedAt ?? (['success', 'failure', 'skipped', 'cancelled'].includes(input.status) ? nowIso : undefined),
             updatedAt: nowIso,

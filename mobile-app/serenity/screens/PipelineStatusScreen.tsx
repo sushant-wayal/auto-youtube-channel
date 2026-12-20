@@ -367,14 +367,14 @@ export default function PipelineStatusScreen() {
         }
     };
 
-    const fetchPipeline = useCallback(async (isSilent = false) => {
+    const fetchPipeline = useCallback(async (isSilent = false, includeSchedule = !isSilent) => {
         if (isSilent && inFlightRef.current) return;
         inFlightRef.current = true;
         if (!isSilent) setLoading(true);
         try {
             const [res, schedRes] = await Promise.allSettled([
                 pipelineApi.getPipelineStatus(),
-                scheduleTimesApi.getScheduleTimes(),
+                includeSchedule ? scheduleTimesApi.getScheduleTimes() : Promise.resolve(null),
             ]);
 
             if (res.status === 'fulfilled' && res.value.ok) {
@@ -385,7 +385,7 @@ export default function PipelineStatusScreen() {
                 setIsReconnecting(true);
             }
 
-            if (schedRes.status === 'fulfilled' && schedRes.value.ok && schedRes.value.longFormTime) {
+            if (schedRes.status === 'fulfilled' && schedRes.value?.ok && schedRes.value.longFormTime) {
                 setLongFormScheduleTime(schedRes.value.longFormTime);
             }
         } catch (err: any) {
@@ -412,7 +412,7 @@ export default function PipelineStatusScreen() {
     useEffect(() => {
         let timerId: ReturnType<typeof setTimeout> | null = null;
         let cancelled = false;
-        const pollMs = isRunActiveForPolling ? 3000 : 15000;
+        const pollMs = isRunActiveForPolling ? 10000 : 120000;
 
         const scheduleNext = () => {
             if (cancelled || appStateRef.current !== 'active') return;
@@ -444,7 +444,7 @@ export default function PipelineStatusScreen() {
 
     const onRefresh = useCallback(() => {
         setRefreshing(true);
-        fetchPipeline(true);
+        fetchPipeline(true, true);
     }, [fetchPipeline]);
 
     const handleRerun = async () => {
