@@ -491,15 +491,15 @@ export default function PipelineStatusScreen() {
         }
     };
 
-    const assembledVideoPlayer = useVideoPlayer(status?.videoUrl || '', player => {
-        player.loop = true;
+    const assembledVideoPlayer = useVideoPlayer(expandedSteps[5] ? (status?.videoUrl || '') : '', player => {
+        player.loop = false;
     });
 
-    const reviewModalVideoPlayer = useVideoPlayer(status?.videoUrl || '', player => {
-        player.loop = true;
+    const reviewModalVideoPlayer = useVideoPlayer(showMasterModal ? (status?.videoUrl || '') : '', player => {
+        player.loop = false;
     });
 
-    const activeSceneUrl = (status?.sceneUrls && status.sceneUrls[selectedRenderScene]) || '';
+    const activeSceneUrl = expandedSteps[3] ? ((status?.sceneUrls && status.sceneUrls[selectedRenderScene]) || '') : '';
     const sceneVideoPlayer = useVideoPlayer(activeSceneUrl, player => {
         player.loop = true;
     });
@@ -537,12 +537,14 @@ export default function PipelineStatusScreen() {
     }, [sceneVideoPlayer, voAudioPlayer, assembledVideoPlayer]);
 
     useEffect(() => {
-        if (!showMasterModal) {
-            try {
+        try {
+            if (showMasterModal && status?.videoUrl) {
+                reviewModalVideoPlayer.play();
+            } else {
                 reviewModalVideoPlayer.pause();
-            } catch {}
-        }
-    }, [showMasterModal, reviewModalVideoPlayer]);
+            }
+        } catch {}
+    }, [showMasterModal, status?.videoUrl, reviewModalVideoPlayer]);
 
     useEffect(() => {
         return () => {
@@ -844,12 +846,7 @@ export default function PipelineStatusScreen() {
                             {isAssembleComplete && activeData.videoUrl ? (
                                 <TouchableOpacity
                                     style={styles.heroPrimaryBtn}
-                                    onPress={() => {
-                                        setShowMasterModal(true);
-                                        try {
-                                            reviewModalVideoPlayer.play();
-                                        } catch {}
-                                    }}
+                                    onPress={() => setShowMasterModal(true)}
                                     activeOpacity={0.8}
                                 >
                                     <Ionicons name="play-circle" size={17} color={colors.primaryForeground} />

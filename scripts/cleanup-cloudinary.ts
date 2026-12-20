@@ -34,8 +34,13 @@ async function resolveActiveVideoId(): Promise<string> {
 
   // Try to read active videoId from Redis
   if (process.env.REDIS_URL) {
+    const redis = new Redis(process.env.REDIS_URL, {
+      connectTimeout: 3000,
+      maxRetriesPerRequest: 1,
+      retryStrategy: () => null,
+    });
+    redis.on('error', () => {});
     try {
-      const redis = new Redis(process.env.REDIS_URL, { connectTimeout: 3000, maxRetriesPerRequest: 1 });
       const savedId = await redis.hget('pipeline:status:metadata', 'videoId');
       await redis.quit();
       if (savedId && savedId !== 'generating...') {
@@ -43,7 +48,8 @@ async function resolveActiveVideoId(): Promise<string> {
         return savedId;
       }
     } catch {
-      // Redis not reachable, non-fatal
+      redis.disconnect();
+      // Redis not reachable or over quota, non-fatal
     }
   }
 
