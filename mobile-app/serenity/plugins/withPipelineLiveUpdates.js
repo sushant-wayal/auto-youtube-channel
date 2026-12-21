@@ -109,7 +109,7 @@ function withLiveUpdateKotlinSources(config) {
         'android',
         async (cfg) => {
             const projectRoot = cfg.modRequest.projectRoot;
-            const srcDir = path.join(projectRoot, 'plugins', 'live-updates', 'android');
+            const srcDir = path.join(projectRoot, 'plugins', 'live-updates', 'kotlin');
             const pkg = cfg.android?.package || 'com.dashboard.app';
             const destDir = path.join(
                 cfg.modRequest.platformProjectRoot,
