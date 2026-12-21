@@ -20,6 +20,8 @@ type NativeLiveNotificationModule = {
         stageId: string;
         stageLabel: string;
         activity: string;
+        completedUnits?: number;
+        totalUnits?: number;
         force?: boolean;
     }): Promise<boolean>;
     reconcileActiveRunIds(runIds: string[]): Promise<number>;
@@ -45,7 +47,13 @@ const STAGE_ORDER: VisibleStageId[] = [
     'shortsProcessing',
 ];
 
-function resolveCurrentStage(status: PipelineStatus): { stageId: string; stageLabel: string; activity: string } {
+function resolveCurrentStage(status: PipelineStatus): {
+    stageId: string;
+    stageLabel: string;
+    activity: string;
+    completedUnits?: number;
+    totalUnits?: number;
+} {
     const overall = status.progress?.overallStatus ?? status.overallStatus;
     if (overall === 'success') {
         return { stageId: 'completed', stageLabel: 'Completed', activity: 'Video pipeline completed' };
@@ -69,6 +77,7 @@ function resolveCurrentStage(status: PipelineStatus): { stageId: string; stageLa
             stageId: active.stageId,
             stageLabel: active.label,
             activity: active.currentActivity || `Running ${active.label}...`,
+            ...(active.totalUnits > 1 ? { completedUnits: active.completedUnits, totalUnits: active.totalUnits } : {}),
         };
     }
 
@@ -105,7 +114,7 @@ export async function syncPipelineNotification(
             0,
             Math.min(100, Math.round(status.progress?.overall?.displayPct ?? (overallStatus === 'success' ? 100 : 0)))
         );
-        const { stageId, stageLabel, activity } = resolveCurrentStage(status);
+        const { stageId, stageLabel, activity, completedUnits, totalUnits } = resolveCurrentStage(status);
         const updatedAtIso = status.progress?.overall?.lastUpdatedAt ?? status.ranAt;
         const seqTs = updatedAtIso ? Date.parse(updatedAtIso) || Date.now() : Date.now();
 
@@ -120,6 +129,8 @@ export async function syncPipelineNotification(
             stageId,
             stageLabel,
             activity,
+            completedUnits,
+            totalUnits,
             force: Boolean(options?.force),
         });
 

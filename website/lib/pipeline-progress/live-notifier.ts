@@ -30,6 +30,8 @@ export interface LiveNotificationPayload {
     stageId: string;
     stageLabel: string;
     activity: string;
+    completedUnits?: number;
+    totalUnits?: number;
 }
 
 export interface LiveNotificationState {
@@ -99,6 +101,8 @@ export function buildLiveNotificationPayload(
     let stageId = '';
     let stageLabel = 'Starting pipeline';
     let activity = 'Preparing pipeline run';
+    let completedUnits: number | undefined;
+    let totalUnits: number | undefined;
 
     if (status === 'success') {
         stageId = 'completed';
@@ -124,6 +128,10 @@ export function buildLiveNotificationPayload(
             stageId = activeVisible.stageId;
             stageLabel = activeVisible.label;
             activity = activeVisible.currentActivity || `Running ${activeVisible.label}...`;
+            if (activeVisible.totalUnits > 1) {
+                completedUnits = activeVisible.completedUnits;
+                totalUnits = activeVisible.totalUnits;
+            }
         } else if (linkShorts && (linkShorts.status === 'running' || linkShorts.status === 'retrying')) {
             stageId = 'linkShorts';
             stageLabel = STAGE_LABELS.linkShorts;
@@ -153,6 +161,7 @@ export function buildLiveNotificationPayload(
         stageId,
         stageLabel: stageLabel.slice(0, 60),
         activity: activity.slice(0, 120),
+        ...(typeof totalUnits === 'number' && totalUnits > 1 ? { completedUnits: completedUnits ?? 0, totalUnits } : {}),
     };
 }
 

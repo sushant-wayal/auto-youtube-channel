@@ -89,6 +89,8 @@ async function run() {
     assert.strictEqual(payload.stageLabel, 'Render Scenes');
     assert.strictEqual(payload.pct, Math.round(summary.overall.displayPct));
     assert.strictEqual(payload.videoTitle, 'Why AI Agents Are Changing Everything');
+    assert.strictEqual(payload.completedUnits, 2);
+    assert.strictEqual(payload.totalUnits, 4);
 
     // 2. Throttle & stale-guard rules
     assert.strictEqual(shouldSendLiveUpdate(null, payload, now).send, true, 'initial send');

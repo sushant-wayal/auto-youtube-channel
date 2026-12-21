@@ -35,7 +35,9 @@ class PipelineLiveNotificationModule(
                 pct = if (payload.hasKey("pct") && !payload.isNull("pct")) payload.getDouble("pct").toInt() else 0,
                 stageId = payload.getString("stageId") ?: "",
                 stageLabel = payload.getString("stageLabel") ?: "Processing",
-                activity = payload.getString("activity") ?: ""
+                activity = payload.getString("activity") ?: "",
+                completedUnits = if (payload.hasKey("completedUnits") && !payload.isNull("completedUnits")) payload.getInt("completedUnits") else 0,
+                totalUnits = if (payload.hasKey("totalUnits") && !payload.isNull("totalUnits")) payload.getInt("totalUnits") else 0
             )
 
             val force = payload.hasKey("force") && !payload.isNull("force") && payload.getBoolean("force")

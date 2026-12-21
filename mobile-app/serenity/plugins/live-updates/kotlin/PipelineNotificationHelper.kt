@@ -25,7 +25,9 @@ data class LivePipelineUpdate(
     val pct: Int,
     val stageId: String,
     val stageLabel: String,
-    val activity: String
+    val activity: String,
+    val completedUnits: Int = 0,
+    val totalUnits: Int = 0
 )
 
 object PipelineNotificationHelper {
@@ -38,6 +40,7 @@ object PipelineNotificationHelper {
     private const val KEY_TRACKED_RUN_IDS = "tracked_run_ids"
     private const val DEEP_LINK_SCHEME = "exp+dashboard-app"
     private const val SANDSTONE_HEX = "#C8B29B"
+    private const val CHIP_BRONZE_HEX = "#5C4632"
 
     private val TERMINAL_STATUSES = setOf("success", "failure", "partial_failure", "cancelled")
 
@@ -107,7 +110,9 @@ object PipelineNotificationHelper {
             pct = pct,
             stageId = json.optString("stageId", ""),
             stageLabel = json.optString("stageLabel", "Processing").ifBlank { "Processing" },
-            activity = json.optString("activity", "")
+            activity = json.optString("activity", ""),
+            completedUnits = json.optInt("completedUnits", 0).coerceAtLeast(0),
+            totalUnits = json.optInt("totalUnits", 0).coerceAtLeast(0)
         )
     }
 
@@ -130,7 +135,7 @@ object PipelineNotificationHelper {
                 return false
             }
 
-            val nextHash = "${update.status}|${update.pct}|${update.stageLabel}|${update.videoTitle}"
+            val nextHash = "${update.status}|${update.pct}|${update.stageLabel}|${update.videoTitle}|${update.completedUnits}/${update.totalUnits}"
             if (!force && update.attempt == prevAttempt && prevHash == nextHash && !isTerminalStatus(update.status)) {
                 return false
             }
@@ -196,6 +201,7 @@ object PipelineNotificationHelper {
 
         val builder = NotificationCompat.Builder(context, CHANNEL_ID)
             .setSmallIcon(R.drawable.notification_icon)
+            .setColor(Color.parseColor(CHIP_BRONZE_HEX))
             .setContentTitle("$safePct% · $safeTitle")
             .setContentText("Current stage: $safeStage")
             .setSubText("Serenity")
@@ -207,6 +213,13 @@ object PipelineNotificationHelper {
             .setContentIntent(pendingIntent)
 
         if (Build.VERSION.SDK_INT >= 36) {
+            // Keep short critical text <= 8 chars so SystemUI never clips the status bar pill
+            val chipText = if (update.totalUnits > 1 && update.completedUnits in 0..update.totalUnits) {
+                val candidate = "$safePct%·${update.completedUnits}/${update.totalUnits}"
+                if (candidate.length <= 8) candidate else "$safePct%"
+            } else {
+                "$safePct%"
+            }
             // Android 16+ Live Update: ProgressStyle + requestPromotedOngoing (no custom RemoteViews, no setColorized)
             val progressStyle = NotificationCompat.ProgressStyle()
                 .setProgress(safePct)
@@ -218,7 +231,7 @@ object PipelineNotificationHelper {
                 )
             builder
                 .setStyle(progressStyle)
-                .setShortCriticalText("$safePct%")
+                .setShortCriticalText(chipText)
                 .setRequestPromotedOngoing(true)
         } else {
             // Android < 36 compatibility ongoing progress bar
@@ -312,7 +325,7 @@ object PipelineNotificationHelper {
             put("attempt", update.attempt)
             put("seqTs", update.seqTs)
             put("terminal", terminal)
-            put("hash", "${update.status}|${update.pct}|${update.stageLabel}|${update.videoTitle}")
+            put("hash", "${update.status}|${update.pct}|${update.stageLabel}|${update.videoTitle}|${update.completedUnits}/${update.totalUnits}")
         }
         prefs.edit().putString("run:${update.runId}", json.toString()).apply()
     }
