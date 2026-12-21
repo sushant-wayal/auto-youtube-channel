@@ -1,5 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server';
 import Redis from 'ioredis';
+import { sendLivePipelineUpdate } from '@/lib/pipeline-progress/live-notifier';
 
 export const dynamic = 'force-dynamic';
 
@@ -226,6 +227,13 @@ export async function POST(req: NextRequest) {
                         await redis.expire(shortsKey, 60 * 60 * 24 * 7);
                     }
                 }
+            }
+
+            // Re-emit live progress notification immediately for the new retry attempt
+            try {
+                await sendLivePipelineUpdate(redis, runIdStr, { force: true });
+            } catch (liveErr: any) {
+                console.error('[rerun-failed-jobs] Live update error:', liveErr?.message || liveErr);
             }
         }
 

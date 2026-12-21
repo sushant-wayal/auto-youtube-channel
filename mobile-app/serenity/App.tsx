@@ -4,7 +4,7 @@ import { createMaterialTopTabNavigator } from '@react-navigation/material-top-ta
 import { StatusBar } from 'expo-status-bar';
 import Constants, { ExecutionEnvironment } from 'expo-constants';
 import { SafeAreaProvider, SafeAreaView } from 'react-native-safe-area-context';
-import { Text, View, Animated, Dimensions, TouchableOpacity, Platform, StyleSheet, Modal, AppState } from 'react-native';
+import { Text, View, Animated, Dimensions, TouchableOpacity, Platform, StyleSheet, Modal, AppState, Linking } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
 import { LinearGradient } from 'expo-linear-gradient';
 import IdeasScreen from './screens/IdeasScreen';
@@ -15,6 +15,7 @@ import SeriesScreen from './screens/SeriesScreen';
 import CommentsScreen from './screens/CommentsScreen';
 import { borderRadius, colors, gradients, motion, shadows, spacing, typography } from './theme';
 import { pipelineApi } from './services/api';
+import { syncPipelineNotification } from './services/livePipelineNotification';
 
 // Hardcoded - avoids any Constants resolution issues in standalone builds
 const EXPO_PROJECT_ID = '294f6e06-d643-47b7-92a6-8701a374abf0';
@@ -100,7 +101,7 @@ export default function App() {
     } | null>(null);
     const inAppAnim = React.useRef(new Animated.Value(-140)).current;
 
-    const pendingRouteRef = React.useRef<{ name: string; index: number; timestamp: number } | null>(null);
+    const pendingRouteRef = React.useRef<{ name: string; index: number; timestamp: number; params?: Record<string, any> } | null>(null);
     const targetTabRef = React.useRef<number | null>(null);
     const lastHandledNotifIdRef = React.useRef<string>('');
     const lastHandledTimeRef = React.useRef<number>(0);
@@ -125,7 +126,7 @@ export default function App() {
         return { routeName: 'Pipeline', tabIndex: 3 };
     }, []);
 
-    const jumpToTab = React.useCallback((routeName: string, tabIndex: number) => {
+    const jumpToTab = React.useCallback((routeName: string, tabIndex: number, params?: Record<string, any>) => {
         console.log(`[Push] jumpToTab requested for ${routeName} (index ${tabIndex})`);
         
         // 1. Always dismiss settings modal so the pipeline screen is immediately visible
@@ -143,17 +144,17 @@ export default function App() {
             setActiveTab(tabIndex);
             if (navigationRef.isReady()) {
                 try {
-                    navigationRef.navigate(routeName as never);
+                    (navigationRef.navigate as any)(routeName, params);
                 } catch (e) {
                     console.error('[Push] navigationRef.navigate error:', e);
                 }
                 try {
-                    navigationRef.dispatch(CommonActions.navigate({ name: routeName }));
+                    navigationRef.dispatch(CommonActions.navigate({ name: routeName, params }));
                 } catch (e) {
                     console.error('[Push] CommonActions.navigate error:', e);
                 }
                 try {
-                    navigationRef.dispatch(TabActions.jumpTo(routeName));
+                    navigationRef.dispatch(TabActions.jumpTo(routeName, params));
                 } catch (e) {
                     console.error('[Push] TabActions.jumpTo error:', e);
                 }
@@ -179,13 +180,13 @@ export default function App() {
         };
     }, [navigationRef]);
 
-    const navigateToScreen = React.useCallback((routeName: string, tabIndex: number) => {
+    const navigateToScreen = React.useCallback((routeName: string, tabIndex: number, params?: Record<string, any>) => {
         setShowSettings(false);
         if (navigationRef.isReady()) {
-            jumpToTab(routeName, tabIndex);
+            jumpToTab(routeName, tabIndex, params);
         } else {
             console.log(`[Push] NavigationContainer not ready, storing pending route: ${routeName}`);
-            pendingRouteRef.current = { name: routeName, index: tabIndex, timestamp: Date.now() };
+            pendingRouteRef.current = { name: routeName, index: tabIndex, timestamp: Date.now(), params };
             targetTabRef.current = tabIndex;
             setActiveTab(tabIndex);
             suppressStateSyncUntilRef.current = Date.now() + 2500;
@@ -237,19 +238,56 @@ export default function App() {
 
         const targetScreenKey = rawData?.screen || rawData?.targetScreen || rawData?.route || 'Pipeline';
         const { routeName, tabIndex } = normalizeTargetRoute(targetScreenKey);
+        const navParams = rawData?.runId ? { runId: String(rawData.runId) } : undefined;
 
         console.log(`[Push] Routing notification click directly to: ${routeName} (tab ${tabIndex})`);
-        navigateToScreen(routeName, tabIndex);
+        navigateToScreen(routeName, tabIndex, navParams);
     }, [navigateToScreen, dismissInAppBanner, normalizeTargetRoute]);
 
     const handleNavigationReady = React.useCallback(() => {
         console.log('[Push] NavigationContainer is ready');
         if (pendingRouteRef.current) {
-            const { name, index } = pendingRouteRef.current;
+            const { name, index, params } = pendingRouteRef.current;
             pendingRouteRef.current = null;
-            jumpToTab(name, index);
+            jumpToTab(name, index, params);
         }
     }, [jumpToTab]);
+
+    // Deep-link handling for Android Live Update notification taps (exp+dashboard-app://pipeline?runId=...)
+    React.useEffect(() => {
+        const handleUrl = (url: string | null) => {
+            if (!url || !url.toLowerCase().includes('pipeline')) return;
+            const match = url.match(/[?&]runId=([^&]+)/i);
+            const runId = match ? decodeURIComponent(match[1]) : undefined;
+            navigateToScreen('Pipeline', 3, runId ? { runId } : undefined);
+        };
+
+        Linking.getInitialURL().then(handleUrl).catch(() => {});
+        const linkSub = Linking.addEventListener('url', ({ url }) => handleUrl(url));
+        return () => linkSub.remove();
+    }, [navigateToScreen]);
+
+    // Reconcile native Android Live Update notification on app launch and foreground resume
+    React.useEffect(() => {
+        if (Platform.OS !== 'android') return;
+
+        let cancelled = false;
+        const reconcile = async () => {
+            const res = await pipelineApi.getPipelineStatus();
+            if (!cancelled && res.ok) {
+                await syncPipelineNotification(res.status ?? null);
+            }
+        };
+
+        reconcile();
+        const sub = AppState.addEventListener('change', (nextState) => {
+            if (nextState === 'active') reconcile();
+        });
+        return () => {
+            cancelled = true;
+            sub.remove();
+        };
+    }, []);
 
     // Push Notification Token & Channel Setup
     React.useEffect(() => {

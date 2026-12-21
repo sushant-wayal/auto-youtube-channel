@@ -23,6 +23,7 @@
         "backgroundColor": "#110e08"
       },
       "permissions": [
+        "android.permission.POST_PROMOTED_NOTIFICATIONS",
         "android.permission.RECORD_AUDIO",
         "android.permission.MODIFY_AUDIO_SETTINGS"
       ]

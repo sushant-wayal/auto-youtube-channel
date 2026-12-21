@@ -35,6 +35,7 @@ import {
     StageProgressView,
     ShortProgressView,
 } from '../services/api';
+import { syncPipelineNotification } from '../services/livePipelineNotification';
 import SkeletonLoader from '../components/SkeletonLoader';
 import { colors, spacing, borderRadius, typography, shadows, gradients } from '../theme';
 
@@ -250,7 +251,8 @@ const renderJobBadge = (jobState?: JobResult | StageStatus, stage?: StageProgres
     return renderStagePctAndBadge(jobState, stage);
 };
 
-export default function PipelineStatusScreen() {
+export default function PipelineStatusScreen({ route }: { route?: { params?: { runId?: string } } }) {
+    const requestedRunId = route?.params?.runId;
     const insets = useSafeAreaInsets();
     const [status, setStatus] = useState<PipelineStatus | null>(null);
     const [loading, setLoading] = useState(true);
@@ -373,13 +375,16 @@ export default function PipelineStatusScreen() {
         if (!isSilent) setLoading(true);
         try {
             const [res, schedRes] = await Promise.allSettled([
-                pipelineApi.getPipelineStatus(),
+                pipelineApi.getPipelineStatus(requestedRunId),
                 includeSchedule ? scheduleTimesApi.getScheduleTimes() : Promise.resolve(null),
             ]);
 
             if (res.status === 'fulfilled' && res.value.ok) {
                 setIsReconnecting(false);
-                setStatus(res.value.status ?? null);
+                const nextStatus = res.value.status ?? null;
+                setStatus(nextStatus);
+                // Reuses existing poll payload (0 extra Redis/API calls)
+                void syncPipelineNotification(nextStatus);
             } else {
                 // Keep last-known status intact during transient network drops
                 setIsReconnecting(true);
@@ -396,7 +401,7 @@ export default function PipelineStatusScreen() {
             setLoading(false);
             setRefreshing(false);
         }
-    }, []);
+    }, [requestedRunId]);
 
     useEffect(() => {
         fetchPipeline();

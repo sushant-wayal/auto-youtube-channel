@@ -41,6 +41,8 @@ jobs:
         id: settings
         env:
           REDIS_URL: ${{ secrets.REDIS_URL }}
+          WEBSITE_DOMAIN: ${{ vars.WEBSITE_DOMAIN }}
+          PIPELINE_WEBHOOK_SECRET: ${{ secrets.PIPELINE_WEBHOOK_SECRET }}
           GITHUB_RUN_ID: ${{ github.run_id }}
           GITHUB_RUN_ATTEMPT: ${{ github.run_attempt }}
           VOICEOVER_PROVIDER: ${{ vars.VOICEOVER_PROVIDER }}
@@ -73,6 +75,8 @@ jobs:
         id: populate
         env:
           REDIS_URL: ${{ secrets.REDIS_URL }}
+          WEBSITE_DOMAIN: ${{ vars.WEBSITE_DOMAIN }}
+          PIPELINE_WEBHOOK_SECRET: ${{ secrets.PIPELINE_WEBHOOK_SECRET }}
           GITHUB_RUN_ID: ${{ github.run_id }}
           GITHUB_RUN_ATTEMPT: ${{ github.run_attempt }}
           GEMINI_API_KEY_1: ${{ secrets.GEMINI_API_KEY_1 }}
@@ -110,6 +114,7 @@ jobs:
         id: script
         env:
           WEBSITE_DOMAIN: ${{ vars.WEBSITE_DOMAIN }}
+          PIPELINE_WEBHOOK_SECRET: ${{ secrets.PIPELINE_WEBHOOK_SECRET }}
           REDIS_URL: ${{ secrets.REDIS_URL }}
           GITHUB_RUN_ID: ${{ github.run_id }}
           GITHUB_RUN_ATTEMPT: ${{ github.run_attempt }}
@@ -174,6 +179,7 @@ jobs:
           CLOUDINARY_API_KEY: ${{ secrets.CLOUDINARY_API_KEY }}
           CLOUDINARY_API_SECRET: ${{ secrets.CLOUDINARY_API_SECRET }}
           WEBSITE_DOMAIN: ${{ vars.WEBSITE_DOMAIN }}
+          PIPELINE_WEBHOOK_SECRET: ${{ secrets.PIPELINE_WEBHOOK_SECRET }}
           SCENE_RENDER_METHOD: ${{ needs.pipeline-settings.outputs.scene_render_method }}
           SCRIPT_DATA: ${{ needs.generate-script.outputs.script_data }}
           REDIS_URL: ${{ secrets.REDIS_URL }}
@@ -229,6 +235,8 @@ jobs:
           GEMINI_API_KEY_2: ${{ secrets.GEMINI_API_KEY_2 }}
           VOICEOVER_PROVIDER: ${{ needs.pipeline-settings.outputs.voiceover_provider }}
           SCRIPT_DATA: ${{ needs.generate-script.outputs.script_data }}
+          WEBSITE_DOMAIN: ${{ vars.WEBSITE_DOMAIN }}
+          PIPELINE_WEBHOOK_SECRET: ${{ secrets.PIPELINE_WEBHOOK_SECRET }}
           REDIS_URL: ${{ secrets.REDIS_URL }}
           GITHUB_RUN_ID: ${{ github.run_id }}
           GITHUB_RUN_ATTEMPT: ${{ github.run_attempt }}
@@ -269,6 +277,7 @@ jobs:
         id: thumbnail
         env:
           WEBSITE_DOMAIN: ${{ vars.WEBSITE_DOMAIN }}
+          PIPELINE_WEBHOOK_SECRET: ${{ secrets.PIPELINE_WEBHOOK_SECRET }}
           SCRIPT_DATA: ${{ needs.generate-script.outputs.script_data }}
           REDIS_URL: ${{ secrets.REDIS_URL }}
           GITHUB_RUN_ID: ${{ github.run_id }}
@@ -323,6 +332,8 @@ jobs:
           PER_SCENE_SOUND_EVENTS: ${{ needs.render-scenes.outputs.per_scene_sound_events }}
           VOICEOVER_URLS: ${{ needs.generate-voiceover.outputs.voiceover_data }}
           VOICEOVER_PROVIDER: ${{ needs.pipeline-settings.outputs.voiceover_provider }}
+          WEBSITE_DOMAIN: ${{ vars.WEBSITE_DOMAIN }}
+          PIPELINE_WEBHOOK_SECRET: ${{ secrets.PIPELINE_WEBHOOK_SECRET }}
           REDIS_URL: ${{ secrets.REDIS_URL }}
           GITHUB_RUN_ID: ${{ github.run_id }}
           GITHUB_RUN_ATTEMPT: ${{ github.run_attempt }}
@@ -361,6 +372,7 @@ jobs:
           GITHUB_RUN_ID: ${{ github.run_id }}
           GITHUB_RUN_ATTEMPT: ${{ github.run_attempt }}
           WEBSITE_DOMAIN: ${{ vars.WEBSITE_DOMAIN }}
+          PIPELINE_WEBHOOK_SECRET: ${{ secrets.PIPELINE_WEBHOOK_SECRET }}
           YT_CLIENT_ID: ${{ secrets.YT_CLIENT_ID }}
           YT_CLIENT_SECRET: ${{ secrets.YT_CLIENT_SECRET }}
           YT_REFRESH_TOKEN: ${{ secrets.YT_REFRESH_TOKEN }}
@@ -494,6 +506,7 @@ jobs:
           GEMINI_API_KEY_2: ${{ secrets.GEMINI_API_KEY_2 }}
           VOICEOVER_PROVIDER: ${{ needs.pipeline-settings.outputs.voiceover_provider }}
           WEBSITE_DOMAIN: ${{ vars.WEBSITE_DOMAIN }}
+          PIPELINE_WEBHOOK_SECRET: ${{ secrets.PIPELINE_WEBHOOK_SECRET }}
           SCENE_RENDER_METHOD: ${{ needs.pipeline-settings.outputs.scene_render_method }}
           YT_CLIENT_ID: ${{ secrets.YT_CLIENT_ID }}
           YT_CLIENT_SECRET: ${{ secrets.YT_CLIENT_SECRET }}
@@ -591,6 +604,8 @@ jobs:
       - name: Link Shorts to Long-form Video
         env:
           REDIS_URL: ${{ secrets.REDIS_URL }}
+          WEBSITE_DOMAIN: ${{ vars.WEBSITE_DOMAIN }}
+          PIPELINE_WEBHOOK_SECRET: ${{ secrets.PIPELINE_WEBHOOK_SECRET }}
           GITHUB_RUN_ID: ${{ github.run_id }}
           GITHUB_RUN_ATTEMPT: ${{ github.run_attempt }}
           YT_CLIENT_ID: ${{ secrets.YT_CLIENT_ID }}

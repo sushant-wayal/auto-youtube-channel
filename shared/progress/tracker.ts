@@ -15,6 +15,8 @@ import {
 export const PIPELINE_TTL_SECONDS = 60 * 60 * 24 * 7; // 7 days
 export const METRICS_TTL_SECONDS = 60 * 60 * 24 * 30; // 30 days
 export const DEFAULT_HEARTBEAT_INTERVAL_MS = 60_000;
+const LIVE_UPDATE_MIN_PCT_DELTA = 5;
+const LIVE_UPDATE_MIN_INTERVAL_MS = 20_000;
 
 export function runMetaKey(runId: string): string {
     return `pipeline:run:${runId}:meta`;
@@ -223,6 +225,8 @@ export class PipelineProgressTracker {
     private shortSeq = new Map<number, number>();
     private lastFlushAt = new Map<string, number>();
     private heartbeatTimers = new Map<string, ReturnType<typeof setInterval>>();
+    private lastLiveNotifyAt = 0;
+    private lastLiveNotifyMeta = new Map<string, { status: StageStatus; phase?: string; pct: number }>();
 
     constructor(options?: { redis?: Redis; runId?: string; attempt?: number }) {
         if (options?.redis) {
@@ -253,6 +257,59 @@ export class PipelineProgressTracker {
         const next = Math.max(Date.now(), (this.shortSeq.get(shortIndex) ?? 0) + 1);
         this.shortSeq.set(shortIndex, next);
         return next;
+    }
+
+    /**
+     * Best-effort, Redis-minimal webhook to /api/pipeline-live-update.
+     * Gated in memory (0 extra Redis commands) so heartbeats and tiny % ticks never hit the backend.
+     */
+    private notifyLiveUpdate(options?: { key?: string; status?: StageStatus; phase?: string; pct?: number; force?: boolean }): void {
+        const domain = (process.env.WEBSITE_DOMAIN || '').trim().replace(/\/+$/, '');
+        const secret = (process.env.PIPELINE_WEBHOOK_SECRET || '').trim();
+        if (!domain || !secret || typeof fetch !== 'function') return;
+
+        const nowMs = Date.now();
+        const key = options?.key || '__run__';
+        const prev = this.lastLiveNotifyMeta.get(key);
+        const status = options?.status;
+        const phase = options?.phase;
+        const pct = typeof options?.pct === 'number' ? Math.round(options.pct) : 0;
+
+        let shouldForce = Boolean(options?.force);
+        if (!shouldForce && status) {
+            const isStatusTransition = !prev || prev.status !== status;
+            if (isStatusTransition) {
+                // Only force-bypass backend throttle on terminal/top-level stage transitions;
+                // parallel short/unit sub-phases let the backend decide from aggregated overall %.
+                shouldForce = !key.startsWith('short:') || status === 'failure' || status === 'cancelled';
+            } else {
+                const pctDelta = Math.abs(pct - prev.pct);
+                if (pctDelta < LIVE_UPDATE_MIN_PCT_DELTA || nowMs - this.lastLiveNotifyAt < LIVE_UPDATE_MIN_INTERVAL_MS) {
+                    return;
+                }
+            }
+        }
+
+        if (status) {
+            this.lastLiveNotifyMeta.set(key, { status, phase, pct });
+        }
+        this.lastLiveNotifyAt = nowMs;
+
+        const controller = new AbortController();
+        const timeout = setTimeout(() => controller.abort(), 3000);
+        timeout.unref?.();
+
+        void fetch(`${domain}/api/pipeline-live-update`, {
+            method: 'POST',
+            headers: {
+                'Content-Type': 'application/json',
+                Authorization: `Bearer ${secret}`,
+            },
+            body: JSON.stringify({ runId: this.runId, force: shouldForce }),
+            signal: controller.signal,
+        })
+            .catch(() => {})
+            .finally(() => clearTimeout(timeout));
     }
 
     /**
@@ -304,6 +361,7 @@ export class PipelineProgressTracker {
         });
         multi.expire('pipeline:status:metadata', PIPELINE_TTL_SECONDS);
         await multi.exec();
+        this.notifyLiveUpdate({ key: '__run__', status: 'running', pct: 0, force: true });
     }
 
     async setRunMeta(fields: Record<string, string>): Promise<void> {
@@ -314,6 +372,7 @@ export class PipelineProgressTracker {
         multi.hset('pipeline:status:metadata', fields);
         multi.expire('pipeline:status:metadata', PIPELINE_TTL_SECONDS);
         await multi.exec();
+        this.notifyLiveUpdate({ key: '__run__', status: 'running', pct: 0, force: true });
     }
 
     async getStageRecord(stageId: StageId): Promise<StageProgressRecord | null> {
@@ -397,6 +456,14 @@ export class PipelineProgressTracker {
                 await this.redis.hset('pipeline:status:jobs', stageId, legacyStatus);
                 await this.redis.expire('pipeline:status:jobs', PIPELINE_TTL_SECONDS);
             }
+            if (!options?.throttleKey?.startsWith('heartbeat:')) {
+                this.notifyLiveUpdate({
+                    key: `stage:${stageId}`,
+                    status: input.status,
+                    phase: input.currentPhase,
+                    pct: record.verifiedPct,
+                });
+            }
         }
     }
 
@@ -428,7 +495,7 @@ export class PipelineProgressTracker {
                 startedAt: existing.startedAt,
                 error: existing.error,
             },
-            { force: true }
+            { throttleKey: `heartbeat:${stageId}`, force: true }
         );
     }
 
@@ -449,7 +516,7 @@ export class PipelineProgressTracker {
 
     async updateShort(
         input: ShortUpdateInput,
-        options?: { minIntervalMs?: number; force?: boolean }
+        options?: { throttleKey?: string; minIntervalMs?: number; force?: boolean }
     ): Promise<void> {
         const throttleKey = `short:${input.shortIndex}`;
         const minIntervalMs = options?.minIntervalMs ?? 0;
@@ -506,6 +573,14 @@ export class PipelineProgressTracker {
             await this.redis.hset(runShortsKey(this.runId), String(input.shortIndex), JSON.stringify(record));
             await this.redis.expire(runShortsKey(this.runId), PIPELINE_TTL_SECONDS);
         }
+        if (!options?.throttleKey?.startsWith('heartbeat:')) {
+            this.notifyLiveUpdate({
+                key: `short:${input.shortIndex}`,
+                status: input.status,
+                phase: input.currentPhase,
+                pct: record.verifiedPct,
+            });
+        }
     }
 
     async pulseShortHeartbeat(shortIndex: number): Promise<void> {
@@ -514,7 +589,7 @@ export class PipelineProgressTracker {
         try {
             const existing = JSON.parse(raw) as ShortProgressRecord;
             if (existing.status !== 'running' && existing.status !== 'retrying') return;
-            await this.updateShort(existing, { force: true });
+            await this.updateShort(existing, { throttleKey: `heartbeat:short:${shortIndex}`, force: true });
         } catch {
             // ignore
         }

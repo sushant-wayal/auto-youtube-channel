@@ -7,6 +7,7 @@ import {
     RawStageProgressRecord,
     StageId,
 } from '@/lib/pipeline-progress';
+import { sendTerminalLiveUpdate } from '@/lib/pipeline-progress/live-notifier';
 
 // Never cache this route — dashboard and mobile app need fresh data on every poll
 export const dynamic = 'force-dynamic';
@@ -335,6 +336,18 @@ export async function POST(req: NextRequest) {
         if (isCurrentActiveRun) {
             const pushToken = await redis.get(PUSH_TOKEN_KEY);
             if (pushToken) {
+                // Dismiss any active Android Live Update progress notification (0 extra Redis reads/writes)
+                try {
+                    await sendTerminalLiveUpdate(pushToken, {
+                        runId: runIdStr || effectiveVideoId,
+                        attempt: attempt || 1,
+                        status: overallStatus,
+                        videoId: effectiveVideoId,
+                        videoTitle: effectiveVideoTitle,
+                    });
+                } catch (liveErr: any) {
+                    console.error('[pipeline-status] Live update dismiss error:', liveErr.message);
+                }
                 try {
                     const scheduledTime = await redis.get(LONG_FORM_TIME_KEY);
                     await sendPushNotification(pushToken, overallStatus, effectiveVideoId, effectiveVideoTitle, scheduledTime, youtubeId, resolvedErrorSummary);

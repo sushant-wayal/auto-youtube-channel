@@ -13,6 +13,11 @@ import {
 } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
 import { settingsApi, commentsApi, pipelineApi, CustomArchetype } from '../services/api';
+import {
+    getLiveNotificationCapabilities,
+    openLiveNotificationSettings,
+    LiveNotificationCapabilities,
+} from '../services/livePipelineNotification';
 import { colors, spacing, borderRadius, typography } from '../theme';
 
 type CommentMode = 'live' | 'dry_run' | 'paused';
@@ -77,6 +82,11 @@ export default function SettingsScreen() {
     // Notification Preview & Test Trigger states
     const [testingNotification, setTestingNotification] = useState<'success' | 'failure' | null>(null);
     const [previewMode, setPreviewMode] = useState<'tray' | 'banner'>('tray');
+    const [liveNotifCaps, setLiveNotifCaps] = useState<LiveNotificationCapabilities | null>(null);
+
+    useEffect(() => {
+        getLiveNotificationCapabilities().then(setLiveNotifCaps).catch(() => {});
+    }, []);
 
     const handleTriggerTestNotification = async (type: 'success' | 'failure') => {
         setTestingNotification(type);
@@ -722,6 +732,42 @@ export default function SettingsScreen() {
                                 </Text>
                             </View>
                         </View>
+
+                        {liveNotifCaps?.promotionSupported && (
+                            <TouchableOpacity
+                                style={[
+                                    styles.previewModeBtn,
+                                    {
+                                        flex: undefined,
+                                        justifyContent: 'space-between',
+                                        paddingHorizontal: spacing.md,
+                                        paddingVertical: spacing.sm + 2,
+                                        marginBottom: spacing.sm,
+                                        borderWidth: 1,
+                                        borderColor: liveNotifCaps.canPostPromotedNotifications
+                                            ? 'rgba(74, 222, 128, 0.35)'
+                                            : colors.sandstoneBorder,
+                                        backgroundColor: colors.cardElevated,
+                                    },
+                                ]}
+                                onPress={() => { void openLiveNotificationSettings(); }}
+                                activeOpacity={0.8}
+                            >
+                                <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8, flex: 1 }}>
+                                    <Ionicons
+                                        name="pulse-outline"
+                                        size={14}
+                                        color={liveNotifCaps.canPostPromotedNotifications ? colors.success : colors.sandstone}
+                                    />
+                                    <Text style={{ fontSize: 12, color: colors.linen, fontWeight: '600' }}>
+                                        Android 16 Live Updates: {liveNotifCaps.canPostPromotedNotifications ? 'Enabled' : 'Not enabled'}
+                                    </Text>
+                                </View>
+                                <Text style={{ fontSize: 11, color: colors.sandstone, fontWeight: '600' }}>
+                                    Settings →
+                                </Text>
+                            </TouchableOpacity>
+                        )}
 
                         {/* Format Switcher */}
                         <View style={styles.previewModeRow}>
