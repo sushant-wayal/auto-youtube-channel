@@ -599,7 +599,8 @@ export async function GET(req?: NextRequest) {
         };
         const isAnyJobRunning =
             Object.values(effectiveJobs).some(j => j === 'running') ||
-            Object.values(stageRecords).some(s => s && (s.status === 'running' || s.status === 'retrying'));
+            Object.values(stageRecords).some(s => s && (s.status === 'running' || s.status === 'retrying')) ||
+            mergedEnhancedShorts.some(s => s.status === 'running' || s.status === 'retrying');
 
         let computedOverall = effectiveOverallRaw;
         if (isAnyJobRunning) {
@@ -623,6 +624,13 @@ export async function GET(req?: NextRequest) {
             voiceoverUrls,
             shorts: mergedEnhancedShorts as RawShortProgressRecord[],
         });
+
+        // Align top-level overallStatus with DAG result: running wins whenever any stage/short is still active
+        if (progress.overallStatus === 'running') {
+            computedOverall = 'running';
+        } else if (progress.overallStatus === 'failure') {
+            computedOverall = 'failure';
+        }
 
         const [thumbnailVariationsRaw, abTestRaw] = await Promise.all([
             redis.get('pipeline:status:thumbnail_variations'),

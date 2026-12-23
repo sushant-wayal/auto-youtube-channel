@@ -448,6 +448,82 @@ async function testSkippedDownstreamAndLinkShortsGuard() {
     assert.strictEqual(cleanedMeta.thumbnailUrl, undefined, 'initRun must clear stale thumbnailUrl');
 }
 
+async function testRunningBeatsFailureRule() {
+    console.log('🧪 Test 8: Overall stays running while any stage or short is still running...');
+    const now = Date.now();
+    const beat = new Date(now).toISOString();
+
+    // Case A: renderScenes failed while generateVoiceover is still running -> overallStatus MUST be 'running'
+    const partialActive = computePipelineProgress({
+        runId: 'r-partial-active',
+        attempt: 1,
+        videoId: 'v-partial-active',
+        videoTitle: 'Partial Active Test',
+        overallStatusRaw: 'failure', // even if stale raw flag says failure
+        expectedScenes: 7,
+        expectedShorts: 2,
+        stageRecords: {
+            populateIdeas: { stageId: 'populateIdeas', runId: 'r-partial-active', attempt: 1, seq: 1, status: 'success', measurability: 'partial', verifiedPct: 100, completedUnits: 1, totalUnits: 1, currentActivity: 'Done', heartbeatAt: beat, staleAfterMs: 90_000, updatedAt: beat },
+            generateScript: { stageId: 'generateScript', runId: 'r-partial-active', attempt: 1, seq: 2, status: 'success', measurability: 'opaque', verifiedPct: 100, completedUnits: 1, totalUnits: 1, currentActivity: 'Done', heartbeatAt: beat, staleAfterMs: 90_000, updatedAt: beat },
+            renderScenes: { stageId: 'renderScenes', runId: 'r-partial-active', attempt: 1, seq: 3, status: 'failure', measurability: 'direct', verifiedPct: 40, completedUnits: 3, totalUnits: 7, currentActivity: 'Scene 4 failed', heartbeatAt: beat, staleAfterMs: 90_000, updatedAt: beat },
+            generateVoiceover: { stageId: 'generateVoiceover', runId: 'r-partial-active', attempt: 1, seq: 4, status: 'running', measurability: 'partial', verifiedPct: 50, completedUnits: 3, totalUnits: 7, currentActivity: 'Synthesizing scene 4', heartbeatAt: beat, staleAfterMs: 90_000, updatedAt: beat },
+        },
+        nowMs: now,
+    });
+    assert.strictEqual(partialActive.overallStatus, 'running');
+    assert.strictEqual(partialActive.overall.failedStages, 1);
+    assert.strictEqual(partialActive.overall.runningStages, 1);
+
+    // Case B: shortsProcessing marked 'failure' while Short #2 is still running -> stays running!
+    const shortStillRunning = computePipelineProgress({
+        runId: 'r-short-active',
+        attempt: 1,
+        videoId: 'v-short-active',
+        videoTitle: 'Short Active Test',
+        overallStatusRaw: 'failure',
+        expectedScenes: 7,
+        expectedShorts: 2,
+        stageRecords: {
+            populateIdeas: { stageId: 'populateIdeas', runId: 'r-short-active', attempt: 1, seq: 1, status: 'success', measurability: 'partial', verifiedPct: 100, completedUnits: 1, totalUnits: 1, currentActivity: 'Done', heartbeatAt: beat, staleAfterMs: 90_000, updatedAt: beat },
+            generateScript: { stageId: 'generateScript', runId: 'r-short-active', attempt: 1, seq: 2, status: 'success', measurability: 'opaque', verifiedPct: 100, completedUnits: 1, totalUnits: 1, currentActivity: 'Done', heartbeatAt: beat, staleAfterMs: 90_000, updatedAt: beat },
+            renderScenes: { stageId: 'renderScenes', runId: 'r-short-active', attempt: 1, seq: 3, status: 'failure', measurability: 'direct', verifiedPct: 50, completedUnits: 3, totalUnits: 7, currentActivity: 'Failed', heartbeatAt: beat, staleAfterMs: 90_000, updatedAt: beat },
+            generateVoiceover: { stageId: 'generateVoiceover', runId: 'r-short-active', attempt: 1, seq: 4, status: 'success', measurability: 'partial', verifiedPct: 100, completedUnits: 7, totalUnits: 7, currentActivity: 'Done', heartbeatAt: beat, staleAfterMs: 90_000, updatedAt: beat },
+            generateThumbnail: { stageId: 'generateThumbnail', runId: 'r-short-active', attempt: 1, seq: 5, status: 'success', measurability: 'partial', verifiedPct: 100, completedUnits: 1, totalUnits: 1, currentActivity: 'Done', heartbeatAt: beat, staleAfterMs: 90_000, updatedAt: beat },
+            shortsProcessing: { stageId: 'shortsProcessing', runId: 'r-short-active', attempt: 1, seq: 6, status: 'failure', measurability: 'direct', verifiedPct: 20, completedUnits: 0, totalUnits: 2, currentActivity: 'Short 1 failed', heartbeatAt: beat, staleAfterMs: 90_000, updatedAt: beat },
+        },
+        shorts: [
+            { shortIndex: 0, shortId: 's-0', status: 'failure', verifiedPct: 20, currentActivity: 'Failed', error: 'Boom' },
+            { shortIndex: 1, shortId: 's-1', status: 'running', verifiedPct: 60, currentActivity: 'Assembling short 2' },
+        ],
+        nowMs: now,
+    });
+    assert.strictEqual(shortStillRunning.stages.shortsProcessing.status, 'running');
+    assert.strictEqual(shortStillRunning.overallStatus, 'running');
+
+    // Case C: at least one failed and nothing running or pending -> overallStatus MUST be 'failure'
+    const allStoppedFailed = computePipelineProgress({
+        runId: 'r-all-stopped',
+        attempt: 1,
+        videoId: 'v-all-stopped',
+        videoTitle: 'All Stopped Test',
+        overallStatusRaw: 'running',
+        expectedScenes: 7,
+        expectedShorts: 1,
+        stageRecords: {
+            populateIdeas: { stageId: 'populateIdeas', runId: 'r-all-stopped', attempt: 1, seq: 1, status: 'success', measurability: 'partial', verifiedPct: 100, completedUnits: 1, totalUnits: 1, currentActivity: 'Done', heartbeatAt: beat, staleAfterMs: 90_000, updatedAt: beat },
+            generateScript: { stageId: 'generateScript', runId: 'r-all-stopped', attempt: 1, seq: 2, status: 'success', measurability: 'opaque', verifiedPct: 100, completedUnits: 1, totalUnits: 1, currentActivity: 'Done', heartbeatAt: beat, staleAfterMs: 90_000, updatedAt: beat },
+            renderScenes: { stageId: 'renderScenes', runId: 'r-all-stopped', attempt: 1, seq: 3, status: 'failure', measurability: 'direct', verifiedPct: 50, completedUnits: 3, totalUnits: 7, currentActivity: 'Failed', heartbeatAt: beat, staleAfterMs: 90_000, updatedAt: beat },
+            generateVoiceover: { stageId: 'generateVoiceover', runId: 'r-all-stopped', attempt: 1, seq: 4, status: 'success', measurability: 'partial', verifiedPct: 100, completedUnits: 7, totalUnits: 7, currentActivity: 'Done', heartbeatAt: beat, staleAfterMs: 90_000, updatedAt: beat },
+            generateThumbnail: { stageId: 'generateThumbnail', runId: 'r-all-stopped', attempt: 1, seq: 5, status: 'success', measurability: 'partial', verifiedPct: 100, completedUnits: 1, totalUnits: 1, currentActivity: 'Done', heartbeatAt: beat, staleAfterMs: 90_000, updatedAt: beat },
+            shortsProcessing: { stageId: 'shortsProcessing', runId: 'r-all-stopped', attempt: 1, seq: 6, status: 'success', measurability: 'direct', verifiedPct: 100, completedUnits: 1, totalUnits: 1, currentActivity: 'Done', heartbeatAt: beat, staleAfterMs: 90_000, updatedAt: beat },
+        },
+        nowMs: now,
+    });
+    assert.strictEqual(allStoppedFailed.overall.runningStages, 0);
+    assert.strictEqual(allStoppedFailed.overall.pendingStages, 0);
+    assert.strictEqual(allStoppedFailed.overallStatus, 'failure');
+}
+
 async function main() {
     await testBoundedEstimateAndStaleFreeze();
     await testHistoricalDurationRecalibration();
@@ -456,6 +532,7 @@ async function main() {
     await testAtomicGuardsAndCheckpoints();
     await testErrorClassificationAndIndeterminate();
     await testSkippedDownstreamAndLinkShortsGuard();
+    await testRunningBeatsFailureRule();
     console.log('\n🎉 ALL PIPELINE PROGRESS ENGINE & RELIABILITY TESTS PASSED!');
 }
 

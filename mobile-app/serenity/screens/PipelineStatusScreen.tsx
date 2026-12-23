@@ -410,8 +410,11 @@ export default function PipelineStatusScreen({ route }: { route?: { params?: { r
     const isRunActiveForPolling = Boolean(
         status &&
         (status.overallStatus === 'running' ||
+            status.progress?.overallStatus === 'running' ||
             (status.progress?.overall.runningStages ?? 0) > 0 ||
-            Object.values(status.jobs || {}).some(v => v === 'running'))
+            (status.progress?.shortsProgress?.running ?? 0) > 0 ||
+            Object.values(status.jobs || {}).some(v => v === 'running') ||
+            (status.shorts || []).some(s => s.status === 'running' || s.status === 'retrying'))
     );
 
     useEffect(() => {
@@ -670,8 +673,16 @@ export default function PipelineStatusScreen({ route }: { route?: { params?: { r
     const overallVerifiedPct = progress?.overall.verifiedPct ?? overallDisplayPct;
     const overallEstimatedPct = progress?.overall.estimatedPct ?? 0;
 
-    // Re-run is only available when the pipeline has failed and is not fully completed
-    const isPipelineFailed = (activeData.overallStatus === 'failure' || failedJobsCount > 0 || progress?.overallStatus === 'partial_failure') && completedJobsCount < totalStagesCount;
+    // Re-run is only available when no stage is still running and the pipeline has failed
+    const isPipelineRunningState =
+        runningJobsCount > 0 ||
+        (progress?.shortsProgress?.running ?? 0) > 0 ||
+        progress?.overallStatus === 'running' ||
+        activeData.overallStatus === 'running';
+    const isPipelineFailedState =
+        !isPipelineRunningState &&
+        (failedJobsCount > 0 || activeData.overallStatus === 'failure' || progress?.overallStatus === 'partial_failure');
+    const isPipelineFailed = isPipelineFailedState && completedJobsCount < totalStagesCount;
     const isAssembleComplete = (progress?.stages?.assembleLongForm?.status ?? activeData.jobs?.assembleLongForm) === 'success';
     const isUploadComplete = (progress?.stages?.uploadYoutube?.status ?? activeData.jobs?.uploadYoutube) === 'success';
 
@@ -700,9 +711,6 @@ export default function PipelineStatusScreen({ route }: { route?: { params?: { r
         return false;
     };
     const isYtPublished = isLongFormPublished();
-
-    const isPipelineFailedState = activeData.overallStatus === 'failure' || failedJobsCount > 0;
-    const isPipelineRunningState = !isPipelineFailedState && (activeData.overallStatus === 'running' || runningJobsCount > 0);
 
     const getOverallStatusBadge = () => {
         if (isPipelineFailedState) {

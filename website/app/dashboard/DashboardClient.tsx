@@ -744,11 +744,21 @@ function PipelineSection() {
     const overallVerifiedPct = progress?.overall.verifiedPct ?? overallDisplayPct;
     const overallEstimatedPct = progress?.overall.estimatedPct ?? 0;
 
-    const hasActiveRun = Boolean(status && (status.overallStatus === 'running' || runningJobsCount > 0));
-    const isPipelineFailedState = Boolean(status && (status.overallStatus === 'failure' || failedJobsCount > 0 || progress?.overallStatus === 'partial_failure'));
+    const isRunning = Boolean(
+        status &&
+        (runningJobsCount > 0 ||
+            (progress?.shortsProgress?.running ?? 0) > 0 ||
+            progress?.overallStatus === 'running' ||
+            status.overallStatus === 'running')
+    );
+    const hasActiveRun = isRunning;
+    const isPipelineFailedState = Boolean(
+        status &&
+        !isRunning &&
+        (failedJobsCount > 0 || status.overallStatus === 'failure' || progress?.overallStatus === 'partial_failure')
+    );
     const isPipelineFailed = Boolean(isPipelineFailedState && completedJobsCount < totalStagesCount);
-    const isRunning = Boolean(status && !isPipelineFailedState && hasActiveRun);
-    const isSuccess = Boolean(status && !isPipelineFailedState && !isRunning && status.overallStatus === 'success');
+    const isSuccess = Boolean(status && !isRunning && !isPipelineFailedState && status.overallStatus === 'success');
 
     useEffect(() => {
         let timerId: ReturnType<typeof setTimeout> | null = null;

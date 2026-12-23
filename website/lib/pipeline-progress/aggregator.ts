@@ -438,6 +438,15 @@ export function computePipelineProgress(input: AggregatePipelineInput): Pipeline
             stages.shortsProcessing.currentActivity = runningShortActivities.slice(0, 2).join(' · ');
         }
 
+        // Keep aggregate shortsProcessing stage running while any individual short is still active
+        if (
+            shortRunning > 0 &&
+            stages.shortsProcessing.status !== 'running' &&
+            stages.shortsProcessing.status !== 'retrying'
+        ) {
+            stages.shortsProcessing.status = 'running';
+        }
+
         // Propagate worst heartbeat among active shorts
         const staleShort = shortViews.find(s => s.heartbeat.state === 'stale');
         if (staleShort) {
@@ -536,8 +545,10 @@ export function computePipelineProgress(input: AggregatePipelineInput): Pipeline
         ? 100
         : Math.min(99, Math.round((verifiedRounded + estimatedRounded) * 10) / 10);
 
+    const hasNothingLeftToRun =
+        runningStages === 0 && pendingStages === 0 && !linkShortsActive;
     let overallStatus: PipelineProgressSummary['overallStatus'] = 'success';
-    if (runningStages > 0 || linkShortsActive || input.overallStatusRaw === 'running') {
+    if (runningStages > 0 || linkShortsActive || (input.overallStatusRaw === 'running' && !(failedStages > 0 && hasNothingLeftToRun))) {
         overallStatus = 'running';
     } else if (failedStages > 0 || input.overallStatusRaw === 'failure') {
         const onlyNonBlockingFailed =

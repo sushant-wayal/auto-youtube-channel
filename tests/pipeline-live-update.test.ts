@@ -181,6 +181,33 @@ async function run() {
     assert.strictEqual(sentBodies[1].data.status, 'failure');
     assert.strictEqual(sentBodies[1].data.type, 'pipeline_progress');
 
+    // 4. Single failed stage does NOT cancel Live Update while another stage is still running
+    clearWarmLiveNotifCache();
+    const partialRedis = new MockRedis();
+    partialRedis.kv.set('push:token', 'ExponentPushToken[test-token]');
+    partialRedis.hashes.set('pipeline:run:run-99:meta', {
+        videoId: 'vid-99', videoTitle: 'Parallel Failure Test', attempt: '1', overallStatus: 'running',
+    });
+    partialRedis.hashes.set('pipeline:run:run-99:stages', {
+        renderScenes: JSON.stringify({
+            stageId: 'renderScenes', runId: 'run-99', attempt: 1, seq: 2,
+            status: 'failure', measurability: 'direct', verifiedPct: 50,
+            completedUnits: 2, totalUnits: 4, currentActivity: 'Scene 3 failed',
+            heartbeatAt: new Date(now).toISOString(), staleAfterMs: 180_000, updatedAt: new Date(now).toISOString(),
+        }),
+        generateVoiceover: JSON.stringify({
+            stageId: 'generateVoiceover', runId: 'run-99', attempt: 1, seq: 3,
+            status: 'running', measurability: 'partial', verifiedPct: 50,
+            completedUnits: 2, totalUnits: 4, currentActivity: 'Synthesizing track 3/4',
+            heartbeatAt: new Date(now).toISOString(), staleAfterMs: 180_000, updatedAt: new Date(now).toISOString(),
+        }),
+    });
+    const partialRes = await sendLivePipelineUpdate(partialRedis as any, 'run-99', { force: true, nowMs: now, fetchImpl: mockFetch });
+    assert.strictEqual(partialRes.sent, true);
+    assert.strictEqual(partialRes.payload?.status, 'running', 'Live Update must remain running while voiceover is active');
+    assert.strictEqual(partialRes.payload?.stageId, 'generateVoiceover');
+    assert.strictEqual(partialRes.payload?.stageLabel, 'Generate Voiceover');
+
     console.log('✅ All pipeline live update tests passed (Redis budget verified: <= 6 cmds/push, 0 on warm cooldown)');
 }
 
