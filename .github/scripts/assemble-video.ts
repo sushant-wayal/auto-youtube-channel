@@ -111,17 +111,43 @@ async function assembleMainVideo(
                 currentActivity = ev.activity;
                 const substeps = buildAssemblySubsteps(ev.phase, ev.verifiedPct);
                 const completedMacro = substeps.filter(s => s.status === 'success').length;
-                const isMilestone = ev.phaseRatio === undefined || ev.phaseRatio === 0 || ev.phaseRatio >= 1;
+                const isMilestone =
+                    ev.phase !== 'scene_prep' &&
+                    (ev.phaseRatio === undefined || ev.phaseRatio === 0 || ev.phaseRatio >= 1);
+                const phaseEstimate =
+                    ev.phaseRatio === undefined || ev.phaseRatio === 0 || (ev.phase === 'scene_prep' && (ev.phaseRatio === 0.12 || ev.phaseRatio === 0.7 || ev.phaseRatio === 0.85))
+                        ? (() => {
+                            if (ev.phase === 'scene_prep') {
+                                const slice = 45 / Math.max(1, clips.length);
+                                if (ev.phaseRatio === 0) return { span: slice * 0.11, expectedMs: 6_000 };
+                                if (ev.phaseRatio === 0.12) return { span: slice * 0.09, expectedMs: 5_000 };
+                                if (ev.phaseRatio === 0.7) return { span: slice * 0.14, expectedMs: 8_000 };
+                                if (ev.phaseRatio === 0.85) return { span: slice * 0.13, expectedMs: 8_000 };
+                                return { span: Math.max(0.5, slice * 0.15), expectedMs: 8_000 };
+                            }
+                            if (ev.phase === 'concat') return { span: Math.max(0, 51 - ev.verifiedPct), expectedMs: 15_000 };
+                            if (ev.phase === 'bgm_mix') return { span: Math.max(0, 59 - ev.verifiedPct), expectedMs: 20_000 };
+                            if (ev.phase === 'branding') return { span: Math.max(0, 83 - ev.verifiedPct), expectedMs: 60_000 };
+                            if (ev.phase === 'finalize') return { span: Math.max(0, 85.8 - ev.verifiedPct), expectedMs: 5_000 };
+                            if (ev.phase === 'compress') return { span: Math.max(0, 92 - ev.verifiedPct), expectedMs: 45_000 };
+                            if (ev.phase === 'upload') return { span: Math.max(0, 99 - ev.verifiedPct), expectedMs: 25_000 };
+                            return null;
+                        })()
+                        : null;
                 await tracker.updateStage('assembleLongForm', {
                     status: 'running',
                     measurability: 'partial',
                     verifiedPct: ev.verifiedPct,
+                    activeUnitBasePct: phaseEstimate && phaseEstimate.span > 0 ? ev.verifiedPct : undefined,
+                    activeUnitSpanPct: phaseEstimate && phaseEstimate.span > 0 ? phaseEstimate.span : undefined,
+                    phaseStartedAt: phaseEstimate && phaseEstimate.span > 0 ? new Date().toISOString() : undefined,
+                    expectedPhaseDurationMs: phaseEstimate && phaseEstimate.span > 0 ? phaseEstimate.expectedMs : undefined,
                     completedUnits: completedMacro,
                     totalUnits: totalMacroPhases,
                     currentPhase: ev.phase,
                     currentActivity: ev.activity,
                     substeps,
-                }, isMilestone ? { force: true } : { throttleKey: `assemble:${ev.phase}`, minIntervalMs: 1200 });
+                }, isMilestone ? { force: true } : { throttleKey: 'assemble:stage', minIntervalMs: 2000 });
             },
         });
 

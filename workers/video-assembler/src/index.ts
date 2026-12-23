@@ -68,7 +68,18 @@ export async function assembleVideo(input: VideoAssemblyInput): Promise<{
             verifiedPct: 86,
             activity: 'Video exceeds Cloudinary size limit — compressing and retrying upload...',
         });
-        const compressed = await assemblyService.compressVideoToLimit(mainVideoPath, error.maxSizeBytes);
+        const compressed = await assemblyService.compressVideoToLimit(
+            mainVideoPath,
+            error.maxSizeBytes,
+            (crf, ratio) => {
+                void input.onProgress?.({
+                    phase: 'compress',
+                    verifiedPct: 86 + ratio * 6,
+                    phaseRatio: ratio,
+                    activity: `Compressing oversized video (CRF ${crf}, ${Math.round(ratio * 100)}%)...`,
+                });
+            }
+        );
         mainVideoUpload = await cloudinaryService.uploadVideo(
             compressed.outputPath,
             `${input.jobId || input.videoId}/videos`,

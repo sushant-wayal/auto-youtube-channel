@@ -5,6 +5,8 @@ import {
     computeStageWeights,
     computeTrimmedMedianMs,
     evaluateHeartbeat,
+    formatProgressPct,
+    interpolatePipelineSummary,
     resolveHybridPercentages,
 } from '../website/lib/pipeline-progress';
 import { classifyPipelineError } from '../shared/progress/error-classifier';
@@ -524,6 +526,46 @@ async function testRunningBeatsFailureRule() {
     assert.strictEqual(allStoppedFailed.overallStatus, 'failure');
 }
 
+async function testClientInterpolationAndFormatting() {
+    console.log('🧪 Test 9: Client-side 1s interpolation advances smoothly and freezes on stale heartbeat...');
+    const t0 = Date.now();
+    const startIso = new Date(t0).toISOString();
+    const base = computePipelineProgress({
+        runId: 'r-interp',
+        attempt: 1,
+        videoId: 'v-interp',
+        videoTitle: 'Smooth Interp',
+        overallStatusRaw: 'running',
+        expectedScenes: 7,
+        expectedShorts: 2,
+        stageRecords: {
+            populateIdeas: { stageId: 'populateIdeas', runId: 'r-interp', attempt: 1, seq: 1, status: 'success', measurability: 'partial', verifiedPct: 100, completedUnits: 1, totalUnits: 1, currentActivity: 'Done', heartbeatAt: startIso, staleAfterMs: 60_000, updatedAt: startIso },
+            generateScript: { stageId: 'generateScript', runId: 'r-interp', attempt: 1, seq: 2, status: 'running', measurability: 'opaque', verifiedPct: 10, activeUnitBasePct: 10, activeUnitSpanPct: 88, phaseStartedAt: startIso, expectedPhaseDurationMs: 45_000, completedUnits: 0, totalUnits: 1, currentActivity: 'Generating...', heartbeatAt: startIso, staleAfterMs: 60_000, updatedAt: startIso },
+        },
+        nowMs: t0,
+    });
+    assert.strictEqual(base.stages.generateScript.phaseStartedAt, startIso);
+    assert.strictEqual(base.stages.generateScript.expectedPhaseDurationMs, 45_000);
+
+    const at5s = interpolatePipelineSummary(base, t0 + 5_000);
+    const at20s = interpolatePipelineSummary(base, t0 + 20_000);
+    assert(at5s.stages.generateScript.displayPct > base.stages.generateScript.displayPct, 'Interpolated stage % must rise at +5s');
+    assert(at20s.stages.generateScript.displayPct > at5s.stages.generateScript.displayPct, 'Interpolated stage % must rise at +20s');
+    assert(at20s.overall.displayPct > base.overall.displayPct, 'Interpolated overall % must rise smoothly');
+    assert(at20s.overall.displayPct < 100, 'Interpolated overall % must never hit 100%');
+
+    // Beyond staleAfterMs (60s) with no fresh heartbeat, interpolation must freeze
+    const at90s = interpolatePipelineSummary(base, t0 + 90_000);
+    const at180s = interpolatePipelineSummary(base, t0 + 180_000);
+    assert.strictEqual(at90s.stages.generateScript.heartbeat.state, 'stale');
+    assert.strictEqual(at180s.stages.generateScript.displayPct, at90s.stages.generateScript.displayPct, 'Stale heartbeat must freeze client interpolation');
+
+    assert.strictEqual(formatProgressPct(42.34, true), '42.3%');
+    assert.strictEqual(formatProgressPct(42.34, false), '42%');
+    assert.strictEqual(formatProgressPct(0, true), '0%');
+    assert.strictEqual(formatProgressPct(100, true), '100%');
+}
+
 async function main() {
     await testBoundedEstimateAndStaleFreeze();
     await testHistoricalDurationRecalibration();
@@ -533,6 +575,7 @@ async function main() {
     await testErrorClassificationAndIndeterminate();
     await testSkippedDownstreamAndLinkShortsGuard();
     await testRunningBeatsFailureRule();
+    await testClientInterpolationAndFormatting();
     console.log('\n🎉 ALL PIPELINE PROGRESS ENGINE & RELIABILITY TESTS PASSED!');
 }
 

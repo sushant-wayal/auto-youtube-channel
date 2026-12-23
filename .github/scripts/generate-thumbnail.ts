@@ -52,6 +52,8 @@ async function generateThumbnail(videoId: string, scriptData: string) {
         const composer = ThumbnailComposer.getInstance();
 
         let stepNum = 0;
+        let lastPhase: string | null = null;
+        let lastPhaseStartMs = Date.now();
         const result = await composer.compose({
             videoId,
             title: data.script.title,
@@ -62,6 +64,16 @@ async function generateThumbnail(videoId: string, scriptData: string) {
             generateVariations: true,
             onProgress: async (ev) => {
                 if (!tracker) return;
+                const nowMs = Date.now();
+                if (lastPhase === 'gemini_design' && ev.phase !== 'gemini_design') {
+                    await tracker.recordDurationMetric('generateThumbnail:gemini', nowMs - lastPhaseStartMs);
+                } else if (lastPhase === 'backdrop' && ev.phase !== 'backdrop') {
+                    await tracker.recordDurationMetric('generateThumbnail:backdrop', nowMs - lastPhaseStartMs);
+                }
+                if (ev.phase !== lastPhase) {
+                    lastPhase = ev.phase;
+                    lastPhaseStartMs = nowMs;
+                }
                 currentActivity = ev.activity;
                 if (ev.phase === 'primary_upload' && ev.url) {
                     await setMetadata({ thumbnailUrl: ev.url });
@@ -69,15 +81,18 @@ async function generateThumbnail(videoId: string, scriptData: string) {
                 }
                 stepNum = Math.min(6, Math.round((ev.verifiedPct / 100) * 6));
                 const expectedMs =
-                    ev.phase === 'gemini_design' ? expectedGeminiMs :
-                        ev.phase === 'backdrop' ? expectedBackdropMs : undefined;
+                    ev.phase === 'channel_intel' ? 6_000 :
+                        ev.phase === 'gemini_design' ? expectedGeminiMs :
+                            ev.phase === 'backdrop' ? expectedBackdropMs :
+                                ev.phase === 'primary_render' || ev.phase === 'variation_render' ? 10_000 :
+                                    ev.phase === 'primary_upload' || ev.phase === 'variation_upload' ? 6_000 : undefined;
                 await tracker.updateStage('generateThumbnail', {
                     status: 'running',
                     measurability: 'partial',
                     verifiedPct: ev.verifiedPct,
                     activeUnitBasePct: ev.spanPct ? ev.verifiedPct : undefined,
                     activeUnitSpanPct: ev.spanPct,
-                    phaseStartedAt: ev.spanPct ? new Date().toISOString() : undefined,
+                    phaseStartedAt: ev.spanPct ? new Date(nowMs).toISOString() : undefined,
                     expectedPhaseDurationMs: expectedMs,
                     completedUnits: stepNum,
                     totalUnits: 6,

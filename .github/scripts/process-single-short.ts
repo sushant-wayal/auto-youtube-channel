@@ -182,7 +182,20 @@ async function processSingleShort(videoId: string, shortIndex: number, scriptDat
     let activeProvider = initialProvider;
     let fallbackUsed = false;
 
-    const flushShort = async (opts?: { force?: boolean; status?: 'running' | 'retrying' | 'success' | 'failure'; youtubeId?: string; videoUrl?: string; scheduledPublishTime?: string; rank?: number; error?: string; errorRetryable?: boolean }) => {
+    const flushShort = async (opts?: {
+        force?: boolean;
+        status?: 'running' | 'retrying' | 'success' | 'failure';
+        activeUnitBasePct?: number;
+        activeUnitSpanPct?: number;
+        phaseStartedAt?: string;
+        expectedPhaseDurationMs?: number;
+        youtubeId?: string;
+        videoUrl?: string;
+        scheduledPublishTime?: string;
+        rank?: number;
+        error?: string;
+        errorRetryable?: boolean;
+    }) => {
         if (!tracker) return;
         const verifiedPct =
             renderPct * 0.35 +
@@ -194,6 +207,10 @@ async function processSingleShort(videoId: string, shortIndex: number, scriptDat
             shortId,
             status: opts?.status || 'running',
             verifiedPct,
+            activeUnitBasePct: opts?.activeUnitBasePct,
+            activeUnitSpanPct: opts?.activeUnitSpanPct,
+            phaseStartedAt: opts?.phaseStartedAt,
+            expectedPhaseDurationMs: opts?.expectedPhaseDurationMs,
             currentPhase,
             currentActivity,
             provider: activeProvider,
@@ -242,18 +259,53 @@ async function processSingleShort(videoId: string, shortIndex: number, scriptDat
                         currentActivity = `Rendered ${scenesDone}/${totalScenes} scenes`;
                         await flushShort({ force: true });
                     } else if (ev.type === 'render_prep') {
-                        const sub = isAiRender ? 0.30 : 0.05;
+                        const sub = isAiRender ? 0.28 : 0.03;
+                        const base = ((scenesDone + sub) / Math.max(1, totalScenes)) * 35;
                         renderPct = ((scenesDone + sub) / Math.max(1, totalScenes)) * 100;
                         currentActivity = `Scene ${ev.sceneIndex + 1}/${totalScenes}: launching renderer...`;
-                        await flushShort({ force: true });
+                        await flushShort({
+                            force: true,
+                            activeUnitBasePct: base,
+                            activeUnitSpanPct: (0.02 / Math.max(1, totalScenes)) * 35,
+                            phaseStartedAt: new Date().toISOString(),
+                            expectedPhaseDurationMs: 8_000,
+                        });
+                    } else if (ev.type === 'upload' && (ev.uploadRatio ?? 0) === 0) {
+                        const base = ((scenesDone + 0.9) / Math.max(1, totalScenes)) * 35;
+                        currentActivity = `Scene ${ev.sceneIndex + 1}/${totalScenes}: uploading clip...`;
+                        await flushShort({
+                            activeUnitBasePct: base,
+                            activeUnitSpanPct: (0.09 / Math.max(1, totalScenes)) * 35,
+                            phaseStartedAt: new Date().toISOString(),
+                            expectedPhaseDurationMs: 10_000,
+                        });
                     } else if (ev.type === 'frames' && ev.totalFrames) {
+                        const subOffset = isAiRender ? 0.30 : 0.05;
+                        const frameWeight = isAiRender ? 0.45 : 0.65;
                         const sub = ev.frame! / ev.totalFrames;
-                        renderPct = ((scenesDone + sub * 0.7) / Math.max(1, totalScenes)) * 100;
+                        renderPct = ((scenesDone + subOffset + sub * frameWeight) / Math.max(1, totalScenes)) * 100;
                         currentActivity = `Scene ${ev.sceneIndex + 1}/${totalScenes}: frames ${ev.frame}/${ev.totalFrames}`;
                         await flushShort();
+                    } else if (ev.type === 'encode') {
+                        const encodeBase = isAiRender ? 0.75 : 0.70;
+                        const encodeSpan = isAiRender ? 0.15 : 0.20;
+                        renderPct = ((scenesDone + encodeBase + (ev.encodeRatio ?? 0) * encodeSpan) / Math.max(1, totalScenes)) * 100;
+                        currentActivity = `Scene ${ev.sceneIndex + 1}/${totalScenes}: encoding MP4 (${Math.round((ev.encodeRatio ?? 0) * 100)}%)`;
+                        await flushShort();
+                    } else if (ev.type === 'upload' && (ev.uploadRatio ?? 0) > 0) {
+                        renderPct = ((scenesDone + 0.9 + Math.min(1, ev.uploadRatio ?? 0) * 0.1) / Math.max(1, totalScenes)) * 100;
+                        currentActivity = `Scene ${ev.sceneIndex + 1}/${totalScenes}: uploading (${Math.round((ev.uploadRatio ?? 0) * 100)}%)`;
+                        await flushShort();
                     } else if (ev.type === 'ai_html') {
+                        const base = ((scenesDone + 0.05) / Math.max(1, totalScenes)) * 35;
                         currentActivity = `Scene ${ev.sceneIndex + 1}/${totalScenes}: generating AI graphics...`;
-                        await flushShort({ force: true });
+                        await flushShort({
+                            force: true,
+                            activeUnitBasePct: base,
+                            activeUnitSpanPct: (0.25 / Math.max(1, totalScenes)) * 35,
+                            phaseStartedAt: new Date().toISOString(),
+                            expectedPhaseDurationMs: 35_000,
+                        });
                     }
                 },
             });
@@ -310,8 +362,14 @@ async function processSingleShort(videoId: string, shortIndex: number, scriptDat
                     currentActivity = `Voiceover ${voDone}/${totalVo} tracks (${ev.provider.toUpperCase()})`;
                     await flushShort({ force: true });
                 } else if (ev.type === 'scene_start') {
+                    const base = 35 + (voDone / Math.max(1, totalVo)) * 25;
                     currentActivity = `Synthesizing track ${ev.index + 1}/${totalVo} (${ev.provider.toUpperCase()})...`;
-                    await flushShort();
+                    await flushShort({
+                        activeUnitBasePct: base,
+                        activeUnitSpanPct: (0.75 / Math.max(1, totalVo)) * 25,
+                        phaseStartedAt: new Date().toISOString(),
+                        expectedPhaseDurationMs: ev.provider === 'f5' ? 25_000 : 10_000,
+                    });
                 }
             },
         });
@@ -347,7 +405,18 @@ async function processSingleShort(videoId: string, shortIndex: number, scriptDat
                 onProgress: async (ev) => {
                     assemblePct = ev.verifiedPct;
                     currentActivity = ev.activity;
-                    await flushShort({ force: ev.phase === 'complete' });
+                    const isStart = ev.phaseRatio === undefined || ev.phaseRatio === 0;
+                    const base = 60 + (assemblePct / 100) * 25;
+                    const estSpan = isStart && ev.phase !== 'complete'
+                        ? Math.max(0, Math.min(4, 84.5 - base))
+                        : undefined;
+                    await flushShort({
+                        force: ev.phase === 'complete',
+                        activeUnitBasePct: estSpan ? base : undefined,
+                        activeUnitSpanPct: estSpan,
+                        phaseStartedAt: estSpan ? new Date().toISOString() : undefined,
+                        expectedPhaseDurationMs: estSpan ? (ev.phase === 'branding' ? 30_000 : 12_000) : undefined,
+                    });
                 },
             });
             assembledUrl = assembled.outputUrl;
@@ -378,7 +447,27 @@ async function processSingleShort(videoId: string, shortIndex: number, scriptDat
             onProgress: async (ev) => {
                 uploadPct = ev.verifiedPct;
                 currentActivity = ev.activity;
-                await flushShort({ force: ev.phase === 'complete' });
+                const base = 85 + (uploadPct / 100) * 15;
+                const estSpan =
+                    ev.phase === 'download_assets'
+                        ? Math.max(0, 87.5 - base)
+                        : ev.phase === 'playlist_prep'
+                            ? Math.max(0, 88 - base)
+                            : ev.phase === 'yt_upload' && ev.verifiedPct <= 21
+                                ? Math.max(0, 97 - base)
+                                : ev.phase === 'playlist_add'
+                                    ? Math.max(0, 99 - base)
+                                    : undefined;
+                const estMs =
+                    ev.phase === 'download_assets' ? 8_000 :
+                        ev.phase === 'yt_upload' ? 20_000 : 5_000;
+                await flushShort({
+                    force: ev.phase === 'complete',
+                    activeUnitBasePct: estSpan ? base : undefined,
+                    activeUnitSpanPct: estSpan,
+                    phaseStartedAt: estSpan ? new Date().toISOString() : undefined,
+                    expectedPhaseDurationMs: estSpan ? estMs : undefined,
+                });
             },
         });
 

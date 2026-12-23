@@ -90,6 +90,8 @@ async function generateNarration(videoId: string, scriptData: string) {
     const urlsByIndex = new Map<number, string>();
     const perSceneShare = total > 0 ? 100 / total : 100;
     const stageStartMs = Date.now();
+    let f5ModelStartMs: number | null = null;
+    const sceneStartTimes = new Map<number, number>();
     const stopHeartbeat = tracker?.startStageHeartbeat('generateVoiceover', () => currentActivity);
 
     const handleProgress = async (ev: VoiceoverProgressEvent) => {
@@ -131,13 +133,14 @@ async function generateNarration(videoId: string, scriptData: string) {
         }
 
         if (ev.type === 'model_loading') {
+            f5ModelStartMs = Date.now();
             currentActivity = 'Loading F5 neural TTS model...';
             await tracker.updateStage('generateVoiceover', {
                 status: 'running',
                 measurability: 'partial',
                 verifiedPct: basePct,
                 activeUnitBasePct: basePct,
-                activeUnitSpanPct: Math.min(15, 100 - basePct),
+                activeUnitSpanPct: Math.min(8, 100 - basePct),
                 phaseStartedAt: new Date().toISOString(),
                 expectedPhaseDurationMs: expectedF5ModelMs,
                 completedUnits: completedCount,
@@ -153,11 +156,20 @@ async function generateNarration(videoId: string, scriptData: string) {
         }
 
         if (ev.type === 'model_loaded') {
+            if (f5ModelStartMs !== null) {
+                await tracker.recordDurationMetric('generateVoiceover:f5_model', Date.now() - f5ModelStartMs);
+                f5ModelStartMs = null;
+            }
+            const readyPct = Math.max(basePct, 8);
             currentActivity = 'F5 model loaded — starting batch inference...';
             await tracker.updateStage('generateVoiceover', {
                 status: 'running',
                 measurability: 'partial',
-                verifiedPct: Math.max(basePct, 8),
+                verifiedPct: readyPct,
+                activeUnitBasePct: readyPct,
+                activeUnitSpanPct: Math.min(perSceneShare * 0.5, 100 - readyPct),
+                phaseStartedAt: new Date().toISOString(),
+                expectedPhaseDurationMs: expectedPerSceneMs,
                 completedUnits: completedCount,
                 totalUnits: total,
                 currentPhase: 'f5_model_ready',
@@ -171,6 +183,7 @@ async function generateNarration(videoId: string, scriptData: string) {
         }
 
         if (ev.type === 'scene_start') {
+            sceneStartTimes.set(ev.index, Date.now());
             if (unit) {
                 unit.status = 'running';
                 unit.phase = 'synthesize';
@@ -207,6 +220,10 @@ async function generateNarration(videoId: string, scriptData: string) {
                 status: 'retrying',
                 measurability: 'partial',
                 verifiedPct: basePct,
+                activeUnitBasePct: basePct,
+                activeUnitSpanPct: perSceneShare * 0.5,
+                phaseStartedAt: new Date().toISOString(),
+                expectedPhaseDurationMs: 12_000,
                 completedUnits: completedCount,
                 totalUnits: total,
                 currentPhase: 'retrying',
@@ -220,6 +237,11 @@ async function generateNarration(videoId: string, scriptData: string) {
         }
 
         if (ev.type === 'scene_inferred') {
+            const started = sceneStartTimes.get(ev.index);
+            if (started) {
+                await tracker.recordDurationMetric(`generateVoiceover:scene:${ev.provider}`, Date.now() - started);
+                sceneStartTimes.delete(ev.index);
+            }
             // F5 batch inference finished for this scene; local WAV ready for upload
             if (unit) {
                 unit.status = 'running';
@@ -227,11 +249,16 @@ async function generateNarration(videoId: string, scriptData: string) {
                 unit.verifiedPct = 70;
             }
             const inferredCount = units.filter(u => u.status === 'success' || u.phase === 'inferred').length;
+            const inferredPct = Math.min(95, (inferredCount / Math.max(1, total)) * 70);
             currentActivity = `F5 synthesized ${inferredCount}/${total} tracks — awaiting upload...`;
             await tracker.updateStage('generateVoiceover', {
                 status: 'running',
                 measurability: 'partial',
-                verifiedPct: Math.min(95, (inferredCount / Math.max(1, total)) * 70),
+                verifiedPct: inferredPct,
+                activeUnitBasePct: inferredPct,
+                activeUnitSpanPct: Math.max(0, Math.min(perSceneShare * 0.4, 95 - inferredPct)),
+                phaseStartedAt: new Date().toISOString(),
+                expectedPhaseDurationMs: expectedPerSceneMs,
                 completedUnits: completedCount,
                 totalUnits: total,
                 currentPhase: 'f5_inference',
@@ -250,11 +277,16 @@ async function generateNarration(videoId: string, scriptData: string) {
                 unit.phase = 'upload';
                 unit.verifiedPct = 80;
             }
+            const uploadBasePct = Math.max(basePct, (completedCount / Math.max(1, total)) * 100);
             currentActivity = `Uploading track ${ev.index + 1}/${total} to Cloudinary...`;
             await tracker.updateStage('generateVoiceover', {
                 status: 'running',
                 measurability: 'partial',
-                verifiedPct: Math.max(basePct, (completedCount / Math.max(1, total)) * 100),
+                verifiedPct: uploadBasePct,
+                activeUnitBasePct: uploadBasePct,
+                activeUnitSpanPct: Math.max(0, Math.min(perSceneShare * 0.2, 99 - uploadBasePct)),
+                phaseStartedAt: new Date().toISOString(),
+                expectedPhaseDurationMs: 8_000,
                 completedUnits: completedCount,
                 totalUnits: total,
                 currentPhase: 'upload',
@@ -268,6 +300,11 @@ async function generateNarration(videoId: string, scriptData: string) {
         }
 
         if (ev.type === 'scene_done') {
+            const started = sceneStartTimes.get(ev.index);
+            if (started) {
+                await tracker.recordDurationMetric(`generateVoiceover:scene:${ev.provider}`, Date.now() - started);
+                sceneStartTimes.delete(ev.index);
+            }
             completedCount++;
             if (ev.url) {
                 urlsByIndex.set(ev.index, ev.url);

@@ -34,6 +34,8 @@ import {
     StageStatus,
     StageProgressView,
     ShortProgressView,
+    formatProgressPct,
+    interpolatePipelineSummary,
 } from '../services/api';
 import { syncPipelineNotification } from '../services/livePipelineNotification';
 import SkeletonLoader from '../components/SkeletonLoader';
@@ -190,8 +192,8 @@ const renderStagePctAndBadge = (jobState?: JobResult | StageStatus, stage?: Stag
         stage?.measurability === 'unpredictable' && effective === 'running' && pct === 0
             ? 'Live'
             : stage?.isEstimated
-                ? `~${Math.round(pct)}%`
-                : `${Math.round(pct)}%`;
+                ? `~${formatProgressPct(pct, effective === 'running' || effective === 'retrying')}`
+                : formatProgressPct(pct, effective === 'running' || effective === 'retrying');
 
     let badgeEl: React.ReactNode;
     if (isStale) {
@@ -259,6 +261,7 @@ export default function PipelineStatusScreen({ route }: { route?: { params?: { r
     const [refreshing, setRefreshing] = useState(false);
     const [rerunning, setRerunning] = useState(false);
     const [isReconnecting, setIsReconnecting] = useState(false);
+    const [liveNowMs, setLiveNowMs] = useState<number>(() => Date.now());
     const inFlightRef = useRef(false);
     const appStateRef = useRef<AppStateStatus>(AppState.currentState);
 
@@ -449,6 +452,15 @@ export default function PipelineStatusScreen({ route }: { route?: { params?: { r
             sub.remove();
         };
     }, [isRunActiveForPolling, fetchPipeline]);
+
+    // Pure 1s local tick between 10s polls so estimated curves glide smoothly (0 extra Redis/API calls)
+    useEffect(() => {
+        if (!isRunActiveForPolling) return;
+        const tickId = setInterval(() => {
+            if (appStateRef.current === 'active') setLiveNowMs(Date.now());
+        }, 1000);
+        return () => clearInterval(tickId);
+    }, [isRunActiveForPolling]);
 
     const onRefresh = useCallback(() => {
         setRefreshing(true);
@@ -661,7 +673,9 @@ export default function PipelineStatusScreen({ route }: { route?: { params?: { r
         }
     };
 
-    const progress = activeData.progress;
+    const progress = activeData.progress
+        ? interpolatePipelineSummary(activeData.progress, liveNowMs)
+        : undefined;
     const jobsRecord = activeData.jobs || ({} as Record<string, JobResult>);
     const completedJobsCount = progress?.overall.completedStages ?? Object.values(jobsRecord).filter(v => v === 'success').length;
     const runningJobsCount = progress?.overall.runningStages ?? Object.values(jobsRecord).filter(v => v === 'running').length;
@@ -803,7 +817,7 @@ export default function PipelineStatusScreen({ route }: { route?: { params?: { r
                             </Text>
                         </View>
                         <View style={styles.heroPctBadge}>
-                            <Text style={styles.heroPctBadgeText}>{Math.round(overallDisplayPct)}%</Text>
+                            <Text style={styles.heroPctBadgeText}>{formatProgressPct(overallDisplayPct, isPipelineRunningState)}</Text>
                         </View>
                         <Text style={styles.heroStagesComplete}>
                             {completedJobsCount} of {totalStagesCount} Stages

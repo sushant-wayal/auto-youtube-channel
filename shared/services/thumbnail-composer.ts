@@ -155,16 +155,16 @@ export class ThumbnailComposer {
         console.error(`🎨 Theme Color: ${design.themeColor}`);
 
         // 3. Fetch high-definition backdrop (FLUX.1 -> Pexels -> Curated 4K)
-        await onProgress?.({ phase: 'backdrop', verifiedPct: 30, spanPct: 15, activity: 'Generating/fetching backdrop artwork...' });
-        const bgImageUrl = await this.fetchBackdrop(design.fluxPrompt, design.pexelsQuery);
+        await onProgress?.({ phase: 'backdrop', verifiedPct: 30, spanPct: 9, activity: 'Generating AI backdrop via FLUX.1...' });
+        const bgImageUrl = await this.fetchBackdrop(design.fluxPrompt, design.pexelsQuery, onProgress);
 
         // 4. Render HTML canvas to JPEG via Puppeteer
-        await onProgress?.({ phase: 'primary_render', verifiedPct: 45, activity: 'Rendering primary thumbnail via Puppeteer...' });
+        await onProgress?.({ phase: 'primary_render', verifiedPct: 45, spanPct: 15, activity: 'Rendering primary thumbnail via Puppeteer...' });
         const html = this.buildHtml(design, bgImageUrl);
         const localPath = await this.renderToImage(videoId, html);
 
         // 5. Upload to Cloudinary
-        await onProgress?.({ phase: 'primary_upload', verifiedPct: 60, activity: 'Uploading primary thumbnail...' });
+        await onProgress?.({ phase: 'primary_upload', verifiedPct: 60, spanPct: generateVariations ? 15 : 35, activity: 'Uploading primary thumbnail...' });
         console.error(`☁️ Uploading primary thumbnail to Cloudinary...`);
         const cloudinaryService = CloudinaryService.getInstance();
         const uploadResult = await cloudinaryService.uploadImage(
@@ -202,9 +202,11 @@ export class ThumbnailComposer {
                 try {
                     const altArch = alternativeArchetypes[i];
                     const base = 75 + (i / Math.max(1, varCount)) * 25;
+                    const varSpan = 25 / Math.max(1, varCount);
                     await onProgress?.({
                         phase: 'variation_render',
                         verifiedPct: base,
+                        spanPct: varSpan * 0.7,
                         activity: `Rendering A/B variation ${i + 1}/${varCount} (${altArch})...`,
                     });
                     console.error(`🧪 Generating Test & Compare variation #${i + 1} (${altArch})...`);
@@ -215,6 +217,12 @@ export class ThumbnailComposer {
                     };
                     const altHtml = this.buildHtml(altDesign, bgImageUrl);
                     const altLocalPath = await this.renderToImage(`${videoId}-var${i + 1}`, altHtml);
+                    await onProgress?.({
+                        phase: 'variation_upload',
+                        verifiedPct: base + varSpan * 0.7,
+                        spanPct: varSpan * 0.28,
+                        activity: `Uploading A/B variation ${i + 1}/${varCount}...`,
+                    });
                     const altUpload = await cloudinaryService.uploadImage(
                         altLocalPath,
                         'thumbnails',
@@ -470,7 +478,11 @@ Return STRICT JSON only matching this schema:
      * 2. Pexels API (if key available)
      * 3. Curated 4K Dark Tech Photography (local fallback)
      */
-    private async fetchBackdrop(fluxPrompt: string, pexelsQuery: string): Promise<string> {
+    private async fetchBackdrop(
+        fluxPrompt: string,
+        pexelsQuery: string,
+        onProgress?: (event: ThumbnailComposeProgressEvent) => void | Promise<void>
+    ): Promise<string> {
         const randomFallback = FALLBACK_BACKGROUNDS[Math.floor(Math.random() * FALLBACK_BACKGROUNDS.length)];
 
         // 1. Try Pollinations FLUX.1 (Free, stunning, zero API key)
@@ -497,6 +509,7 @@ Return STRICT JSON only matching this schema:
         // 2. Try Pexels API
         const pexelsKey = process.env.PEXELS_API_KEY;
         if (pexelsKey) {
+            await onProgress?.({ phase: 'backdrop', verifiedPct: 39, spanPct: 5, activity: 'FLUX unavailable — searching Pexels backdrop...' });
             try {
                 const url = `https://api.pexels.com/v1/search?query=${encodeURIComponent(pexelsQuery)}&per_page=5&orientation=landscape`;
                 const res = await fetch(url, { headers: { Authorization: pexelsKey } });

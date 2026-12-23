@@ -11,6 +11,7 @@ import type {
     StageStatus,
     VisibleStageId,
 } from '@/lib/pipeline-progress/types';
+import { formatProgressPct, interpolatePipelineSummary } from '@/lib/pipeline-progress/estimator';
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
 import { Button } from '@/components/ui/button';
 import { Label } from '@/components/ui/label';
@@ -671,6 +672,7 @@ function PipelineSection() {
     const [error, setError] = useState<string | null>(null);
     const [rerunning, setRerunning] = useState(false);
     const [rerunMsg, setRerunMsg] = useState<{ type: 'error' | 'success' | 'info'; text: string } | null>(null);
+    const [liveNowMs, setLiveNowMs] = useState<number>(() => Date.now());
     const inFlightRef = useRef(false);
 
     const load = useCallback(async (isBackground = false) => {
@@ -731,7 +733,9 @@ function PipelineSection() {
         setLoading(false);
     };
 
-    const progress = status?.progress;
+    const progress = status?.progress
+        ? interpolatePipelineSummary(status.progress, liveNowMs)
+        : undefined;
     const jobsRecord = (status?.jobs || {}) as Record<string, JobResult>;
     const completedJobsCount = progress?.overall.completedStages ?? Object.values(jobsRecord).filter(v => v === 'success').length;
     const runningJobsCount = progress?.overall.runningStages ?? Object.values(jobsRecord).filter(v => v === 'running').length;
@@ -792,6 +796,15 @@ function PipelineSection() {
             document.removeEventListener('visibilitychange', handleVisibilityChange);
         };
     }, [hasActiveRun, load]);
+
+    // Pure 1s local tick between 10s polls so estimated curves glide smoothly (0 extra Redis/API calls)
+    useEffect(() => {
+        if (!hasActiveRun) return;
+        const tickId = setInterval(() => {
+            if (!document.hidden) setLiveNowMs(Date.now());
+        }, 1000);
+        return () => clearInterval(tickId);
+    }, [hasActiveRun]);
 
     const stageView = (id: VisibleStageId) => progress?.stages?.[id];
     const assembleCompleted = (stageView('assembleLongForm')?.status ?? status?.jobs?.assembleLongForm) === 'success';
@@ -1030,7 +1043,7 @@ function PipelineSection() {
                                                 : 'Pipeline Succeeded ✅'}
                                         </p>
                                         <span className="text-xs px-2.5 py-0.5 rounded-full font-bold bg-white border text-gray-900 shadow-2xs font-mono">
-                                            {Math.round(overallDisplayPct)}%
+                                            {formatProgressPct(overallDisplayPct, isRunning)}
                                         </span>
                                         <span className="text-xs px-2 py-0.5 rounded-full font-medium bg-white/80 border text-gray-700 shadow-2xs">
                                             {completedJobsCount} of {totalStagesCount} Stages Complete
@@ -1180,8 +1193,8 @@ function PipelineSection() {
                                         st?.measurability === 'unpredictable' && st.status === 'running' && displayPct === 0
                                             ? 'Active'
                                             : st?.isEstimated
-                                                ? `~${Math.round(displayPct)}%`
-                                                : `${Math.round(displayPct)}%`;
+                                                ? `~${formatProgressPct(displayPct, st.status === 'running' || st.status === 'retrying')}`
+                                                : formatProgressPct(displayPct, st?.status === 'running' || st?.status === 'retrying');
 
                                     return (
                                         <AccordionItem key={job.key} value={job.key} className="border-0 last:border-0">

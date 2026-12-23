@@ -15,8 +15,9 @@ import {
 export const PIPELINE_TTL_SECONDS = 60 * 60 * 24 * 7; // 7 days
 export const METRICS_TTL_SECONDS = 60 * 60 * 24 * 30; // 30 days
 export const DEFAULT_HEARTBEAT_INTERVAL_MS = 60_000;
-const LIVE_UPDATE_MIN_PCT_DELTA = 5;
-const LIVE_UPDATE_MIN_INTERVAL_MS = 20_000;
+const LIVE_UPDATE_MIN_PCT_DELTA = 2;
+const LIVE_UPDATE_MIN_INTERVAL_MS = 30_000;
+const LIVE_UPDATE_HEARTBEAT_NUDGE_MS = 60_000;
 
 export function runMetaKey(runId: string): string {
     return `pipeline:run:${runId}:meta`;
@@ -42,6 +43,16 @@ export function metricDurationsKey(metricKey: string): string {
 
 export function hashText(value: string): string {
     return crypto.createHash('sha256').update(value).digest('hex').slice(0, 16);
+}
+
+function existingHasEstimate(input: StageUpdateInput): boolean {
+    return Boolean(
+        input.measurability !== 'unpredictable' &&
+        input.phaseStartedAt &&
+        input.expectedPhaseDurationMs &&
+        input.activeUnitSpanPct &&
+        input.activeUnitSpanPct > 0
+    );
 }
 
 /**
@@ -263,7 +274,14 @@ export class PipelineProgressTracker {
      * Best-effort, Redis-minimal webhook to /api/pipeline-live-update.
      * Gated in memory (0 extra Redis commands) so heartbeats and tiny % ticks never hit the backend.
      */
-    private notifyLiveUpdate(options?: { key?: string; status?: StageStatus; phase?: string; pct?: number; force?: boolean }): void {
+    private notifyLiveUpdate(options?: {
+        key?: string;
+        status?: StageStatus;
+        phase?: string;
+        pct?: number;
+        force?: boolean;
+        allowHeartbeatNudge?: boolean;
+    }): void {
         const domain = (process.env.WEBSITE_DOMAIN || '').trim().replace(/\/+$/, '');
         const secret = (process.env.PIPELINE_WEBHOOK_SECRET || '').trim();
         if (!domain || !secret || typeof fetch !== 'function') return;
@@ -276,7 +294,11 @@ export class PipelineProgressTracker {
         const pct = typeof options?.pct === 'number' ? Math.round(options.pct) : 0;
 
         let shouldForce = Boolean(options?.force);
-        if (!shouldForce && status) {
+        if (!shouldForce && options?.allowHeartbeatNudge) {
+            if (nowMs - this.lastLiveNotifyAt < LIVE_UPDATE_HEARTBEAT_NUDGE_MS) {
+                return;
+            }
+        } else if (!shouldForce && status) {
             const isStatusTransition = !prev || prev.status !== status;
             if (isStatusTransition) {
                 // Only force-bypass backend throttle on terminal/top-level stage transitions;
@@ -462,6 +484,15 @@ export class PipelineProgressTracker {
                     status: input.status,
                     phase: input.currentPhase,
                     pct: record.verifiedPct,
+                });
+            } else if (existingHasEstimate(input)) {
+                // Nudge Live Update during silent blocking phases so estimated progress advances on Android
+                this.notifyLiveUpdate({
+                    key: `stage:${stageId}`,
+                    status: input.status,
+                    phase: input.currentPhase,
+                    pct: record.verifiedPct,
+                    allowHeartbeatNudge: true,
                 });
             }
         }

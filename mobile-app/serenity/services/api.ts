@@ -61,6 +61,10 @@ export type StageProgressView = {
     estimatedPct: number;
     displayPct: number;
     isEstimated: boolean;
+    activeUnitBasePct?: number;
+    activeUnitSpanPct?: number;
+    phaseStartedAt?: string;
+    expectedPhaseDurationMs?: number;
     completedUnits: number;
     totalUnits: number;
     currentPhase?: string;
@@ -87,6 +91,10 @@ export type ShortProgressView = {
     estimatedPct: number;
     displayPct: number;
     isEstimated: boolean;
+    activeUnitBasePct?: number;
+    activeUnitSpanPct?: number;
+    phaseStartedAt?: string;
+    expectedPhaseDurationMs?: number;
     currentPhase?: string;
     currentActivity: string;
     provider?: string;
@@ -136,6 +144,132 @@ export type PipelineProgressSummary = {
         items: ShortProgressView[];
     };
 };
+
+const VISIBLE_STAGE_KEYS: VisibleStageId[] = [
+    'populateIdeas',
+    'generateScript',
+    'renderScenes',
+    'generateVoiceover',
+    'assembleLongForm',
+    'generateThumbnail',
+    'uploadYoutube',
+    'shortsProcessing',
+];
+
+export function formatProgressPct(pct: number, showDecimal: boolean): string {
+    const safe = Math.max(0, Math.min(100, Number(pct) || 0));
+    if (!showDecimal || safe === 0 || safe >= 100) return `${Math.round(safe)}%`;
+    return `${safe.toFixed(1)}%`;
+}
+
+function boundedCurve(elapsedMs: number, expectedMs: number): number {
+    if (!Number.isFinite(elapsedMs) || elapsedMs <= 0 || !Number.isFinite(expectedMs) || expectedMs <= 0) return 0;
+    const ratio = elapsedMs / expectedMs;
+    if (ratio <= 1) return 0.88 * (1 - Math.exp(-1.55 * ratio));
+    const atExp = 0.88 * (1 - Math.exp(-1.55));
+    return Math.min(0.92, atExp + (0.92 - atExp) * (1 - Math.exp(-0.5 * (ratio - 1))));
+}
+
+function evalLocalHybrid(
+    entry: {
+        status: StageStatus;
+        measurability?: StageProgressView['measurability'];
+        verifiedPct: number;
+        activeUnitBasePct?: number;
+        activeUnitSpanPct?: number;
+        phaseStartedAt?: string;
+        expectedPhaseDurationMs?: number;
+        heartbeat: HeartbeatStatus;
+    },
+    nowMs: number
+): { verifiedPct: number; estimatedPct: number; displayPct: number; isEstimated: boolean; heartbeat: HeartbeatStatus } {
+    const beatMs = entry.heartbeat.lastBeatAt ? Date.parse(entry.heartbeat.lastBeatAt) : NaN;
+    const ageMs = Number.isFinite(beatMs) ? Math.max(0, nowMs - beatMs) : null;
+    const isStale = ageMs !== null && ageMs > entry.heartbeat.staleAfterMs;
+    const hb: HeartbeatStatus = { ...entry.heartbeat, ageMs, state: ageMs === null ? 'unknown' : isStale ? 'stale' : 'alive' };
+
+    const clampedV = Math.max(0, Math.min(100, Number(entry.verifiedPct) || 0));
+    if (
+        entry.measurability === 'unpredictable' ||
+        !entry.phaseStartedAt ||
+        !entry.expectedPhaseDurationMs ||
+        !entry.activeUnitSpanPct ||
+        entry.activeUnitSpanPct <= 0
+    ) {
+        const r = Math.round(clampedV * 10) / 10;
+        return { verifiedPct: r, estimatedPct: 0, displayPct: r, isEstimated: false, heartbeat: hb };
+    }
+    const startMs = Date.parse(entry.phaseStartedAt);
+    if (!Number.isFinite(startMs)) {
+        const r = Math.round(clampedV * 10) / 10;
+        return { verifiedPct: r, estimatedPct: 0, displayPct: r, isEstimated: false, heartbeat: hb };
+    }
+    const effectiveNow = isStale && Number.isFinite(beatMs) ? Math.max(startMs, beatMs) : nowMs;
+    const ratio = boundedCurve(Math.max(0, effectiveNow - startMs), entry.expectedPhaseDurationMs);
+    const base = Math.max(clampedV, entry.activeUnitBasePct ?? clampedV);
+    const estDelta = Math.max(0, Math.min(99, base + ratio * entry.activeUnitSpanPct) - clampedV);
+    const vR = Math.round(clampedV * 10) / 10;
+    const eR = Math.round(estDelta * 10) / 10;
+    return { verifiedPct: vR, estimatedPct: eR, displayPct: Math.min(99, Math.round((vR + eR) * 10) / 10), isEstimated: eR > 0, heartbeat: hb };
+}
+
+/**
+ * Pure 1s client-side interpolation reusing server phase anchors (0 extra Redis/API calls).
+ * Freezes automatically when heartbeat goes stale.
+ */
+export function interpolatePipelineSummary(summary: PipelineProgressSummary, nowMs: number): PipelineProgressSummary {
+    if (summary.overallStatus !== 'running') return summary;
+    const nextStages = { ...summary.stages };
+    let changed = false;
+    const nextShorts = summary.shortsProgress.items.map(item => {
+        if (item.status !== 'running' && item.status !== 'retrying') return item;
+        const res = evalLocalHybrid(item, nowMs);
+        if (res.displayPct !== item.displayPct || res.heartbeat.state !== item.heartbeat.state) {
+            changed = true;
+            return { ...item, ...res };
+        }
+        return item;
+    });
+    for (const id of VISIBLE_STAGE_KEYS) {
+        const st = summary.stages[id];
+        if (!st || (st.status !== 'running' && st.status !== 'retrying')) continue;
+        if (id === 'shortsProcessing' && nextShorts.length > 0) {
+            const vPct = Math.round((nextShorts.reduce((a, s) => a + s.verifiedPct, 0) / nextShorts.length) * 10) / 10;
+            const ePct = Math.round((nextShorts.reduce((a, s) => a + s.estimatedPct, 0) / nextShorts.length) * 10) / 10;
+            const done = nextShorts.filter(s => s.status === 'success').length;
+            const dPct = Math.min(done === nextShorts.length ? 100 : 99, Math.round((vPct + ePct) * 10) / 10);
+            if (dPct !== st.displayPct) {
+                changed = true;
+                nextStages[id] = { ...st, verifiedPct: vPct, estimatedPct: ePct, displayPct: dPct, isEstimated: ePct > 0 };
+            }
+            continue;
+        }
+        const res = evalLocalHybrid(st, nowMs);
+        if (res.displayPct !== st.displayPct || res.heartbeat.state !== st.heartbeat.state) {
+            changed = true;
+            nextStages[id] = { ...st, ...res };
+        }
+    }
+    if (!changed) return summary;
+    let ovV = 0;
+    let ovE = 0;
+    const staleStages: string[] = [];
+    for (const id of VISIBLE_STAGE_KEYS) {
+        const s = nextStages[id];
+        ovV += (s.weightPct * s.verifiedPct) / 100;
+        ovE += (s.weightPct * s.estimatedPct) / 100;
+        if (s.heartbeat.state === 'stale') staleStages.push(s.label);
+    }
+    const vR = Math.min(99, Math.round(ovV * 10) / 10);
+    const eR = Math.round(ovE * 10) / 10;
+    const dR = Math.min(99, Math.round((vR + eR) * 10) / 10);
+    return {
+        ...summary,
+        stages: nextStages,
+        overall: { ...summary.overall, verifiedPct: vR, estimatedPct: eR, displayPct: dR, hasStaleWorker: staleStages.length > 0, staleStages },
+        shortsProgress: { ...summary.shortsProgress, verifiedPct: nextStages.shortsProcessing.verifiedPct, estimatedPct: nextStages.shortsProcessing.estimatedPct, displayPct: nextStages.shortsProcessing.displayPct, items: nextShorts },
+    };
+}
 
 export type ShortResult = {
     shortIndex: number;

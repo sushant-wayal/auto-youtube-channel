@@ -154,6 +154,10 @@ export interface StageProgressView {
     estimatedPct: number;
     displayPct: number;
     isEstimated: boolean;
+    activeUnitBasePct?: number;
+    activeUnitSpanPct?: number;
+    phaseStartedAt?: string;
+    expectedPhaseDurationMs?: number;
     completedUnits: number;
     totalUnits: number;
     currentPhase?: string;
@@ -180,6 +184,10 @@ export interface ShortProgressView {
     estimatedPct: number;
     displayPct: number;
     isEstimated: boolean;
+    activeUnitBasePct?: number;
+    activeUnitSpanPct?: number;
+    phaseStartedAt?: string;
+    expectedPhaseDurationMs?: number;
     currentPhase?: string;
     currentActivity: string;
     provider?: string;

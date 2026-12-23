@@ -207,10 +207,28 @@ async function uploadVideo(videoUrl: string, scriptData: string, thumbnailUrl?: 
                 const substeps = buildUploadSubsteps(ev.phase, ev.verifiedPct, hasThumb);
                 const completedSub = substeps.filter(s => s.status === 'success').length;
                 const isMilestone = ev.phase !== 'yt_upload' || ev.verifiedPct >= 85 || ev.verifiedPct <= 21;
+                const phaseEstimate =
+                    ev.phase === 'download_assets'
+                        ? { span: Math.max(0, (ev.verifiedPct >= 10 ? 15 : 12) - ev.verifiedPct), expectedMs: ev.verifiedPct >= 10 ? 5_000 : 12_000 }
+                        : ev.phase === 'playlist_prep'
+                            ? { span: Math.max(0, 19 - ev.verifiedPct), expectedMs: 5_000 }
+                            : ev.phase === 'yt_upload' && ev.verifiedPct <= 21
+                                ? { span: Math.max(0, 84 - ev.verifiedPct), expectedMs: 30_000 }
+                                : ev.phase === 'set_thumbnail' && ev.verifiedPct < 94
+                                    ? { span: Math.max(0, 94 - ev.verifiedPct), expectedMs: 8_000 }
+                                    : ev.phase === 'playlist_add'
+                                        ? { span: Math.max(0, 99 - ev.verifiedPct), expectedMs: 5_000 }
+                                        : ev.phase === 'complete' && ev.verifiedPct < 100
+                                            ? { span: Math.max(0, 99 - ev.verifiedPct), expectedMs: 3_000 }
+                                            : null;
                 await tracker.updateStage('uploadYoutube', {
                     status: 'running',
                     measurability: 'direct',
                     verifiedPct: ev.verifiedPct,
+                    activeUnitBasePct: phaseEstimate && phaseEstimate.span > 0 ? ev.verifiedPct : undefined,
+                    activeUnitSpanPct: phaseEstimate && phaseEstimate.span > 0 ? phaseEstimate.span : undefined,
+                    phaseStartedAt: phaseEstimate && phaseEstimate.span > 0 ? new Date().toISOString() : undefined,
+                    expectedPhaseDurationMs: phaseEstimate && phaseEstimate.span > 0 ? phaseEstimate.expectedMs : undefined,
                     completedUnits: completedSub,
                     totalUnits: 4,
                     currentPhase: ev.phase,

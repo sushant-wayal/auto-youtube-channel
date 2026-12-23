@@ -169,6 +169,10 @@ function buildShortViews(
                 caption: s.caption,
                 status,
                 ...pcts,
+                activeUnitBasePct: s.activeUnitBasePct,
+                activeUnitSpanPct: s.activeUnitSpanPct,
+                phaseStartedAt: s.phaseStartedAt,
+                expectedPhaseDurationMs: s.expectedPhaseDurationMs,
                 currentPhase: s.currentPhase,
                 currentActivity:
                     s.currentActivity ||
@@ -252,6 +256,10 @@ function buildStageView(
         measurability,
         weightPct: Math.round(weightPct * 10) / 10,
         ...pcts,
+        activeUnitBasePct: raw?.activeUnitBasePct,
+        activeUnitSpanPct: raw?.activeUnitSpanPct,
+        phaseStartedAt: raw?.phaseStartedAt,
+        expectedPhaseDurationMs: raw?.expectedPhaseDurationMs,
         completedUnits: raw?.completedUnits ?? (status === 'success' ? Math.max(1, fallbackUnits.total) : fallbackUnits.completed),
         totalUnits: raw?.totalUnits ?? fallbackUnits.total,
         currentPhase: raw?.currentPhase,

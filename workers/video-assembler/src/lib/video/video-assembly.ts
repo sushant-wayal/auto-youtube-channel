@@ -145,7 +145,8 @@ export class VideoAssemblyService {
                 verifiedPct: sceneBasePct,
                 sceneIndex: i,
                 totalScenes: totalClips,
-                activity: `Downloading scene ${i + 1}/${totalClips} assets...`,
+                phaseRatio: 0,
+                activity: `Downloading scene ${i + 1}/${totalClips} video...`,
             });
 
             // Download clip
@@ -159,6 +160,14 @@ export class VideoAssemblyService {
             let sceneAudioDuration: number;
 
             console.error(`  ⬇️  Processing scene ${i + 1} audio...`);
+            await input.onProgress?.({
+                phase: 'scene_prep',
+                verifiedPct: sceneBasePct + sceneSpanPct * 0.12,
+                sceneIndex: i,
+                totalScenes: totalClips,
+                phaseRatio: 0.12,
+                activity: `Preparing scene ${i + 1}/${totalClips} audio...`,
+            });
 
             // Check if we have a narration audio URL and if the scene has narration
             const hasNarrationAudio = !!(input.narrationAudios && input.narrationAudios[i]);
@@ -197,10 +206,10 @@ export class VideoAssemblyService {
                     const ratio = Math.max(0, Math.min(1, outTimeMs / (targetDuration * 1000)));
                     void input.onProgress?.({
                         phase: 'scene_prep',
-                        verifiedPct: sceneBasePct + sceneSpanPct * (0.2 + ratio * 0.5),
+                        verifiedPct: sceneBasePct + sceneSpanPct * (0.22 + ratio * 0.48),
                         sceneIndex: i,
                         totalScenes: input.clips.length,
-                        phaseRatio: ratio,
+                        phaseRatio: 0.22 + ratio * 0.48,
                         activity: `Normalizing scene ${i + 1}/${input.clips.length} (${Math.round(ratio * 100)}%)...`,
                     });
                 }
@@ -212,6 +221,14 @@ export class VideoAssemblyService {
             let finalSceneAudio = sceneAudio;
 
             if (sceneSoundEvents.length > 0) {
+                await input.onProgress?.({
+                    phase: 'scene_prep',
+                    verifiedPct: sceneBasePct + sceneSpanPct * 0.70,
+                    sceneIndex: i,
+                    totalScenes: input.clips.length,
+                    phaseRatio: 0.70,
+                    activity: `Mixing ${sceneSoundEvents.length} SFX event(s) for scene ${i + 1}/${input.clips.length}...`,
+                });
                 console.error(`  🎶 Applying ${sceneSoundEvents.length} SFX event(s) to scene ${i + 1}...`);
                 const sfxLayerPath = path.join(outputDir, `sfx_layer_${i}.wav`);
                 const sfxMixedAudio = path.join(outputDir, `scene_audio_sfx_${i}.wav`);
@@ -237,8 +254,26 @@ export class VideoAssemblyService {
             }
 
             console.error(`  🔊 Attaching audio to scene ${i + 1}...`);
+            await input.onProgress?.({
+                phase: 'scene_prep',
+                verifiedPct: sceneBasePct + sceneSpanPct * 0.85,
+                sceneIndex: i,
+                totalScenes: input.clips.length,
+                phaseRatio: 0.85,
+                activity: `Attaching audio to scene ${i + 1}/${input.clips.length}...`,
+            });
             const sceneWithAudio = path.join(outputDir, `scene_with_audio_${i}.mp4`);
-            await this.addAudioToVideo(sceneVideo, finalSceneAudio, sceneWithAudio);
+            await this.addAudioToVideo(sceneVideo, finalSceneAudio, sceneWithAudio, (outTimeMs, totalMs) => {
+                const ratio = totalMs > 0 ? Math.max(0, Math.min(1, outTimeMs / totalMs)) : 0;
+                void input.onProgress?.({
+                    phase: 'scene_prep',
+                    verifiedPct: sceneBasePct + sceneSpanPct * (0.85 + ratio * 0.14),
+                    sceneIndex: i,
+                    totalScenes: input.clips.length,
+                    phaseRatio: 0.85 + ratio * 0.14,
+                    activity: `Attaching audio to scene ${i + 1}/${input.clips.length} (${Math.round(ratio * 100)}%)...`,
+                });
+            });
 
             preparedSceneClips.push(sceneWithAudio);
 
@@ -247,6 +282,7 @@ export class VideoAssemblyService {
                 verifiedPct: ((i + 1) / Math.max(1, input.clips.length)) * 45,
                 sceneIndex: i,
                 totalScenes: input.clips.length,
+                phaseRatio: 1,
                 activity: `Prepared scene ${i + 1}/${input.clips.length}`,
             });
 
@@ -456,19 +492,26 @@ export class VideoAssemblyService {
      */
     async compressVideoToLimit(
         inputPath: string,
-        maxSizeBytes: number
+        maxSizeBytes: number,
+        onProgress?: (crf: number, ratio: number) => void
     ): Promise<{ outputPath: string; bytes: number; crf: number }> {
         const targetBytes = Math.floor(maxSizeBytes * 0.98);
         const outputPath = path.join(
             path.dirname(inputPath),
             `${path.basename(inputPath, path.extname(inputPath))}_cloudinary.mp4`
         );
+        const totalDurationMs = onProgress
+            ? Math.max(1000, (await getVideoDuration(inputPath).catch(() => 60)) * 1000)
+            : 0;
 
         for (const crf of [22, 24, 26, 28]) {
             console.error(`📦 Compressing oversized final video with H.264 CRF ${crf} to fit the Cloudinary account limit...`);
             await runFFmpeg({
                 inputs: [inputPath],
                 output: outputPath,
+                onProgress: onProgress
+                    ? (outTimeMs) => onProgress(crf, Math.max(0, Math.min(1, outTimeMs / totalDurationMs)))
+                    : undefined,
                 args: [
                     '-map', '0:v:0',
                     '-map', '0:a:0?',
@@ -930,12 +973,14 @@ export class VideoAssemblyService {
     async addAudioToVideo(
         videoPath: string,
         audioPath: string,
-        outputPath: string
+        outputPath: string,
+        onProgress?: (outTimeMs: number, totalMs: number) => void
     ): Promise<void> {
         // Get durations of both inputs
         const videoDuration = await getVideoDuration(videoPath);
         const audioDuration = await getVideoDuration(audioPath);
         const maxDuration = Math.max(videoDuration, audioDuration);
+        const maxDurationMs = Math.max(1000, maxDuration * 1000);
 
         console.error(`    Video: ${videoDuration.toFixed(2)}s, Audio: ${audioDuration.toFixed(2)}s, Output: ${maxDuration.toFixed(2)}s`);
 
@@ -946,6 +991,7 @@ export class VideoAssemblyService {
             await runFFmpeg({
                 inputs: [videoPath],
                 output: extendedVideo,
+                onProgress: onProgress ? (outTimeMs) => onProgress(outTimeMs * 0.85, maxDurationMs) : undefined,
                 args: [
                     "-threads", "1",
                     "-filter:v", `tpad=stop_mode=clone:stop_duration=${audioDuration - videoDuration}`,
@@ -959,6 +1005,7 @@ export class VideoAssemblyService {
             await runFFmpeg({
                 inputs: [extendedVideo, audioPath],
                 output: outputPath,
+                onProgress: onProgress ? (outTimeMs) => onProgress(maxDurationMs * 0.85 + outTimeMs * 0.15, maxDurationMs) : undefined,
                 args: [
                     "-threads", "1",
                     "-c:v", "copy",

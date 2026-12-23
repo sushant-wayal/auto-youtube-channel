@@ -56,6 +56,10 @@ async function checkQueueAndPopulate(): Promise<void> {
             status: 'running',
             measurability: 'partial',
             verifiedPct: 5,
+            activeUnitBasePct: 5,
+            activeUnitSpanPct: 9,
+            phaseStartedAt: new Date().toISOString(),
+            expectedPhaseDurationMs: 8_000,
             completedUnits: 0,
             totalUnits: 1,
             currentPhase: 'audit',
@@ -80,6 +84,10 @@ async function checkQueueAndPopulate(): Promise<void> {
                 status: 'running',
                 measurability: 'partial',
                 verifiedPct: 15,
+                activeUnitBasePct: 15,
+                activeUnitSpanPct: 4.5,
+                phaseStartedAt: new Date().toISOString(),
+                expectedPhaseDurationMs: 15_000,
                 completedUnits: 0,
                 totalUnits: 1,
                 currentPhase: 'series_strategist',
@@ -120,7 +128,23 @@ async function checkQueueAndPopulate(): Promise<void> {
             console.error(`📚 Scheduling up to ${slotsToFill} series episode(s) to maintain healthy queue balance...`);
             while (currentSeriesCount < MAX_SERIES_IN_QUEUE && currentSize < TARGET_QUEUE_SIZE) {
                 try {
+                    const basePct = slotsNeeded > 0 ? 20 + (addedTopics.length / slotsNeeded) * 75 : 20;
+                    const spanPct = slotsNeeded > 0 ? 75 / slotsNeeded : 75;
                     currentActivity = `Scheduling series episode (${addedTopics.length + 1}/${slotsNeeded})...`;
+                    await tracker?.updateStage('populateIdeas', {
+                        status: 'running',
+                        measurability: 'partial',
+                        verifiedPct: Math.min(95, basePct),
+                        activeUnitBasePct: Math.min(95, basePct),
+                        activeUnitSpanPct: Math.max(0, Math.min(spanPct, 95 - basePct)),
+                        phaseStartedAt: new Date().toISOString(),
+                        expectedPhaseDurationMs: 20_000,
+                        completedUnits: addedTopics.length,
+                        totalUnits: Math.max(1, slotsNeeded),
+                        currentPhase: 'schedule_series',
+                        currentActivity,
+                        staleAfterMs: 120_000,
+                    }, { force: true });
                     const scheduledSeries = await seriesManager.scheduleNextEpisode();
                     if (scheduledSeries && typeof scheduledSeries === 'object' && scheduledSeries.topic) {
                         console.error(`✅ Scheduled series episode: "${scheduledSeries.topic}" (Series: ${scheduledSeries.seriesTitle || 'Active'})`);
