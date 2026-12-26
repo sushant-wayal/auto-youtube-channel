@@ -2,7 +2,7 @@
   "expo": {
     "name": "Serenity",
     "slug": "dashboard-app",
-    "version": "1.0.1",
+    "version": "2.11.2",
     "orientation": "portrait",
     "userInterfaceStyle": "dark",
     "icon": "./assets/images/icon.png",
@@ -44,7 +44,7 @@
       "expo-asset",
       "./plugins/withPipelineLiveUpdates"
     ],
-    "runtimeVersion": "1.0.1",
+    "runtimeVersion": "2.11.2",
     "updates": {
       "url": "https://u.expo.dev/294f6e06-d643-47b7-92a6-8701a374abf0",
       "enabled": true,

@@ -1,0 +1,10 @@
+# Repository Agent Instructions
+
+## Serenity Mobile App Versioning
+
+Baseline: `mobile-app/serenity` is versioned at **`2.11.2`** (Serenity Studio redesign `63aff9d` = `2.0.0`, then 1 SemVer bump per mobile-affecting change/commit).
+
+- **Always bump the version in the same change/commit** whenever a change affects the Serenity mobile app — either under `mobile-app/serenity/**` or in backend/shared code consumed by the mobile app (APIs, push notifications, or live progress updates).
+- Before bumping, read and follow the [serenity-versioning](.agents/skills/serenity-versioning/SKILL.md) skill for exact SemVer classification, the 4 files to keep in sync, and the `runtimeVersion` OTA safety rule.
+- **Do not bump** for `docs`, `chore`, `ci`, `build`, `assets`-only, lockfile syncs, tests, `motioncraft-landing/**`, or web/worker-only changes with zero mobile impact.
+- **Do not bump `runtimeVersion` / `expo_runtime_version`** on JS/TS/UI-only or backend-only changes — only when native binary code, config plugins, `android/`, permissions, or native dependencies change (otherwise EAS OTA stops reaching installed APKs).
