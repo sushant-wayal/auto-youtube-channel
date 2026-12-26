@@ -20,6 +20,7 @@ export async function renderScenes({
     videoId,
     measuredDurations,
     wordTimingsByScene,
+    skipSharedSceneList = false,
     onProgress,
 }: {
     scenes: SceneIR[];
@@ -27,6 +28,7 @@ export async function renderScenes({
     videoId: string;
     measuredDurations?: Array<number | null | undefined>;
     wordTimingsByScene?: Array<WordTiming[] | undefined>;
+    skipSharedSceneList?: boolean;
     onProgress?: (event: SceneRenderProgressEvent) => void | Promise<void>;
 }): Promise<{ urls: string[]; timings: number[]; animationStopTimes: number[]; perSceneSoundEvents: SoundEvent[][] }> {
     const renderMethod = config.sceneRendering.method === 'ai' ? 'ai' : 'code';
@@ -40,6 +42,7 @@ export async function renderScenes({
         websiteDomain: config.website.domain,
         measuredDurations,
         wordTimingsByScene,
+        skipSharedSceneList,
         onProgress,
     });
     return service.renderScenes(width, height, fps, outputDir);

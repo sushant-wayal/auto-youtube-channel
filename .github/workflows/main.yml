@@ -269,19 +269,19 @@ jobs:
         run: |
           npx tsx .github/scripts/generate-voiceover.ts "${{ needs.generate-script.outputs.video_id }}" >> $GITHUB_OUTPUT
 
-  # Step 3: Render scenes using measured voiceover durations
-  render-scenes:
-    name: Render Video Scenes
-    needs: [generate-script, generate-voiceover, pipeline-settings]
-    if: always() && needs.generate-script.result == 'success' && needs.generate-voiceover.result == 'success' && needs.pipeline-settings.result == 'success'
+  # Step 3a: Render scenes in parallel using measured voiceover durations + phrase timings.
+  # Gemini calls stay safely serialized behind the shared Redis ticket queue and 21s project slot limiter,
+  # while Chrome frame capture and FFmpeg encoding overlap across all scene runners.
+  render-scene:
+    name: "Render Scene #${{ matrix.scene_index }}"
+    needs: [generate-script, voiceover-matrix-setup, generate-voiceover, pipeline-settings]
+    if: needs.voiceover-matrix-setup.outputs.scene_indices != '[]'
     runs-on: ubuntu-latest
-    timeout-minutes: 120
-    outputs:
-      clips_urls: ${{ steps.scenes.outputs.clips_urls }}
-      clips_timings: ${{ steps.scenes.outputs.clips_timings }}
-      animation_stop_times: ${{ steps.scenes.outputs.animation_stop_times }}
-      per_scene_sound_events: ${{ steps.scenes.outputs.per_scene_sound_events }}
-    
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        scene_index: ${{ fromJson(needs.voiceover-matrix-setup.outputs.scene_indices) }}
     steps:
       - name: Checkout code
         uses: actions/checkout@v4
@@ -303,9 +303,9 @@ jobs:
       - name: Install dependencies
         run: npm install
 
-      - name: Render scenes
-        id: scenes
+      - name: Render scene ${{ matrix.scene_index }}
         env:
+          SCENE_INDEX: ${{ matrix.scene_index }}
           CLOUDINARY_CLOUD_NAME: ${{ secrets.CLOUDINARY_CLOUD_NAME }}
           CLOUDINARY_API_KEY: ${{ secrets.CLOUDINARY_API_KEY }}
           CLOUDINARY_API_SECRET: ${{ secrets.CLOUDINARY_API_SECRET }}
@@ -319,16 +319,55 @@ jobs:
           GITHUB_RUN_ID: ${{ github.run_id }}
           GITHUB_RUN_ATTEMPT: ${{ github.run_attempt }}
         run: |
-          npx tsx .github/scripts/render-scenes.ts "${{ needs.generate-script.outputs.video_id }}" >> $GITHUB_OUTPUT
+          npx tsx .github/scripts/render-scenes.ts "${{ needs.generate-script.outputs.video_id }}"
 
-      - name: Upload scene contact sheets
+      - name: Upload scene contact sheet
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: contact-sheets-longform-${{ github.run_id }}
+          name: contact-sheets-scene-${{ matrix.scene_index }}-${{ github.run_id }}
           path: contact-sheets/**/*.png
           if-no-files-found: ignore
           retention-days: 7
+
+  # Step 3b: Collect rendered scene clips in deterministic order for assembly.
+  # Runs with if: always() when upstream succeeded so any failed matrix scene surfaces as
+  # render-scenes=failure (instead of skipped) in pipeline-summary and progress tracking.
+  render-scenes:
+    name: Collect Rendered Scenes
+    needs: [generate-script, voiceover-matrix-setup, generate-voiceover, render-scene, pipeline-settings]
+    if: always() && needs.generate-script.result == 'success' && needs.voiceover-matrix-setup.result == 'success' && needs.generate-voiceover.result == 'success' && needs.pipeline-settings.result == 'success'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      clips_urls: ${{ steps.scenes.outputs.clips_urls }}
+      clips_timings: ${{ steps.scenes.outputs.clips_timings }}
+      animation_stop_times: ${{ steps.scenes.outputs.animation_stop_times }}
+      per_scene_sound_events: ${{ steps.scenes.outputs.per_scene_sound_events }}
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: 'npm'
+
+      - name: Install dependencies
+        run: npm install
+
+      - name: Collect ordered scene URLs from Redis
+        id: scenes
+        env:
+          COLLECT_ONLY: '1'
+          SCENE_RENDER_METHOD: ${{ needs.pipeline-settings.outputs.scene_render_method }}
+          SCRIPT_DATA: ${{ needs.generate-script.outputs.script_data }}
+          REDIS_URL: ${{ secrets.REDIS_URL }}
+          GITHUB_RUN_ID: ${{ github.run_id }}
+          GITHUB_RUN_ATTEMPT: ${{ github.run_attempt }}
+        run: |
+          npx tsx .github/scripts/render-scenes.ts "${{ needs.generate-script.outputs.video_id }}" >> $GITHUB_OUTPUT
 
   # Step 4: Generate thumbnail (runs in parallel with everything above)
   generate-thumbnail:

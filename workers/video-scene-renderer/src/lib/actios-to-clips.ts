@@ -50,6 +50,7 @@ export class ClipsRenderService {
   private websiteDomain: string;
   private measuredDurations?: Array<number | null | undefined>;
   private wordTimingsByScene?: Array<WordTiming[] | undefined>;
+  private skipSharedSceneList: boolean;
   private onProgress?: (event: SceneRenderProgressEvent) => void | Promise<void>;
 
   constructor(
@@ -61,6 +62,7 @@ export class ClipsRenderService {
       websiteDomain?: string;
       measuredDurations?: Array<number | null | undefined>;
       wordTimingsByScene?: Array<WordTiming[] | undefined>;
+      skipSharedSceneList?: boolean;
       onProgress?: (event: SceneRenderProgressEvent) => void | Promise<void>;
     }
   ) {
@@ -71,6 +73,7 @@ export class ClipsRenderService {
     this.websiteDomain = options?.websiteDomain || "http://localhost:3000";
     this.measuredDurations = options?.measuredDurations;
     this.wordTimingsByScene = options?.wordTimingsByScene;
+    this.skipSharedSceneList = options?.skipSharedSceneList === true;
     this.onProgress = options?.onProgress;
     this.cloudinaryService = CloudinaryService.getInstance();
     this.htmlRenderer = new SceneHtmlRenderer();
@@ -292,7 +295,7 @@ export class ClipsRenderService {
   }
 
   private async pruneStaleSceneUrls(redis: Redis): Promise<void> {
-    if (this.isShort) return;
+    if (this.isShort || this.skipSharedSceneList) return;
     const key = 'pipeline:status:sceneUrls';
     const existing = await redis.lrange(key, 0, -1);
     const currentRunUrls = existing.filter(u => u.includes(this.jobId));
@@ -305,7 +308,7 @@ export class ClipsRenderService {
   }
 
   private async recordSceneUrl(redis: Redis, sceneId: string, url: string): Promise<void> {
-    if (this.isShort) return;
+    if (this.isShort || this.skipSharedSceneList) return;
     const key = 'pipeline:status:sceneUrls';
     const existing = await redis.lrange(key, 0, -1);
     if (existing.includes(url)) {
@@ -404,6 +407,46 @@ export class ClipsRenderService {
 
   private visualFixesUsed = 0;
 
+  /** Atomically reserve a per-video visual-fix slot in Redis so parallel matrix jobs share SCENE_MAX_VISUAL_FIXES. */
+  private async reserveVisualFixSlot(maxFixes: number, redisClient?: Redis): Promise<boolean> {
+    if (maxFixes <= 0) return false;
+    if (!redisClient && !process.env.REDIS_URL) {
+      if (this.visualFixesUsed >= maxFixes) return false;
+      this.visualFixesUsed++;
+      return true;
+    }
+    const ownsClient = !redisClient;
+    const redis = redisClient || new Redis(process.env.REDIS_URL!);
+    const key = `pipeline:render:${this.jobId}:visual-fixes`;
+    try {
+      const count = await redis.incr(key);
+      if (count === 1) await redis.expire(key, 86400 * 7);
+      if (count > maxFixes) {
+        await redis.decr(key);
+        return false;
+      }
+      return true;
+    } finally {
+      if (ownsClient) await redis.quit();
+    }
+  }
+
+  private async releaseVisualFixSlot(redisClient?: Redis): Promise<void> {
+    if (!redisClient && !process.env.REDIS_URL) {
+      this.visualFixesUsed = Math.max(0, this.visualFixesUsed - 1);
+      return;
+    }
+    const ownsClient = !redisClient;
+    const redis = redisClient || new Redis(process.env.REDIS_URL!);
+    const key = `pipeline:render:${this.jobId}:visual-fixes`;
+    try {
+      const next = await redis.decr(key);
+      if (next < 0) await redis.set(key, "0", "EX", 86400 * 7);
+    } finally {
+      if (ownsClient) await redis.quit();
+    }
+  }
+
   private async runVisualCritiqueFix(
     scene: SceneIR,
     duration: number,
@@ -414,8 +457,9 @@ export class ClipsRenderService {
     const height = this.isShort ? 1920 : 1080;
     const parsedMax = Number(process.env.SCENE_MAX_VISUAL_FIXES);
     const maxFixes = Number.isFinite(parsedMax) && parsedMax >= 0 ? Math.floor(parsedMax) : 2;
-    const allowFix = this.visualFixesUsed < maxFixes;
-    if (!allowFix) return initialHtml;
+    const reserved = await this.reserveVisualFixSlot(maxFixes);
+    if (!reserved) return initialHtml;
+    let keepSlot = false;
     try {
       const sheet = await this.videoRenderer.captureContactSheet({
         html: initialHtml,
@@ -441,7 +485,7 @@ export class ClipsRenderService {
             contactSheetBase64: sheet.base64Png,
             runtimeErrors: sheet.runtimeErrors,
             soundEvents,
-            allowFix,
+            allowFix: true,
           }),
           signal: AbortSignal.timeout(270_000),
         });
@@ -454,10 +498,10 @@ export class ClipsRenderService {
       }
       const fixed = await response.json() as { html?: string; fixed?: boolean; needsFix?: boolean };
       if (!fixed.fixed || !fixed.html) {
-        console.error(`ℹ️ Visual critique for scene ${scene.id}: ${fixed.needsFix ? `fix skipped (cap ${this.visualFixesUsed}/${maxFixes})` : "passed, no Flash fix spent"}.`);
+        console.error(`ℹ️ Visual critique for scene ${scene.id}: ${fixed.needsFix ? `fix skipped (cap ${maxFixes})` : "passed, no Flash fix spent"}.`);
         return initialHtml;
       }
-      this.visualFixesUsed++;
+      keepSlot = true;
 
       // Keep the original HTML if the rewrite introduces runtime JS errors.
       const check = await this.videoRenderer.captureContactSheet({
@@ -475,6 +519,8 @@ export class ClipsRenderService {
     } catch (err) {
       console.warn(`[SceneRender] Visual critique/fix failed for ${scene.id}; keeping initial HTML.`, err);
       return initialHtml;
+    } finally {
+      if (!keepSlot) await this.releaseVisualFixSlot().catch(() => {});
     }
   }
 

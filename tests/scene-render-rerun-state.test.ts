@@ -10,7 +10,25 @@ const origLoad = (Module as any)._load;
 
 class MockRedis {
     private lists: Map<string, string[]> = new Map();
+    private counters: Map<string, number> = new Map();
     public expirations: Map<string, number> = new Map();
+
+    async incr(key: string): Promise<number> {
+        const next = (this.counters.get(key) || 0) + 1;
+        this.counters.set(key, next);
+        return next;
+    }
+
+    async decr(key: string): Promise<number> {
+        const next = (this.counters.get(key) || 0) - 1;
+        this.counters.set(key, next);
+        return next;
+    }
+
+    async set(key: string, value: string): Promise<'OK'> {
+        this.counters.set(key, Number(value));
+        return 'OK';
+    }
 
     async lrange(key: string, start: number, stop: number): Promise<string[]> {
         const list = this.lists.get(key) || [];
@@ -104,6 +122,28 @@ async function runTests() {
         `https://res.cloudinary.com/demo/video/upload/v2/video-gen/scenes/${jobId}_scene_scene-3.mp4`
     );
     assert.strictEqual((await redis.lrange(key, 0, -1)).length, 3);
+
+    // 6. Parallel matrix mode skips shared pipeline:status:sceneUrls mutations
+    await proto.recordSceneUrl.call(
+        { jobId, isShort: false, skipSharedSceneList: true },
+        redis,
+        'scene-4',
+        `https://res.cloudinary.com/demo/video/upload/v2/video-gen/scenes/${jobId}_scene_scene-4.mp4`
+    );
+    await proto.pruneStaleSceneUrls.call({ jobId: 'vid-other', isShort: false, skipSharedSceneList: true }, redis);
+    assert.strictEqual((await redis.lrange(key, 0, -1)).length, 3);
+
+    // 7. Cross-runner Redis visual-fix cap enforces maxFixes=2 across parallel scene jobs
+    const fixCtx = { jobId, visualFixesUsed: 0 };
+    const grants = await Promise.all([
+        proto.reserveVisualFixSlot.call(fixCtx, 2, redis),
+        proto.reserveVisualFixSlot.call(fixCtx, 2, redis),
+        proto.reserveVisualFixSlot.call(fixCtx, 2, redis),
+        proto.reserveVisualFixSlot.call(fixCtx, 2, redis),
+    ]);
+    assert.strictEqual(grants.filter(Boolean).length, 2, 'Only 2 visual fix slots may be granted');
+    await proto.releaseVisualFixSlot.call(fixCtx, redis);
+    assert.strictEqual(await proto.reserveVisualFixSlot.call(fixCtx, 2, redis), true, 'Released slot must be reusable');
 
     console.log('✅ All scene render rerun state tests passed!');
 }

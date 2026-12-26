@@ -3,6 +3,7 @@
  * Called by: render-scenes job
  */
 
+import Redis from 'ioredis';
 import { renderScenes, SceneRenderProgressEvent } from '../../workers/video-scene-renderer/src/index';
 import { validateConfig } from '../../shared/config';
 import { classifyPipelineError } from '../../shared/progress/error-classifier';
@@ -379,6 +380,140 @@ async function renderVideoScenes(videoId: string, scriptData: string) {
     }
 }
 
+const SCENE_RENDER_RESULT_TTL_SECONDS = 60 * 60 * 24 * 7;
+
+interface StoredSceneRenderResult {
+    sceneId: string;
+    url: string;
+    timing: number;
+    animationStopTime: number;
+    soundEvents: any[];
+}
+
+function sceneRenderRedisKey(videoId: string, sceneIndex: number): string {
+    return `pipeline:render:${videoId}:scene:${sceneIndex}`;
+}
+
+async function runSingleSceneRender(videoId: string, scriptData: string, sceneIndex: number): Promise<void> {
+    validateConfig(['cloudinary']);
+    const data: ScriptData = JSON.parse(scriptData);
+    const scene = data.script.scenes[sceneIndex];
+    if (!scene) throw new Error(`SCENE_INDEX ${sceneIndex} out of range (0..${data.script.scenes.length - 1})`);
+
+    if (process.env.REDIS_URL) {
+        const redis = new Redis(process.env.REDIS_URL);
+        try {
+            const raw = await redis.get(sceneRenderRedisKey(videoId, sceneIndex));
+            if (raw) {
+                const parsed = JSON.parse(raw) as StoredSceneRenderResult;
+                if (parsed.sceneId === scene.id && parsed.url) {
+                    console.error(`♻️ [Matrix] Reusing rendered scene ${sceneIndex} (${scene.id}): ${parsed.url}`);
+                    return;
+                }
+            }
+        } finally {
+            await redis.quit();
+        }
+    }
+
+    const timingRecord = await loadSceneTimings(videoId, scene.id).catch(() => null);
+    console.error(`🎬 [Matrix] Rendering scene ${sceneIndex + 1}/${data.script.scenes.length} (${scene.id}, measured=${timingRecord?.durationSec ?? 'fallback'}s)`);
+
+    const result = await renderScenes({
+        scenes: [scene],
+        isShort: false,
+        videoId,
+        measuredDurations: [timingRecord?.durationSec ?? null],
+        wordTimingsByScene: [timingRecord?.wordTimings],
+        skipSharedSceneList: true,
+        onProgress: async () => {},
+    });
+
+    const payload: StoredSceneRenderResult = {
+        sceneId: scene.id,
+        url: result.urls[0],
+        timing: result.timings[0],
+        animationStopTime: result.animationStopTimes[0],
+        soundEvents: result.perSceneSoundEvents?.[0] ?? [],
+    };
+    if (!payload.url) throw new Error(`No clip URL returned for scene ${sceneIndex}`);
+    if (process.env.REDIS_URL) {
+        const redis = new Redis(process.env.REDIS_URL);
+        try {
+            await redis.set(
+                sceneRenderRedisKey(videoId, sceneIndex),
+                JSON.stringify(payload),
+                'EX',
+                SCENE_RENDER_RESULT_TTL_SECONDS
+            );
+        } finally {
+            await redis.quit();
+        }
+    }
+    console.error(`✅ [Matrix] Scene ${sceneIndex} rendered and recorded: ${payload.url}`);
+}
+
+async function collectMatrixScenes(videoId: string, scriptData: string) {
+    const data: ScriptData = JSON.parse(scriptData);
+    const scenes = data.script.scenes;
+    const total = scenes.length;
+    if (!process.env.REDIS_URL) throw new Error('REDIS_URL required to collect matrix rendered scenes');
+
+    const redis = new Redis(process.env.REDIS_URL);
+    try {
+        const keys = Array.from({ length: total }, (_, i) => sceneRenderRedisKey(videoId, i));
+        const vals = total > 0 ? await redis.mget(...keys) : [];
+        const urls: string[] = [];
+        const timings: number[] = [];
+        const animationStopTimes: number[] = [];
+        const perSceneSoundEvents: any[][] = [];
+
+        for (let i = 0; i < total; i++) {
+            const raw = vals[i];
+            if (!raw) throw new Error(`Missing rendered scene in Redis for scene ${i} (${keys[i]})`);
+            const parsed = JSON.parse(raw) as StoredSceneRenderResult;
+            urls.push(parsed.url);
+            timings.push(parsed.timing);
+            animationStopTimes.push(parsed.animationStopTime);
+            perSceneSoundEvents.push(parsed.soundEvents ?? []);
+        }
+
+        // Write shared sceneUrls list once in deterministic scene order (no matrix race).
+        await redis.del('pipeline:status:sceneUrls');
+        if (urls.length > 0) {
+            await redis.rpush('pipeline:status:sceneUrls', ...urls);
+            await redis.expire('pipeline:status:sceneUrls', SCENE_RENDER_RESULT_TTL_SECONDS);
+        }
+
+        const tracker = getProgressTracker();
+        await tracker?.updateStage('renderScenes', {
+            status: 'success',
+            measurability: 'direct',
+            verifiedPct: 100,
+            completedUnits: total,
+            totalUnits: total,
+            currentPhase: 'complete',
+            currentActivity: `Rendered all ${total} scenes in parallel`,
+            provider: process.env.SCENE_RENDER_METHOD?.toLowerCase() === 'ai' ? 'ai' : 'code',
+            units: scenes.map((s, idx) => ({
+                index: idx,
+                id: s.id,
+                status: 'success',
+                verifiedPct: 100,
+                detail: s.sceneTitle || `Scene ${idx + 1}`,
+                url: urls[idx],
+                timing: timings[idx],
+                animationStopTime: animationStopTimes[idx],
+                soundEvents: perSceneSoundEvents[idx],
+            })),
+        }, { force: true });
+
+        return { urls, timings, animationStopTimes, perSceneSoundEvents };
+    } finally {
+        await redis.quit();
+    }
+}
+
 // Main execution
 (async () => {
     const tracker = getProgressTracker();
@@ -390,8 +525,19 @@ async function renderVideoScenes(videoId: string, scriptData: string) {
             throw new Error('Missing required: videoId (arg) or SCRIPT_DATA (env)');
         }
 
+        if (process.env.SCENE_INDEX !== undefined && process.env.SCENE_INDEX !== '') {
+            const idx = parseInt(process.env.SCENE_INDEX, 10);
+            if (isNaN(idx) || idx < 0) throw new Error(`Invalid SCENE_INDEX: "${process.env.SCENE_INDEX}"`);
+            await setJobStatus('renderScenes', 'running');
+            await runSingleSceneRender(videoId, scriptData, idx);
+            await closeProgressTracker();
+            process.exit(0);
+        }
+
         await setJobStatus('renderScenes', 'running');
-        const result = await renderVideoScenes(videoId, scriptData);
+        const result = process.env.COLLECT_ONLY === '1'
+            ? await collectMatrixScenes(videoId, scriptData)
+            : await renderVideoScenes(videoId, scriptData);
 
         // Preserve assembly inputs in Redis so a later local/repair assembly can
         // reuse the exact scene timing and SFX plan without rendering scenes again.
