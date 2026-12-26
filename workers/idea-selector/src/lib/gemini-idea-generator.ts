@@ -1,4 +1,12 @@
 import GeminiClient from './gemini-client';
+import { getModelsForTask } from '../../../../shared/config/llm-models';
+import {
+    DailyQuotaExceededError,
+    checkAndReserveDailyQuota,
+    isDailyQuotaError,
+    markDailyQuotaExhausted,
+    waitForGeminiProjectSlot,
+} from '../../../../shared/services/gemini-rate-limiter';
 import { recordLlmUsage } from '../../../../shared/services/llm-usage-tracker';
 import { YouTubeAnalytics } from './youtube-data-service';
 import { TrendingSignals, formatTrendingSignalsForPrompt } from './trend-detector';
@@ -98,13 +106,8 @@ export class GeminiIdeaGenerator {
     private readonly MAX_RETRIES = 5;
     private readonly BASE_DELAY_MS = 2_000;
     private readonly MAX_DELAY_MS = 30_000;
-    private readonly CANDIDATE_MODELS = [
-        process.env.GEMINI_MODEL,
-        'gemini-3.8-flash',
-        'gemini-3-flash-preview',
-        'gemini-3.5-flash-lite',
-        'gemini-3.1-flash-lite',
-    ].filter((m): m is string => Boolean(m));
+    private readonly CANDIDATE_MODELS = getModelsForTask('idea_generation');
+    private readonly projectId = process.env.GEMINI_PROJECT_ID || 'shared-default';
 
     /**
      * Analyze channel performance and extract insights
@@ -164,6 +167,8 @@ Be specific and data-driven. Focus on actionable insights.`;
 
             try {
                 const model = this.CANDIDATE_MODELS[(attempt - 1) % this.CANDIDATE_MODELS.length];
+                await checkAndReserveDailyQuota(this.projectId, model);
+                await waitForGeminiProjectSlot(this.projectId);
                 console.error(`🧠 Gemini channel analysis [${model}] (attempt ${attempt}/${this.MAX_RETRIES})`);
 
                 const genAI = this.geminiClient.getGenAI();
@@ -187,6 +192,9 @@ Be specific and data-driven. Focus on actionable insights.`;
                 return text;
 
             } catch (error: any) {
+                if (error instanceof DailyQuotaExceededError || isDailyQuotaError(error)) {
+                    throw error;
+                }
                 const apiError = error?.error || error?.response?.error || error?.cause?.error;
                 const statusCode = apiError?.code || apiError?.status || error?.status || error?.code;
                 const message = error?.message?.toLowerCase?.() || "";
@@ -300,6 +308,8 @@ RESPOND ONLY WITH VALID JSON ARRAY. NO MARKDOWN, NO EXPLANATIONS.`;
 
             try {
                 const model = this.CANDIDATE_MODELS[(attempt - 1) % this.CANDIDATE_MODELS.length];
+                await checkAndReserveDailyQuota(this.projectId, model);
+                await waitForGeminiProjectSlot(this.projectId);
                 console.error(`🧠 Gemini idea generation [${model}] (attempt ${attempt}/${this.MAX_RETRIES})`);
 
                 const genAI = this.geminiClient.getGenAI();
@@ -342,6 +352,9 @@ RESPOND ONLY WITH VALID JSON ARRAY. NO MARKDOWN, NO EXPLANATIONS.`;
                 return validIdeas;
 
             } catch (error: any) {
+                if (error instanceof DailyQuotaExceededError || isDailyQuotaError(error)) {
+                    throw error;
+                }
                 // Check if it's a JSON parse error with valid API response
                 const isJsonError = error?.message?.includes('JSON') || error?.message?.includes('parse');
 
@@ -424,6 +437,8 @@ RESPOND ONLY WITH VALID JSON. NO MARKDOWN.`;
 
             try {
                 const model = this.CANDIDATE_MODELS[(attempt - 1) % this.CANDIDATE_MODELS.length];
+                await checkAndReserveDailyQuota(this.projectId, model);
+                await waitForGeminiProjectSlot(this.projectId);
                 console.error(`🧠 Gemini topic selection [${model}] (attempt ${attempt}/${this.MAX_RETRIES})`);
 
                 const genAI = this.geminiClient.getGenAI();
@@ -459,6 +474,9 @@ RESPOND ONLY WITH VALID JSON. NO MARKDOWN.`;
                 return selectedTopic;
 
             } catch (error: any) {
+                if (error instanceof DailyQuotaExceededError || isDailyQuotaError(error)) {
+                    throw error;
+                }
                 // Check if it's a JSON parse error or selection logic error
                 const isJsonError = error?.message?.includes('JSON') || error?.message?.includes('parse');
                 const isIndexError = error?.message?.includes('undefined') || error?.message?.includes('index');

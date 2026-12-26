@@ -1,6 +1,14 @@
 import { GoogleGenAI } from '@google/genai';
 import { AIReplyDecision, CommentReplySettings, VideoMetadata } from '../types';
 import { recordLlmUsage } from '../../../../shared/services/llm-usage-tracker';
+import { getModelsForTask } from '../../../../shared/config/llm-models';
+import {
+    DailyQuotaExceededError,
+    checkAndReserveDailyQuota,
+    isDailyQuotaError,
+    markDailyQuotaExhausted,
+    waitForGeminiProjectSlot,
+} from '../../../../shared/services/gemini-rate-limiter';
 
 export class AIReplyService {
     private genAI1: GoogleGenAI;
@@ -81,19 +89,16 @@ Return ONLY a valid JSON object with this exact structure:
   "reason": "short explanation of the decision"
 }`;
 
-        const CANDIDATE_MODELS = [
-            process.env.GEMINI_MODEL,
-            'gemini-3.8-flash',
-            'gemini-3-flash-preview',
-            'gemini-3.5-flash-lite',
-            'gemini-3.1-flash-lite',
-        ].filter((m): m is string => Boolean(m));
+        const CANDIDATE_MODELS = getModelsForTask('comment_reply');
+        const projectId = process.env.GEMINI_PROJECT_ID || 'shared-default';
         const BASE_DELAY_MS = 1500;
 
         for (let i = 0; i < CANDIDATE_MODELS.length; i++) {
             const modelName = CANDIDATE_MODELS[i];
             const attempt = i + 1;
             try {
+                await checkAndReserveDailyQuota(projectId, modelName);
+                await waitForGeminiProjectSlot(projectId);
                 const ai = this.getGenAI();
                 const response = await ai.models.generateContent({
                     model: modelName,
@@ -116,6 +121,11 @@ Return ONLY a valid JSON object with this exact structure:
                 const parsed = JSON.parse(text) as AIReplyDecision;
                 return parsed;
             } catch (error: any) {
+                if (error instanceof DailyQuotaExceededError || isDailyQuotaError(error)) {
+                    await markDailyQuotaExhausted(projectId, modelName).catch(() => {});
+                    if (attempt < CANDIDATE_MODELS.length) continue;
+                    return { shouldReply: false, category: 'other', sentiment: 'neutral', confidence: 0, reason: `Daily quota exhausted (${modelName})` };
+                }
                 console.error(`⚠️ Gemini reply attempt ${attempt}/${CANDIDATE_MODELS.length} (${modelName}) failed:`, error?.message || error);
                 if (attempt >= CANDIDATE_MODELS.length) {
                     return {

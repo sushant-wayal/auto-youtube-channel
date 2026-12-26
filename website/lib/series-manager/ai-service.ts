@@ -2,6 +2,14 @@ import { GoogleGenAI } from '@google/genai';
 import crypto from 'crypto';
 import { SeriesState, LearningQueueItem } from './types';
 import { recordLlmUsage } from '../ai/llm-usage-tracker';
+import { getModelsForTask } from '../../../shared/config/llm-models';
+import {
+    DailyQuotaExceededError,
+    checkAndReserveDailyQuota,
+    isDailyQuotaError,
+    markDailyQuotaExhausted,
+    waitForGeminiProjectSlot,
+} from '../../../shared/services/gemini-rate-limiter';
 
 export class SeriesAIService {
     private ai: GoogleGenAI;
@@ -42,17 +50,14 @@ Return ONLY a valid JSON array of objects with this exact structure:
   }
 ]`;
 
-        const CANDIDATE_MODELS = [
-            process.env.GEMINI_MODEL,
-            'gemini-3.8-flash',
-            'gemini-3-flash-preview',
-            'gemini-3.5-flash-lite',
-            'gemini-3.1-flash-lite',
-        ].filter((m): m is string => Boolean(m));
+        const CANDIDATE_MODELS = getModelsForTask('series_episodes');
+        const projectId = process.env.GEMINI_PROJECT_ID || 'shared-default';
 
         let lastError: any = null;
         for (const model of CANDIDATE_MODELS) {
             try {
+                await checkAndReserveDailyQuota(projectId, model);
+                await waitForGeminiProjectSlot(projectId);
                 const response = await this.ai.models.generateContent({
                     model,
                     contents: prompt,
@@ -79,6 +84,10 @@ Return ONLY a valid JSON array of objects with this exact structure:
                 }));
             } catch (error: any) {
                 lastError = error;
+                if (error instanceof DailyQuotaExceededError || isDailyQuotaError(error)) {
+                    await markDailyQuotaExhausted(projectId, model).catch(() => {});
+                    continue;
+                }
                 console.warn(`⚠️ Failed to generate next episodes with model ${model}:`, error?.message || error);
             }
         }
@@ -147,17 +156,14 @@ Return ONLY a valid JSON object with this exact structure:
   "learningGoal": "string (optional)"
 }`;
 
-        const CANDIDATE_MODELS = [
-            process.env.GEMINI_MODEL,
-            'gemini-3.8-flash',
-            'gemini-3-flash-preview',
-            'gemini-3.5-flash-lite',
-            'gemini-3.1-flash-lite',
-        ].filter((m): m is string => Boolean(m));
+        const CANDIDATE_MODELS = getModelsForTask('series_episodes');
+        const projectId = process.env.GEMINI_PROJECT_ID || 'shared-default';
 
         let lastError: any = null;
         for (const model of CANDIDATE_MODELS) {
             try {
+                await checkAndReserveDailyQuota(projectId, model);
+                await waitForGeminiProjectSlot(projectId);
                 const response = await this.ai.models.generateContent({
                     model,
                     contents: prompt,
@@ -179,6 +185,10 @@ Return ONLY a valid JSON object with this exact structure:
                 return JSON.parse(text);
             } catch (error: any) {
                 lastError = error;
+                if (error instanceof DailyQuotaExceededError || isDailyQuotaError(error)) {
+                    await markDailyQuotaExhausted(projectId, model).catch(() => {});
+                    continue;
+                }
                 console.warn(`⚠️ Failed to decide on new series with model ${model}:`, error?.message || error);
             }
         }

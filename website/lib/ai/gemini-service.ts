@@ -1,7 +1,14 @@
 import GeminiClient from "./gemini-client";
-import { waitForGeminiProjectSlot } from "./gemini-rate-limiter";
+import {
+    DailyQuotaExceededError,
+    checkAndReserveDailyQuota,
+    isDailyQuotaError,
+    markDailyQuotaExhausted,
+    waitForGeminiProjectSlot,
+} from "../../../shared/services/gemini-rate-limiter";
+import { getModelsForTask } from "../../../shared/config/llm-models";
 import { recordLlmUsage } from "./llm-usage-tracker";
-import type { GoogleGenAI, GenerateContentResponse, Chat } from "@google/genai";
+import type { GoogleGenAI, Chat } from "@google/genai";
 import { GoogleGenAI as GoogleGenAIClient } from "@google/genai";
 
 export interface GeminiConfig {
@@ -27,15 +34,7 @@ export interface GeminiServiceOptions {
     manageRetriesExternally?: boolean;
 }
 
-const DEFAULT_CANDIDATE_MODELS = [
-    process.env.GEMINI_MODEL,
-    "gemini-3.8-flash",
-    "gemini-3-flash-preview",
-    "gemini-3.5-flash-lite",
-    "gemini-3.1-flash-lite",
-]
-    .map((model) => model?.trim())
-    .filter((model): model is string => Boolean(model));
+const DEFAULT_CANDIDATE_MODELS = getModelsForTask("script_generation", process.env.GEMINI_MODEL);
 
 class GeminiService {
     private genAI: GoogleGenAI;
@@ -75,13 +74,7 @@ class GeminiService {
         const BASE_DELAY_MS = 1_500;
         const MAX_DELAY_MS = 20_000;
 
-        const candidateModels = Array.from(new Set(
-            [config?.model, ...DEFAULT_CANDIDATE_MODELS]
-                .map((model) => model?.trim())
-                .filter((model): model is string => Boolean(model)),
-        ));
-
-        if (candidateModels.length === 0) candidateModels.push("gemini-3.8-flash");
+        const candidateModels = getModelsForTask(config?.feature, config?.model);
 
         let attempt = 0;
         let modelIndex = 0;
@@ -89,6 +82,21 @@ class GeminiService {
         while (attempt < maxAttempts) {
             attempt++;
             const modelName = candidateModels[modelIndex % candidateModels.length];
+
+            // Enforce PT-midnight daily quota ledger before reserving a slot.
+            try {
+                await checkAndReserveDailyQuota(this.rateLimitProjectId, modelName);
+            } catch (quotaErr) {
+                if (quotaErr instanceof DailyQuotaExceededError) {
+                    if (modelIndex + 1 < candidateModels.length) {
+                        modelIndex++;
+                        console.warn(`⚠️ Daily quota exhausted on ${modelName}; trying next allowed model ${candidateModels[modelIndex]}.`);
+                        continue;
+                    }
+                    throw quotaErr;
+                }
+                throw quotaErr;
+            }
 
             // Gate every actual attempt, including retries and model fallbacks.
             // A scene deadline prevents a queued retry from outliving the renderer request.
@@ -135,6 +143,21 @@ class GeminiService {
                 return result.text || "";
 
             } catch (error: any) {
+                // Daily quota exhaustion: do NOT retry with backoff — pin ledger and switch or fail fast.
+                if (isDailyQuotaError(error)) {
+                    await markDailyQuotaExhausted(this.rateLimitProjectId, modelName).catch(() => {});
+                    if (modelIndex + 1 < candidateModels.length) {
+                        modelIndex++;
+                        console.warn(`⚠️ Daily quota 429 on '${modelName}'; switching to '${candidateModels[modelIndex]}' (no backoff).`);
+                        continue;
+                    }
+                    throw new DailyQuotaExceededError(
+                        this.rateLimitProjectId,
+                        modelName,
+                        `Daily quota exhausted across all allowed models for "${config?.feature || "unspecified"}" (resets midnight PT). Checkpoint & pause.`,
+                    );
+                }
+
                 // Robust error inspection (Gemini loves nesting errors)
                 const apiError =
                     error?.error ||
@@ -293,15 +316,13 @@ class GeminiService {
         images: Array<{ mimeType: string; data: string }>,
         config?: GeminiConfig
     ): Promise<string> {
-        const candidateModels = Array.from(
-            new Set(
-                [config?.model, ...DEFAULT_CANDIDATE_MODELS].filter((m): m is string => Boolean(m))
-            )
-        );
+        const candidateModels = getModelsForTask(config?.feature, config?.model);
 
         let lastError: any = null;
         for (const modelName of candidateModels) {
             try {
+                await checkAndReserveDailyQuota(this.rateLimitProjectId, modelName);
+                await waitForGeminiProjectSlot(this.rateLimitProjectId);
                 const imageParts = images.map((img) => ({
                     inlineData: {
                         mimeType: img.mimeType,
