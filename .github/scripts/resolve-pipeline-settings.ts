@@ -20,10 +20,14 @@ function writeOutput(name: string, value: string): void {
 }
 
 async function main(): Promise<void> {
-    const fallbackVoiceover =
-        normalize(process.env.VOICEOVER_PROVIDER, validVoiceoverProviders) || 'gemini';
-    const fallbackRenderMethod =
-        normalize(process.env.SCENE_RENDER_METHOD, validSceneRenderMethods) || 'code';
+    const fallbackVoiceover = 'f5';
+    const fallbackRenderMethod = 'ai';
+    if (process.env.VOICEOVER_PROVIDER && process.env.VOICEOVER_PROVIDER.trim().toLowerCase() !== 'f5') {
+        console.error(`Ignoring VOICEOVER_PROVIDER="${process.env.VOICEOVER_PROVIDER}" — pipeline is locked to f5.`);
+    }
+    if (process.env.SCENE_RENDER_METHOD && process.env.SCENE_RENDER_METHOD.trim().toLowerCase() !== 'ai') {
+        console.error(`Ignoring SCENE_RENDER_METHOD="${process.env.SCENE_RENDER_METHOD}" — pipeline is locked to ai.`);
+    }
 
     let voiceoverProvider = fallbackVoiceover;
     let sceneRenderMethod = fallbackRenderMethod;
@@ -49,19 +53,23 @@ async function main(): Promise<void> {
         const validRedisVoiceover = normalize(redisVoiceover, validVoiceoverProviders);
         const validRedisRenderMethod = normalize(redisRenderMethod, validSceneRenderMethods);
 
-        if (validRedisVoiceover) {
-            voiceoverProvider = validRedisVoiceover;
+        if (validRedisVoiceover === 'f5') {
+            voiceoverProvider = 'f5';
+        } else if (validRedisVoiceover) {
+            console.error(`Ignoring Redis ${VOICEOVER_PROVIDER_KEY}="${validRedisVoiceover}" — locked to f5.`);
         } else {
             console.error(
-                `Redis did not contain a valid ${VOICEOVER_PROVIDER_KEY}; using environment fallback.`,
+                `Redis did not contain a valid ${VOICEOVER_PROVIDER_KEY}; using default f5.`,
             );
         }
 
-        if (validRedisRenderMethod) {
-            sceneRenderMethod = validRedisRenderMethod;
+        if (validRedisRenderMethod === 'ai') {
+            sceneRenderMethod = 'ai';
+        } else if (validRedisRenderMethod) {
+            console.error(`Ignoring Redis ${SCENE_RENDER_METHOD_KEY}="${validRedisRenderMethod}" — locked to ai.`);
         } else {
             console.error(
-                `Redis did not contain a valid ${SCENE_RENDER_METHOD_KEY}; using environment fallback.`,
+                `Redis did not contain a valid ${SCENE_RENDER_METHOD_KEY}; using default ai.`,
             );
         }
 

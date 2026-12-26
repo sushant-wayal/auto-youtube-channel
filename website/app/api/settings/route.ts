@@ -13,7 +13,7 @@ const CHANNEL_GENRE_KEY = 'settings:channel_genre';
 const CHANNEL_GENRE_PROMPT_KEY = 'settings:channel_genre_prompt';
 
 const DEFAULT_VOICEOVER_PROVIDER = 'f5';
-const DEFAULT_SCENE_RENDER_METHOD = 'code';
+const DEFAULT_SCENE_RENDER_METHOD = 'ai';
 const DEFAULT_PRIMARY_ARCHETYPE = 'code_terminal_bug';
 const DEFAULT_VARIATIONS_ENABLED = true;
 const DEFAULT_ACTIVE_ARCHETYPES = ['code_terminal_bug', 'split_comparison', 'metric_showdown', 'cinematic_focal_hero'];

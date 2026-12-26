@@ -30,14 +30,16 @@ export async function generateVoiceOvers({
 }): Promise<{ urls: string[]; providerUsed: 'gemini' | 'f5'; fallbackUsed: boolean }> {
     validateConfig(['cloudinary', 'voiceover']);
 
-    const provider = (config.voiceover.provider || 'gemini').toLowerCase();
-    const primary: 'gemini' | 'f5' = provider === 'f5' ? 'f5' : 'gemini';
-    const fallback: 'gemini' | 'f5' = primary === 'gemini' ? 'f5' : 'gemini';
+    const configured = (config.voiceover.provider || 'f5').toLowerCase();
+    if (configured !== 'f5') {
+        console.warn(`⚠️ Ignoring VOICEOVER_PROVIDER="${configured}" — pipeline is locked to F5-TTS only (no Gemini TTS fallback).`);
+    }
+    const maxAttempts = 3;
     const outputDir = path.join('voiceover_tmp', videoId);
 
     await fs.mkdir(outputDir, { recursive: true });
 
-    // Maintain live checkpoints across primary -> fallback so fallback skips completed scenes
+    // Preserve live checkpoints across retry attempts so completed scenes are not re-synthesized
     const workingCheckpoints: VoiceoverCheckpointMap = { ...(checkpoints || {}) };
     const trackedProgress = async (ev: VoiceoverProgressEvent) => {
         if ((ev.type === 'scene_done' || ev.type === 'scene_cached') && ev.url && ev.textHash) {
@@ -50,46 +52,31 @@ export async function generateVoiceOvers({
         await onProgress?.(ev);
     };
 
-    const tryGenerate = async (method: 'gemini' | 'f5'): Promise<string[]> => {
-        if (method === 'gemini') {
-            validateConfig(['cloudinary', 'gemini']);
-            const ttsService = new GeminiTTSService();
-            return ttsService.generateNarrationAudios(
+    let lastError: unknown;
+
+    for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+        try {
+            console.error(`🎤 Voice-over provider: f5 (attempt ${attempt}/${maxAttempts})`);
+            const ttsService = new F5TTSService();
+            const urls = await ttsService.generateNarrationAudios(
                 videoId,
                 perSceneNarration,
                 outputDir,
-                { voice, isShort, checkpoints: workingCheckpoints, onProgress: trackedProgress }
+                { isShort, checkpoints: workingCheckpoints, onProgress: trackedProgress }
             );
-        }
-
-        const ttsService = new F5TTSService();
-        return ttsService.generateNarrationAudios(
-            videoId,
-            perSceneNarration,
-            outputDir,
-            { isShort, checkpoints: workingCheckpoints, onProgress: trackedProgress }
-        );
-    };
-
-    let lastError: unknown;
-
-    for (let idx = 0; idx < 2; idx++) {
-        const method = idx === 0 ? primary : fallback;
-        try {
-            console.error(`🎤 Voice-over provider selected: ${method}`);
-            const urls = await tryGenerate(method);
             await fs.rm(outputDir, { recursive: true, force: true });
-            return { urls, providerUsed: method, fallbackUsed: idx === 1 };
+            return { urls, providerUsed: 'f5', fallbackUsed: false };
         } catch (error) {
             lastError = error;
-            console.error(`❌ Voice-over generation failed with ${method}:`, error);
-            if (idx === 0) {
+            console.error(`❌ F5-TTS attempt ${attempt}/${maxAttempts} failed:`, error);
+            if (attempt < maxAttempts) {
                 await onProgress?.({
-                    type: 'provider_fallback',
+                    type: 'scene_retrying',
                     index: 0,
                     total: perSceneNarration.length,
-                    provider: primary,
-                    fallbackTo: fallback,
+                    provider: 'f5',
+                    attempt,
+                    maxAttempts,
                     error: error instanceof Error ? error.message : String(error),
                 });
             }
@@ -99,7 +86,8 @@ export async function generateVoiceOvers({
     }
 
     throw new Error(
-        `Voice-over generation failed with ${primary} and ${fallback}: ${lastError instanceof Error ? lastError.message : String(lastError)
+        `F5-TTS voice-over generation failed after ${maxAttempts} attempts: ${
+            lastError instanceof Error ? lastError.message : String(lastError)
         }`
     );
 }
