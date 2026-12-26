@@ -52,4 +52,10 @@ raw = np.concatenate([
 trimmed = mod.trim_edges(raw, 24000, threshold_db=-45.0, pad_sec=0.05)
 assert 14000 <= trimmed.size <= 14600, trimmed.size
 
+# 5. Explicit checkpoint or non-OpenF5 model override passes through untouched
+explicit = {"model": "F5TTS_v1_Base", "ckpt_file": "/tmp/custom.pt"}
+assert mod.resolve_init_kwargs(explicit) == explicit
+swivid = {"model": "F5TTS_v1_Base"}
+assert mod.resolve_init_kwargs(swivid) == swivid
+
 print("PASS: test_f5_batch_worker.py")

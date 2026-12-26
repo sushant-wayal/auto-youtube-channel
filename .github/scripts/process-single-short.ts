@@ -151,7 +151,7 @@ async function processSingleShort(videoId: string, shortIndex: number, scriptDat
     const rawTitle = hook || short.scenes.find(s => s.narration)?.narration.slice(0, 60) || shortId;
     const shortTitle = formatYouTubeTitle(rawTitle, 100);
     const isAiRender = (process.env.SCENE_RENDER_METHOD || '').toLowerCase() === 'ai';
-    const initialProvider = (process.env.VOICEOVER_PROVIDER || 'gemini').toLowerCase() === 'f5' ? 'f5' : 'gemini';
+    const initialProvider = 'f5';
 
     console.error(`\n📱 Processing short ${shortIndex + 1}/${shorts.length}: ${hook || '(no hook)'}`);
 

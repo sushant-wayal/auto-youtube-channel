@@ -228,6 +228,27 @@ def install_torchaudio_soundfile_fallback() -> None:
     torchaudio.load = _safe_load
 
 
+DEFAULT_OPENF5_REPO = "mrfakename/OpenF5-TTS-Base"
+
+
+def resolve_init_kwargs(init_kwargs: dict[str, Any]) -> dict[str, Any]:
+    """Default to Apache-2.0 mrfakename/OpenF5-TTS-Base unless a checkpoint or model is explicitly set."""
+    model = str(init_kwargs.get("model") or "").strip()
+    ckpt_file = str(init_kwargs.get("ckpt_file") or "").strip()
+    if ckpt_file or (model and model.lower() not in ("openf5", "openf5-tts-base", DEFAULT_OPENF5_REPO.lower())):
+        return dict(init_kwargs)
+
+    from huggingface_hub import hf_hub_download
+
+    resolved_ckpt = hf_hub_download(repo_id=DEFAULT_OPENF5_REPO, filename="model.pt")
+    resolved_vocab = hf_hub_download(repo_id=DEFAULT_OPENF5_REPO, filename="vocab.txt")
+    return {
+        "model": "F5TTS_v1_Base",
+        "ckpt_file": resolved_ckpt,
+        "vocab_file": str(init_kwargs.get("vocab_file") or resolved_vocab),
+    }
+
+
 def run_batch(config_path: str) -> None:
     import numpy as np
     import soundfile as sf
@@ -240,7 +261,8 @@ def run_batch(config_path: str) -> None:
 
     ref_audio = cfg["referenceAudioPath"]
     ref_text = cfg["referenceText"]
-    init_kwargs = cfg.get("initKwargs") or {}
+    raw_init_kwargs = cfg.get("initKwargs") or {}
+    init_kwargs = resolve_init_kwargs(raw_init_kwargs)
     speed = float(cfg.get("speed") or 1.0)
     verify_whisper = bool(cfg.get("verifyWhisper", True))
     whisper_model_name = cfg.get("whisperModel") or "base.en"
@@ -249,7 +271,7 @@ def run_batch(config_path: str) -> None:
     print("[F5] Starting model load...", flush=True)
     t0 = time.time()
     tts = F5TTS(**init_kwargs)
-    print(f"[F5] Resolved ckpt_file={getattr(tts, 'ckpt_file', 'default')} model={init_kwargs.get('model', 'default')}", flush=True)
+    print(f"[F5] Resolved ckpt_file={init_kwargs.get('ckpt_file', 'default-swivid')} model={init_kwargs.get('model', 'default')}", flush=True)
     print(f"[F5] Model loaded in {time.time() - t0:.2f}s", flush=True)
 
     whisper_model = None

@@ -14,8 +14,13 @@ async function main() {
     assert.deepStrictEqual(defaultKwargs, {}, 'Empty config should pass no overrides to F5TTS()');
 
     const defaultLic = describeF5CheckpointLicense({});
-    assert.strictEqual(defaultLic.isDefaultNonCommercial, true);
-    assert.ok(defaultLic.licenseNote.includes('CC-BY-NC-4.0'));
+    assert.strictEqual(defaultLic.isDefaultNonCommercial, false);
+    assert.ok(defaultLic.licenseNote.includes('Apache-2.0'));
+    assert.ok(defaultLic.checkpoint.includes('OpenF5-TTS-Base'));
+
+    const swividLic = describeF5CheckpointLicense({ model: 'F5TTS_v1_Base' });
+    assert.strictEqual(swividLic.isDefaultNonCommercial, true);
+    assert.ok(swividLic.licenseNote.includes('CC-BY-NC-4.0'));
 
     const customKwargs = buildF5InitKwargs({
         model: 'F5TTS_v1_Base',

@@ -101,7 +101,7 @@ export function buildF5InitKwargs(cfg: Pick<F5TTSConfig, 'model' | 'ckptFile' | 
     return kwargs;
 }
 
-/** Report resolved checkpoint and licence warning so monetisation conflicts are explicit. */
+/** Report resolved checkpoint and licence note so monetisation status is explicit. */
 export function describeF5CheckpointLicense(cfg: Pick<F5TTSConfig, 'model' | 'ckptFile' | 'vocabFile'>): {
     checkpoint: string;
     licenseNote: string;
@@ -109,9 +109,17 @@ export function describeF5CheckpointLicense(cfg: Pick<F5TTSConfig, 'model' | 'ck
 } {
     const kwargs = buildF5InitKwargs(cfg);
     if (!kwargs.ckpt_file) {
+        const lowerModel = (kwargs.model || '').toLowerCase();
+        if (!lowerModel || lowerModel === 'openf5' || lowerModel === 'openf5-tts-base' || lowerModel === 'mrfakename/openf5-tts-base') {
+            return {
+                checkpoint: 'mrfakename/OpenF5-TTS-Base (default Apache-2.0 HF checkpoint)',
+                licenseNote: 'Apache-2.0 (English-only; commercial/monetised use permitted).',
+                isDefaultNonCommercial: false,
+            };
+        }
         return {
-            checkpoint: kwargs.model ? `${kwargs.model} (default HF checkpoint)` : 'F5TTS_v1_Base (default SWivid HF checkpoint)',
-            licenseNote: 'WARNING: official SWivid F5-TTS checkpoints are CC-BY-NC-4.0 (non-commercial) — conflicts with a monetised channel. Set F5_MODEL/F5_CKPT_FILE/F5_VOCAB_FILE to a permissively licensed checkpoint.',
+            checkpoint: `${kwargs.model} (default HF checkpoint)`,
+            licenseNote: 'WARNING: official SWivid F5-TTS checkpoints are CC-BY-NC-4.0 (non-commercial) — conflicts with a monetised channel. Unset F5_MODEL or set F5_CKPT_FILE/F5_VOCAB_FILE to a permissively licensed checkpoint.',
             isDefaultNonCommercial: true,
         };
     }
@@ -462,7 +470,7 @@ class F5TTSService {
             const textHash = computeF5CacheHash({
                 text: narration || '',
                 speed,
-                model: this.modelConfig.model,
+                model: this.modelConfig.model || 'mrfakename/OpenF5-TTS-Base',
                 ckptFile: this.modelConfig.ckptFile,
                 vocabFile: this.modelConfig.vocabFile,
                 refAudioSha256: this.refAudioSha256,
