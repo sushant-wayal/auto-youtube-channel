@@ -1,0 +1,69 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Short Dry-Run Fixture (Synthetic)</title>
+  <style>
+    html, body {
+      margin: 0; padding: 0; width: 1080px; height: 1920px;
+      overflow: hidden; background: #0B1120; color: #F8FAFC;
+      font-family: Arial, Helvetica, sans-serif;
+    }
+    #app {
+      position: relative; width: 1080px; height: 1920px;
+      background: radial-gradient(circle at 50% 42%, #1E293B 0%, #0B1120 70%);
+    }
+    .headline {
+      position: absolute; top: 260px; left: 80px; width: 920px;
+      text-align: center; font-size: 76px; font-weight: 800; line-height: 1.08;
+    }
+    .stage {
+      position: absolute; top: 620px; left: 100px; width: 880px; height: 680px;
+      display: flex; flex-direction: column; justify-content: center; gap: 60px;
+    }
+    .bar-wrap { width: 100%; }
+    .bar-label { font-size: 46px; font-weight: 700; margin-bottom: 16px; display: flex; justify-content: space-between; }
+    .track { width: 100%; height: 96px; border-radius: 20px; background: #1E293B; overflow: hidden; border: 2px solid #334155; }
+    .fill { height: 100%; width: 0%; border-radius: 18px; }
+    #fill-a { background: #10B981; }
+    #fill-b { background: #EF4444; }
+    .punch {
+      position: absolute; bottom: 420px; left: 80px; width: 920px;
+      text-align: center; font-size: 88px; font-weight: 900; color: #FBBF24;
+      opacity: 0;
+    }
+  </style>
+</head>
+<body>
+  <div id="app">
+    <div class="headline">99% vs 90%<br>CACHE HIT RATE</div>
+    <div class="stage">
+      <div class="bar-wrap">
+        <div class="bar-label"><span>99% hits -> DB load</span><span id="val-a">1x</span></div>
+        <div class="track"><div id="fill-a" class="fill"></div></div>
+      </div>
+      <div class="bar-wrap">
+        <div class="bar-label"><span>90% hits -> DB load</span><span id="val-b">1x</span></div>
+        <div class="track"><div id="fill-b" class="fill"></div></div>
+      </div>
+    </div>
+    <div id="punch" class="punch">10x DB LOAD</div>
+  </div>
+  <script>
+    function clamp01(x) { return Math.max(0, Math.min(1, x)); }
+    function easeOut(x) { return 1 - Math.pow(1 - clamp01(x), 3); }
+    window.SOUND_EVENTS = [];
+    window.renderFrame = function(t) {
+      var p1 = easeOut(t / 2.0);
+      var p2 = easeOut((t - 1.5) / 3.0);
+      document.getElementById('fill-a').style.width = (10 * p1) + '%';
+      document.getElementById('fill-b').style.width = (100 * p2) + '%';
+      document.getElementById('val-b').textContent = (1 + Math.round(9 * p2)) + 'x';
+      var p3 = easeOut((t - 4.0) / 0.8);
+      document.getElementById('punch').style.opacity = String(p3);
+      document.getElementById('punch').style.transform = 'translateY(' + ((1 - p3) * 40) + 'px)';
+    };
+    window.renderFrame(0);
+  </script>
+</body>
+</html>

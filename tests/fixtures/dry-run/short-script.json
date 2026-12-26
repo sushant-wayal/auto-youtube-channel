@@ -1,0 +1,23 @@
+{
+  "videoId": "dryrun-short-fixture",
+  "fixtureNote": "Synthetic Short fixture for Phase 0 offline dry-run (avoids spending Gemini quota without approval). Replace htmlFixture with a captured production Short HTML when available.",
+  "script": {
+    "title": "Why a 90% Cache Hit Rate Still Melts Your Database",
+    "description": "Short dry-run fixture.",
+    "tags": ["caching", "databases", "shorts"],
+    "scenes": [
+      {
+        "id": "content",
+        "sceneTitle": "Cache Miss Multiplier",
+        "sceneTheme": "dark",
+        "baseDuration": 12.0,
+        "holdDuration": 0.5,
+        "narration": "Dropping cache hit rate from ninety nine percent to ninety percent does not cost ten percent more load. It multiplies database queries by ten x and melts your primary.",
+        "actions": [],
+        "audioFixture": "product-video/sample-audio.wav",
+        "htmlFixture": "tests/fixtures/dry-run/short-scene-0.html"
+      }
+    ],
+    "shorts": []
+  }
+}

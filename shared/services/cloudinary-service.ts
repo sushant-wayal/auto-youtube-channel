@@ -7,6 +7,7 @@ import { v2 as cloudinary, UploadApiResponse } from 'cloudinary';
 import config from '../config';
 import fs from 'fs';
 import path from 'path';
+import { pathToFileURL } from 'url';
 
 export interface CloudinaryUploadResult {
     publicId: string;
@@ -38,12 +39,43 @@ class CloudinaryService {
     private static instance: CloudinaryService;
 
     private constructor() {
+        if (this.isDryRun()) {
+            console.error('🧪 [DRY RUN] CloudinaryService redirecting uploads to local filesystem');
+            return;
+        }
         cloudinary.config({
             cloud_name: config.cloudinary.cloudName,
             api_key: config.cloudinary.apiKey,
             api_secret: config.cloudinary.apiSecret,
         });
         console.error('✅ Cloudinary configured');
+    }
+
+    private isDryRun(): boolean {
+        return process.env.PIPELINE_DRY_RUN === '1';
+    }
+
+    /** Copy to the dry-run folder so callers can safely delete their temp dirs. */
+    private async saveDryRunFile(
+        filePath: string,
+        folder: string,
+        publicId?: string
+    ): Promise<CloudinaryUploadResult> {
+        const baseDir = process.env.PIPELINE_DRY_RUN_DIR || path.resolve('out', 'dry-run');
+        const ext = path.extname(filePath);
+        const rawName = publicId || path.basename(filePath, ext);
+        const fileName = path.extname(rawName) ? rawName : `${rawName}${ext}`;
+        const destPath = path.join(baseDir, folder, fileName);
+        await fs.promises.mkdir(path.dirname(destPath), { recursive: true });
+        await fs.promises.copyFile(filePath, destPath);
+        const stats = await fs.promises.stat(destPath);
+        console.error(`🧪 [DRY RUN] Saved locally instead of Cloudinary: ${destPath}`);
+        return {
+            publicId: `${folder}/${rawName}`,
+            secureUrl: pathToFileURL(destPath).toString(),
+            format: ext.replace(/^\./, ''),
+            bytes: stats.size,
+        };
     }
 
     static getInstance(): CloudinaryService {
@@ -62,6 +94,9 @@ class CloudinaryService {
         publicId?: string,
         onUploadProgress?: (uploadedBytes: number, totalBytes: number) => void
     ): Promise<CloudinaryUploadResult> {
+        if (this.isDryRun()) {
+            return this.saveDryRunFile(filePath, folder, publicId);
+        }
         console.error(`☁️ Uploading video to Cloudinary: ${filePath}`);
 
         try {
@@ -227,6 +262,9 @@ class CloudinaryService {
         folder: string,
         publicId?: string
     ): Promise<CloudinaryUploadResult> {
+        if (this.isDryRun()) {
+            return this.saveDryRunFile(filePath, folder, publicId);
+        }
         console.error(`☁️ Uploading audio to Cloudinary: ${filePath}`);
 
         try {
@@ -260,6 +298,9 @@ class CloudinaryService {
         folder: string,
         publicId?: string
     ): Promise<CloudinaryUploadResult> {
+        if (this.isDryRun()) {
+            return this.saveDryRunFile(filePath, folder, publicId);
+        }
         console.error(`☁️ Uploading image to Cloudinary: ${filePath}`);
 
         try {
@@ -317,6 +358,10 @@ class CloudinaryService {
      * Delete a file from Cloudinary
      */
     async deleteFile(publicId: string, resourceType: 'video' | 'image' = 'video'): Promise<void> {
+        if (this.isDryRun()) {
+            console.error(`🧪 [DRY RUN] Skipped Cloudinary deleteFile: ${publicId}`);
+            return;
+        }
         try {
             await cloudinary.uploader.destroy(publicId, {
                 resource_type: resourceType,
@@ -331,6 +376,10 @@ class CloudinaryService {
      * Delete multiple files from Cloudinary
      */
     async deleteFiles(publicIds: string[], resourceType: 'video' | 'image' = 'video'): Promise<void> {
+        if (this.isDryRun()) {
+            console.error(`🧪 [DRY RUN] Skipped Cloudinary deleteFiles (${publicIds.length} items)`);
+            return;
+        }
         try {
             await cloudinary.api.delete_resources(publicIds, {
                 resource_type: resourceType,
@@ -383,6 +432,10 @@ class CloudinaryService {
      * Clean up intermediate and scene files for a job
      */
     async cleanupJobFiles(jobId: string): Promise<void> {
+        if (this.isDryRun()) {
+            console.error(`🧪 [DRY RUN] Skipped Cloudinary cleanupJobFiles: ${jobId}`);
+            return;
+        }
         try {
             // Delete video/audio assets in the job folder
             await cloudinary.api.delete_resources_by_prefix(`video-gen/${jobId}`, {

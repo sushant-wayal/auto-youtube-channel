@@ -1,0 +1,42 @@
+{
+  "videoId": "dryrun-long-fixture",
+  "fixtureNote": "Two real scenes extracted from docs/video-documentation/video-script.md; binary audio/HTML/video assets stay in docs/video-documentation/ to avoid duplicating large files in git.",
+  "estimatedProdGeminiCalls": {
+    "script_generation": { "model": "gemini-3.8-flash", "calls": 1 },
+    "scene_storyboard": { "model": "gemini-3.6-flash", "calls": 10 },
+    "scene_html": { "model": "gemini-3.8-flash", "calls": 10 },
+    "thumbnail_design": { "model": "gemini-3.8-flash", "calls": 1 }
+  },
+  "script": {
+    "title": "Building a Fully Autonomous AI YouTube Channel",
+    "description": "Architecture deep dive dry-run fixture.",
+    "tags": ["architecture", "automation", "youtube"],
+    "scenes": [
+      {
+        "id": "scene-1",
+        "sceneTitle": "The Holy Grail of Content Automation",
+        "sceneTheme": "light",
+        "baseDuration": 36.0,
+        "holdDuration": 2.0,
+        "narration": "Creating high-quality technical content is notoriously difficult. You have to research trends, write an engaging script, record a flawless voiceover, animate technical diagrams, edit the footage, and finally publish it. For a single video, this can take days. But what if you could write code to do all of that for you? Today, we are looking at the architecture of a fully autonomous video generation pipeline. This isn't just a basic wrapper around a generative AI API. This is a robust, highly parallelized, CI/CD-driven distributed system. It researches internet trends, writes scripts, generates its own UI animations using HTML5 Canvas, clones human voices, mixes audio, renders videos, and schedules them on YouTube. And it does this every single day, without a single human click.",
+        "actions": [],
+        "audioFixture": "docs/video-documentation/audios/scene_1.wav",
+        "htmlFixture": "docs/video-documentation/visuals/html/scene_1.html",
+        "clipFixture": "docs/video-documentation/visuals/videos/scene_1.mp4"
+      },
+      {
+        "id": "scene-2",
+        "sceneTitle": "High-Level Architecture",
+        "sceneTheme": "light",
+        "baseDuration": 58.0,
+        "holdDuration": 2.0,
+        "narration": "Let's tear down this architecture, look at the brilliant engineering tradeoffs it makes, and see how you can build a system like this yourself. Let's start with the High-Level Architecture. When building an autonomous agent, the biggest mistake engineers make is tightly coupling the AI logic with the heavy compute logic. This project avoids that completely by splitting the architecture into three distinct planes: the Control Plane, the Compute Plane, and the Data Plane. The Control Plane is a Next.js 15 application. Think of this as the Brain. It handles all the complex AI prompt engineering, manages the state in a Redis database, and exposes a clean REST API. The Compute Plane is the Muscle. It's implemented as a Directed Acyclic Graph, or DAG, running on GitHub Actions. Instead of a single monolithic script, the system is broken down into five highly specialized microservices, built as NPM workspaces. They are purely functional, meaning they take structured JSON inputs and return JSON outputs. Finally, we have the Data Plane. Because GitHub Action runners are ephemeral, meaning they spin up and die in minutes, they cannot store state. So, the pipeline uses a push-and-pull model via Cloudinary. When a worker finishes generating a video clip or an audio file, it pushes the asset to Cloudinary, and passes the resulting URL down the pipeline.",
+        "actions": [],
+        "audioFixture": "docs/video-documentation/audios/scene_2.wav",
+        "htmlFixture": "docs/video-documentation/visuals/html/scene_2.html",
+        "clipFixture": "docs/video-documentation/visuals/videos/scene_2.mp4"
+      }
+    ],
+    "shorts": []
+  }
+}
