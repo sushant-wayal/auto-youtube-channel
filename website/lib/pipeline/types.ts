@@ -26,15 +26,36 @@ export type ActionIR =
     | { t: number; op: "group"; children: ActionIR[] }
     | { t: number; op: "transform"; translate?: [number, number]; children: ActionIR[] };
 
+export type ShortHookStyle =
+    | "surprising_result"
+    | "mistake"
+    | "this_vs_that"
+    | "code_bug"
+    | "question";
+
+export interface ScriptCritiqueSummary {
+    scores: {
+        hook: number;
+        clarity: number;
+        pacing: number;
+        originality: number;
+        technicalAccuracy: number;
+    };
+    weakest: string;
+    note: string;
+}
+
 export interface VideoScript {
     title: string;
     description: string;
     tags: string[];
     narration: string;
     scenes: SceneIR[];
+    critiqueSummary?: ScriptCritiqueSummary;
     shorts: {
         id: string;
         hook: string;
+        hookStyle?: ShortHookStyle;
         instagramCaption: string;
         scenes: SceneIR[];
     }[]

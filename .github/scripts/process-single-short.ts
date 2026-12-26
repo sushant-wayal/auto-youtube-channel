@@ -45,6 +45,7 @@ interface ScriptData {
         shorts: Array<{
             id: string;
             hook: string;
+            hookStyle?: string;
             instagramCaption?: string;
             caption?: string;
             scenes: ShortScene[];
@@ -491,6 +492,7 @@ async function processSingleShort(videoId: string, shortIndex: number, scriptDat
             rank: shortsRank + 1,
             caption,
             hook,
+            hookStyle: short.hookStyle,
             status: 'success' as const,
         };
 

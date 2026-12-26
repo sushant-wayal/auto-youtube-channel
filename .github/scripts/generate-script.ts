@@ -42,6 +42,7 @@ interface VideoScript {
     shorts: Array<{
         id: string;
         hook: string;
+        hookStyle?: string;
         instagramCaption: string;
         scenes: Array<{
             id: string;
@@ -56,7 +57,7 @@ interface VideoScript {
 async function generateScript(customIdea?: string): Promise<{ videoId: string; script: VideoScript; seriesContext?: any }> {
     validateConfig(['website']);
     const sceneRenderMethod =
-        process.env.SCENE_RENDER_METHOD?.toLowerCase() === 'ai' ? 'ai' : 'code';
+        process.env.SCENE_RENDER_METHOD?.toLowerCase() === 'code' ? 'code' : 'ai';
 
     let videoIdea: string;
     let seriesContext: any = undefined;
@@ -164,7 +165,22 @@ async function generateScript(customIdea?: string): Promise<{ videoId: string; s
         const videoId = `video-${Date.now()}`;
         const expectedScenes = data.script.scenes?.length || 0;
         const expectedShorts = data.script.shorts?.length || 0;
+        const hookStyles = (data.script.shorts || []).map((s, idx) => ({
+            shortId: `${videoId}-short-${idx}`,
+            hook: s.hook,
+            hookStyle: s.hookStyle || 'unknown',
+        }));
         console.error(`✅ Generated ${sceneRenderMethod}-render script: "${data.script.title}" (${expectedScenes} scenes, ${expectedShorts} shorts)`);
+
+        if (process.env.REDIS_URL && hookStyles.length > 0) {
+            try {
+                const redis = new Redis(process.env.REDIS_URL);
+                await redis.set(`pipeline:video:${videoId}:hook_styles`, JSON.stringify(hookStyles), 'EX', 60 * 60 * 24 * 30);
+                await redis.quit();
+            } catch (err) {
+                console.warn('⚠️ Failed to store Shorts hook styles in Redis (non-fatal):', err);
+            }
+        }
 
         await setMetadata({
             videoId,

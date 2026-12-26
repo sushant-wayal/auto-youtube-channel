@@ -1,10 +1,31 @@
 import { GeminiService } from "@/lib/ai";
-import { VideoScript } from "./types";
-import { promises as fs } from "fs";
-import path from "path";
+import { ScriptCritiqueSummary, ShortHookStyle, VideoScript } from "./types";
 import { SeriesContext, buildSeriesContextPrompt } from "./series-context";
 import { formatYouTubeTitle } from "@/lib/title-formatter";
 import Redis from "ioredis";
+
+export const SHORT_HOOK_STYLES: readonly ShortHookStyle[] = [
+  "surprising_result",
+  "mistake",
+  "this_vs_that",
+  "code_bug",
+  "question",
+] as const;
+
+const HOOK_STYLE_DESCRIPTIONS: Record<ShortHookStyle, string> = {
+  surprising_result: "Open with a concrete counter-intuitive number or result immediately.",
+  mistake: "Open with the exact mistake engineers make and what breaks.",
+  this_vs_that: "Open with a sharp side-by-side contrast (X vs Y) where one wins decisively.",
+  code_bug: "Open directly on a tiny bug in real code that causes an outage or surprise.",
+  question: "Open with a specific, high-stakes technical question the viewer wants answered right now.",
+};
+
+/** Rotate cleanly through the 5 Shorts hook styles with no duplicates within a single video. */
+export function pickShortHookStyles(startCursor: number, count: number = 2): ShortHookStyle[] {
+  const n = SHORT_HOOK_STYLES.length;
+  const start = ((Math.floor(startCursor) % n) + n) % n;
+  return Array.from({ length: Math.min(count, n) }, (_, i) => SHORT_HOOK_STYLES[(start + i) % n]);
+}
 
 function getStorytellerPersona(genre?: string, customPrompt?: string): string {
   if (customPrompt && customPrompt.trim()) {
@@ -59,29 +80,36 @@ class ScriptGenerationService {
 
     let channelGenre = process.env.CHANNEL_GENRE || "tech";
     let channelGenrePrompt = process.env.CHANNEL_GENRE_PROMPT || "";
+    let hookCursor = Math.floor(Date.now() / 60_000);
 
     if (process.env.REDIS_URL) {
       try {
         const redis = new Redis(process.env.REDIS_URL);
-        const [storedGenre, storedPrompt] = await Promise.all([
+        const [storedGenre, storedPrompt, nextCursor] = await Promise.all([
           redis.get("settings:channel_genre"),
           redis.get("settings:channel_genre_prompt"),
+          redis.incrby("pipeline:shorts:hook_style_cursor", 2),
         ]);
         await redis.quit();
         if (storedGenre) channelGenre = storedGenre;
         if (storedPrompt) channelGenrePrompt = storedPrompt;
+        if (typeof nextCursor === "number" && Number.isFinite(nextCursor)) {
+          hookCursor = nextCursor - 2;
+        }
       } catch (e) {
         // Fallback to defaults
       }
     }
 
+    const hookStyles = pickShortHookStyles(hookCursor, 2);
     const prompt = this.buildScriptPrompt(
       videoIdea,
       duration,
       renderMethod,
       seriesContext,
       channelGenre,
-      channelGenrePrompt
+      channelGenrePrompt,
+      hookStyles
     );
 
     try {
@@ -92,8 +120,11 @@ class ScriptGenerationService {
         topP: 0.95,
       });
 
-      const script = this.parseScriptResponse(response, videoIdea, renderMethod);
-      return script;
+      const draft = this.parseScriptResponse(response, videoIdea, renderMethod, hookStyles);
+      if (renderMethod === "ai" && process.env.DISABLE_SCRIPT_CRITIQUE !== "1") {
+        return await this.critiqueAndRewriteScript(draft, videoIdea, hookStyles, renderMethod);
+      }
+      return draft;
     } catch (error) {
       console.error("Error generating script:", error);
       throw new Error(`Failed to generate script: ${error}`);
@@ -101,7 +132,65 @@ class ScriptGenerationService {
   }
 
   private getSceneRenderMethod(): "code" | "ai" {
-    return process.env.SCENE_RENDER_METHOD === "ai" ? "ai" : "code";
+    return process.env.SCENE_RENDER_METHOD?.toLowerCase() === "code" ? "code" : "ai";
+  }
+
+  /** One critique-and-rewrite call: score 5 dimensions, then rewrite to fix the weakest. */
+  async critiqueAndRewriteScript(
+    draft: VideoScript,
+    videoIdea: string,
+    hookStyles: ShortHookStyle[],
+    renderMethod: "code" | "ai" = "ai"
+  ): Promise<VideoScript> {
+    const prompt = `You are a ruthless YouTube retention editor reviewing a script draft about: "${videoIdea}".
+
+Score each dimension 1-10:
+- hook (concrete 0-5s cold open, 5-15s clear viewer promise, first payoff by 45s)
+- clarity (jargon grounded, cause-and-effect unmistakable)
+- pacing (3-4 ~90s levels with payoff -> next question, no padding, no goodbye speech, 6-9 min total)
+- originality (specific mechanisms, real trade-offs, zero generic fluff)
+- technicalAccuracy (claims accurate, no invented benchmarks or fake metrics)
+
+Identify the SINGLE weakest dimension and rewrite the script to fix it — especially tightening any slow opening, vague claim, missing payoff, or clunky Short loop. Preserve exact JSON shape for scenes (actions: []) and EXACTLY 2 Shorts (15-30s, single narrated "content" scene starting at 0.0s, last line loops into first line, keep each short's "hook" title and "hookStyle").
+
+Return ONLY valid JSON:
+{
+  "critiqueSummary": {
+    "scores": { "hook": 7, "clarity": 8, "pacing": 6, "originality": 7, "technicalAccuracy": 9 },
+    "weakest": "pacing",
+    "note": "one sentence describing the fix applied"
+  },
+  "script": { ...full rewritten script object with title, description, tags, scenes, shorts... }
+}
+
+DRAFT SCRIPT:
+${JSON.stringify({ title: draft.title, description: draft.description, tags: draft.tags, scenes: draft.scenes, shorts: draft.shorts })}`;
+
+    try {
+      const raw = await this.gemini.generateText(prompt, {
+        model: process.env.GEMINI_MODEL || "gemini-3.8-flash",
+        feature: "script_critique_rewrite",
+        temperature: 0.45,
+        topP: 0.9,
+      });
+      const cleaned = this.fixCommonJsonIssues(
+        raw.trim().replace(/^```json\s*/i, "").replace(/^```\s*/, "").replace(/\s*```$/, "").trim()
+      );
+      const parsed = JSON.parse(cleaned) as { critiqueSummary?: ScriptCritiqueSummary; script?: unknown };
+      if (!parsed || !parsed.script || typeof parsed.script !== "object") {
+        console.warn("[ScriptCritique] Missing rewritten script payload; keeping initial draft.");
+        return draft;
+      }
+      const rewritten = this.parseScriptResponse(JSON.stringify(parsed.script), videoIdea, renderMethod, hookStyles);
+      if (rewritten.scenes.length === 0) return draft;
+      return {
+        ...rewritten,
+        critiqueSummary: parsed.critiqueSummary,
+      };
+    } catch (err) {
+      console.warn("[ScriptCritique] Critique/rewrite call failed; keeping initial draft:", err);
+      return draft;
+    }
   }
 
   private buildScriptPrompt(
@@ -110,39 +199,83 @@ class ScriptGenerationService {
     renderMethod: "code" | "ai",
     seriesContext?: SeriesContext,
     channelGenre?: string,
-    channelGenrePrompt?: string
+    channelGenrePrompt?: string,
+    hookStyles: ShortHookStyle[] = pickShortHookStyles(0, 2)
   ): string {
-    const aiRenderOverride = renderMethod === "ai"
-      ? `
-========================
-SCENE_RENDER_METHOD=ai OVERRIDE
-========================
-
-The scene renderer will generate final HTML from each scene narration separately.
-
-For every long-form scene:
-- Still write high-quality narration.
-- Keep sceneTitle/baseDuration/holdDuration/id exactly as requested.
-- Include 5–8 concise, scene-specific actions using only text, rect, line, or icon. These are a resilience fallback for the legacy code renderer if both AI HTML routes fail; they are not the primary visual plan.
-- Keep the fallback actions simple and legible: introduce the key subject, show one basic relationship or state change, and land on the scene's takeaway. Do not spend tokens on detailed code-renderer choreography.
-- Ignore all action-count requirements below; they apply only when SCENE_RENDER_METHOD=code.
-
-For YouTube Shorts when SCENE_RENDER_METHOD=ai:
-- Do NOT generate a silent hook scene (id: "hook") followed by a content scene.
-  NOTE: This refers to removing the HOOK SCENE object inside the "scenes" array — do NOT confuse this with the "hook" field on the short object.
-  The "hook" field on each short (e.g., "Why databases round-trip on every read?") is the YouTube video TITLE and MUST always be present.
-- Instead, each short MUST contain only a SINGLE scene in the "scenes" array (e.g., exactly 1 scene total per short).
-- This single scene should have:
-  - "id": "content"
-  - "baseDuration": 10.0 to 15.0 (the total duration for the entire short)
-  - "holdDuration": 0.5
-  - "narration": The full narration explaining the concept (do not make the narration empty)
-  - "actions": 5–8 concise, scene-specific actions using only text, rect, line, or icon for the same legacy-renderer contingency described above.
-- Ignore all hook scene requirements and content scene rules below; they apply only when SCENE_RENDER_METHOD=code.
-`
-      : "";
-
     const storytellerPersona = getStorytellerPersona(channelGenre, channelGenrePrompt);
+
+    if (renderMethod === "ai") {
+      return `${storytellerPersona}
+
+Write a retention-engineered YouTube script about:
+"${videoIdea}"
+
+Visuals are generated separately as custom AI HTML from each scene's narration. Do NOT output canvas "actions" arrays or drawing instructions. Return ONLY valid JSON matching the schema below.
+${buildSeriesContextPrompt(seriesContext)}
+
+========================
+LONG-FORM STRUCTURE (6-9 MINUTES, STORY DRIVES LENGTH)
+========================
+- 0-5 s (cold open): Open directly on the concrete failure, outage, or surprising result in exact terms. NO greeting, NO channel intro, NO textbook definition.
+- 5-15 s (promise): Tell the viewer plainly what they will be able to spot, fix, or build by the end.
+- First real payoff by 45 s: Do NOT stall or tease endlessly — deliver a real, usable insight inside the first 45 seconds.
+- Body = 3 or 4 "levels" (~90 s each, roughly 5-7 scenes total across the video). Each level ends with a clear payoff AND opens the next concrete question that pulls the viewer forward.
+- Length follows the story: aim for 6-9 minutes total (~950-1,450 spoken words at ~160 WPM; ~150-240 words per scene). Set baseDuration = Math.round(wordCount / 2.65). ZERO padding, ZERO filler recaps, ZERO goodbye speech ("thanks for watching, like and subscribe"). End sharply on the final concrete rule of thumb.
+- Never invent fake benchmarks, fabricated studies, or unverified latency numbers. Use sound reasoning or clearly labeled illustrative examples.
+- Give each scene a short "sceneTitle" (3-7 words, used for YouTube chapters).
+- Keep narration clean for TTS (avoid [PAUSE] tags, emojis, or stage directions).
+
+========================
+SHORTS RULES (EXACTLY 2 SHORTS PER VIDEO)
+========================
+- Generate EXACTLY 2 Shorts (15-30 seconds each, one crisp idea, ~45-85 spoken words at ~180 WPM).
+- Voice starts at 0.0 s — NO silent hook scene inside "scenes". Each Short has EXACTLY 1 scene: { "id": "content", "baseDuration": 15-30, "holdDuration": 0.3, "narration": "...", "sceneTheme": "dark" }.
+- First frame is already composed and moving (voice opens immediately with tension).
+- The LAST spoken line MUST loop naturally and grammatically/conceptually back into the FIRST line so replays feel seamless.
+- Keep the "hook" field on each Short as its punchy YouTube title (<= 100 chars).
+- Do NOT force "YOU/YOUR + 4 words". Use the assigned hook style for each Short:
+  - Short 1 ("short-1"): hookStyle = "${hookStyles[0]}" — ${HOOK_STYLE_DESCRIPTIONS[hookStyles[0]]}
+  - Short 2 ("short-2"): hookStyle = "${hookStyles[1]}" — ${HOOK_STYLE_DESCRIPTIONS[hookStyles[1]]}
+- Include "instagramCaption": 3-4 short paste-ready paragraphs separated by \\n\\n, plus a final paragraph with 3-5 relevant hashtags (no #fyp, #viral, #explorepage).
+
+========================
+REQUIRED JSON SCHEMA
+========================
+{
+  "title": "High-CTR YouTube title (<= 100 chars, ideal 50-70 chars)",
+  "description": "2-3 sentence YouTube description",
+  "tags": ["tag1", "tag2", "tag3"],
+  "scenes": [
+    {
+      "id": "scene-1",
+      "sceneTitle": "3-7 word chapter title",
+      "sceneTheme": "dark",
+      "baseDuration": 45,
+      "holdDuration": 0.5,
+      "narration": "Cold open in 0-5s, promise in 5-15s, first payoff by 45s..."
+    }
+  ],
+  "shorts": [
+    {
+      "id": "short-1",
+      "hook": "Short YouTube title (<= 100 chars)",
+      "hookStyle": "${hookStyles[0]}",
+      "instagramCaption": "Line 1...\\n\\nContext...\\n\\n#Tag1 #Tag2 #Tag3",
+      "scenes": [
+        {
+          "id": "content",
+          "sceneTheme": "dark",
+          "baseDuration": 22,
+          "holdDuration": 0.3,
+          "narration": "Voice starts at 0.0s... last line loops naturally into the first line."
+        }
+      ]
+    }
+  ]
+}`;
+    }
+
+    const aiRenderOverride = "";
 
     return `${storytellerPersona}
 
@@ -628,7 +761,12 @@ If the format is violated, the output will be rejected.
 `;
   }
 
-  private parseScriptResponse(response: string, videoIdea: string, renderMethod: "code" | "ai" = "code"): VideoScript {
+  private parseScriptResponse(
+    response: string,
+    videoIdea: string,
+    renderMethod: "code" | "ai" = "ai",
+    hookStyles: ShortHookStyle[] = pickShortHookStyles(0, 2)
+  ): VideoScript {
     try {
       let cleanResponse = response.trim();
 
@@ -700,45 +838,61 @@ If the format is violated, the output will be rejected.
         tags: Array.isArray(parsed.tags) ? parsed.tags : [],
         narration: this.preprocessNarration(narration),
         scenes: Array.isArray(parsed.scenes)
-          ? parsed.scenes.map((scene: any) => {
+          ? parsed.scenes.map((scene: any, idx: number) => {
               const narrationText = scene.narration || "";
               const wordCount = narrationText.trim().split(/\s+/).filter(Boolean).length;
-              const calculatedDuration = Math.round((wordCount / 2.05) * 10) / 10;
+              const rate = renderMethod === "ai" ? 2.65 : 2.05;
+              const calculatedDuration = Math.round((wordCount / rate) * 10) / 10;
               // If baseDuration is missing or drastically smaller than spoken narration, align with spoken narration
               const baseDuration = (typeof scene.baseDuration === "number" && scene.baseDuration >= calculatedDuration * 0.85)
                 ? scene.baseDuration
                 : Math.max(calculatedDuration, 15);
               return {
                 ...scene,
+                id: scene.id || `scene-${idx + 1}`,
+                actions: Array.isArray(scene.actions) ? scene.actions : [],
                 baseDuration,
-                holdDuration: typeof scene.holdDuration === "number" ? scene.holdDuration : 2.0,
+                holdDuration: typeof scene.holdDuration === "number" ? scene.holdDuration : (renderMethod === "ai" ? 0.5 : 2.0),
               };
             })
           : [],
         shorts: Array.isArray(parsed.shorts)
-          ? parsed.shorts.slice(0, 5).map((short: any) => ({
+          ? parsed.shorts.slice(0, renderMethod === "ai" ? 2 : 5).map((short: any, idx: number) => ({
               ...short,
+              id: short.id || `short-${idx + 1}`,
               hook: short.hook ? formatYouTubeTitle(short.hook, 100) : short.hook,
+              hookStyle: SHORT_HOOK_STYLES.includes(short.hookStyle)
+                ? short.hookStyle
+                : hookStyles[idx % hookStyles.length],
               instagramCaption: this.normalizeInstagramCaption(short.instagramCaption),
+              scenes: Array.isArray(short.scenes)
+                ? short.scenes.map((sc: any, scIdx: number) => ({
+                    ...sc,
+                    id: sc.id || (scIdx === 0 ? "content" : `scene-${scIdx + 1}`),
+                    actions: Array.isArray(sc.actions) ? sc.actions : [],
+                  }))
+                : [],
             }))
-          : [], // Max 5 shorts
+          : [],
       };
 
       if (renderMethod === "ai") {
-        // Keep the lightweight action plan even in AI mode. It is the visual
-        // safety net used when storyboard/direct-HTML generation is unavailable.
-        // AI-mode shorts should begin with narrated content, not a silent legacy
-        // hook scene that would otherwise render as a blank clip on fallback.
+        // AI-mode Shorts start voicing at 0.0s with NO silent hook scene and 1 single scene.
         return {
           ...script,
-          shorts: script.shorts.map(short => {
-            const narratedScenes = short.scenes.filter(scene => scene.narration?.trim());
-            const hasNarratedContent = narratedScenes.some(scene => scene.id !== "hook");
+          shorts: script.shorts.slice(0, 2).map(short => {
+            const narratedScenes = short.scenes.filter(scene => scene.narration?.trim() && scene.id !== "hook");
+            const singleScene = narratedScenes.length > 0
+              ? [{
+                  ...narratedScenes[0],
+                  id: "content",
+                  narration: narratedScenes.map(s => s.narration.trim()).join(" "),
+                  actions: [],
+                }]
+              : short.scenes.slice(0, 1).map(sc => ({ ...sc, actions: [] }));
             return {
               ...short,
-              scenes: hasNarratedContent
-                ? narratedScenes.filter(scene => scene.id !== "hook")
-                : short.scenes,
+              scenes: singleScene,
             };
           }),
         };
