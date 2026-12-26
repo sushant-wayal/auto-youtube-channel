@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import {
     LLM_USAGE_KEY_PREFIX,
     LLM_USAGE_TTL_SECONDS,
+    aggregateDailyHashes,
     extractUsageMetrics,
     recordLlmUsage,
     fetchLlmUsageSummary,
@@ -130,6 +131,26 @@ async function run() {
     assert.equal(summary.byFeature.length, 1);
     assert.equal(summary.byFeature[0].feature, "scene_html");
     assert.equal(summary.byModel[0].model, "gemini-3.8-flash");
+    assert.equal(summary.byModel[0].todayCalls, 2);
+
+    // 5. Verify todayCalls only counts the latest day in the window.
+    const multiDay = aggregateDailyHashes(
+        ["2026-12-25", "2026-12-26"],
+        [
+            { "f:scene_html|m:gemini-3.8-flash|calls": "5", "f:scene_html|m:gemini-3.8-flash|total": "5000" },
+            {
+                "f:scene_html_fix|m:gemini-3.8-flash|calls": "2",
+                "f:scene_html_fix|m:gemini-3.8-flash|total": "3000",
+                "f:scene_visual_critique|m:gemini-3.5-flash-lite|calls": "4",
+                "f:scene_visual_critique|m:gemini-3.5-flash-lite|total": "1200",
+            },
+        ],
+    );
+    const m38 = multiDay.byModel.find((m) => m.model === "gemini-3.8-flash");
+    const m35 = multiDay.byModel.find((m) => m.model === "gemini-3.5-flash-lite");
+    assert.equal(m38?.calls, 7);
+    assert.equal(m38?.todayCalls, 2);
+    assert.equal(m35?.todayCalls, 4);
 
     // 5. Redis error must never throw.
     const brokenRedis: MinimalRedisLike = {

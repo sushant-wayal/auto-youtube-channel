@@ -33,6 +33,7 @@ interface FeatureUsage extends UsageBucket {
 
 interface ModelUsage extends UsageBucket {
   model: string;
+  todayCalls?: number;
 }
 
 interface DailyUsage extends UsageBucket {
@@ -71,9 +72,28 @@ const HIGH_STATIC_PROMPT_FEATURES = new Set([
   "scene_storyboard",
   "scene_html",
   "scene_html_fallback",
+  "scene_html_fix",
   "script_generation",
   "comment_reply",
 ]);
+
+// Verified from aistudio.google.com/rate-limit (shared per project/key).
+const FREE_TIER_RPD: Record<string, number> = {
+  "gemini-3.8-flash": 20,
+  "gemini-3.6-flash": 20,
+  "gemini-3-flash-preview": 20,
+  "gemini-2.5-flash-lite": 20,
+  "gemini-3.5-flash-lite": 500,
+  "gemini-3.1-flash-lite": 500,
+};
+
+function getFreeTierRpd(modelId: string): number | null {
+  const key = modelId.toLowerCase();
+  if (FREE_TIER_RPD[key]) return FREE_TIER_RPD[key];
+  if (key.includes("flash-lite")) return 500;
+  if (key.includes("flash")) return 20;
+  return null;
+}
 
 function fmtInt(n: number): string {
   return Math.round(n).toLocaleString();
@@ -702,7 +722,9 @@ export default function LlmUsageClient() {
         <Card>
           <CardHeader>
             <CardTitle className="text-base">Per-Model Breakdown</CardTitle>
-            <CardDescription>Actual winning Gemini model after fallback rotation.</CardDescription>
+            <CardDescription>
+              Actual winning Gemini model after fallback rotation. Today&apos;s calls use UTC day (AI Studio resets at midnight PT).
+            </CardDescription>
           </CardHeader>
           <CardContent className="overflow-x-auto">
             <table className="w-full text-sm text-left border-collapse">
@@ -710,6 +732,7 @@ export default function LlmUsageClient() {
                 <tr className="border-b text-xs text-muted-foreground">
                   <th className="py-2 pr-3">Model</th>
                   <th className="py-2 pr-3 text-right">Calls</th>
+                  <th className="py-2 pr-3 text-right">Today (UTC) / RPD</th>
                   <th className="py-2 pr-3 text-right">Avg Uncached In</th>
                   <th className="py-2 pr-3 text-right">Avg Cached In</th>
                   <th className="py-2 pr-3 text-right">Avg Out</th>
@@ -721,10 +744,21 @@ export default function LlmUsageClient() {
                 {usage.byModel.map((m) => {
                   const p = resolveModelPricing(m.model, priceMap);
                   const cost = calcCost(m.uncachedInputTokens, m.cachedInputTokens, m.outputTokens + m.thoughtTokens, p);
+                  const todayCalls = m.todayCalls ?? 0;
+                  const rpd = getFreeTierRpd(m.model);
+                  const rpdPct = rpd ? todayCalls / rpd : 0;
+                  const rpdClass = rpdPct >= 1
+                    ? "text-red-600 dark:text-red-400 font-semibold"
+                    : rpdPct >= 0.8
+                      ? "text-amber-600 dark:text-amber-400 font-medium"
+                      : "text-muted-foreground";
                   return (
                     <tr key={m.model} className="border-b last:border-0">
                       <td className="py-2 pr-3 font-mono text-xs">{m.model}</td>
                       <td className="py-2 pr-3 text-right tabular-nums">{fmtInt(m.calls)}</td>
+                      <td className={`py-2 pr-3 text-right tabular-nums text-xs ${rpdClass}`}>
+                        {fmtInt(todayCalls)} / {rpd ? fmtInt(rpd) : "—"}
+                      </td>
                       <td className="py-2 pr-3 text-right tabular-nums">{fmtInt(m.avgUncachedIn)}</td>
                       <td className="py-2 pr-3 text-right tabular-nums">{fmtInt(m.avgCachedIn)}</td>
                       <td className="py-2 pr-3 text-right tabular-nums">{fmtInt(m.avgOut)}</td>

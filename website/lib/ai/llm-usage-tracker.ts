@@ -64,6 +64,7 @@ export interface FeatureUsageSummary extends AggregatedUsageBucket {
 
 export interface ModelUsageSummary extends AggregatedUsageBucket {
     model: string;
+    todayCalls: number;
 }
 
 export interface DailyUsageSummary extends AggregatedUsageBucket {
@@ -271,6 +272,7 @@ export function aggregateDailyHashes(
     const featureTotals = new Map<string, MutableCounts>();
     const featureModelTotals = new Map<string, Map<string, MutableCounts>>();
     const modelTotals = new Map<string, MutableCounts>();
+    const todayModelCalls = new Map<string, number>();
     const daily: DailyUsageSummary[] = [];
 
     for (let i = 0; i < dates.length; i++) {
@@ -331,6 +333,9 @@ export function aggregateDailyHashes(
                 modelTotals.set(model, mCounts);
             }
             addCounts(mCounts, counts);
+            if (i === dates.length - 1) {
+                todayModelCalls.set(model, (todayModelCalls.get(model) || 0) + counts.calls);
+            }
         }
 
         daily.push({ date, ...finalizeBucket(dayCounts) });
@@ -347,7 +352,11 @@ export function aggregateDailyHashes(
         .sort((a, b) => b.totalTokens - a.totalTokens);
 
     const byModel: ModelUsageSummary[] = Array.from(modelTotals.entries())
-        .map(([model, counts]) => ({ model, ...finalizeBucket(counts) }))
+        .map(([model, counts]) => ({
+            model,
+            todayCalls: todayModelCalls.get(model) || 0,
+            ...finalizeBucket(counts),
+        }))
         .sort((a, b) => b.totalTokens - a.totalTokens);
 
     return {
