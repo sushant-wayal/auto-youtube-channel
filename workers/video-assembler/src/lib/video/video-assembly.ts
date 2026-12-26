@@ -456,14 +456,15 @@ export class VideoAssemblyService {
         -------------------------- */
 
         console.error(`🏷️  Finalizing video output...`);
+        const enableShortsLogo = process.env.ENABLE_SHORTS_LOGO_OVERLAY === 'true';
         await input.onProgress?.({
             phase: 'finalize',
             verifiedPct: 84,
             phaseRatio: 0,
-            activity: input.isShort ? 'Overlaying channel logo...' : 'Finalizing master video...',
+            activity: input.isShort && enableShortsLogo ? 'Overlaying channel logo...' : 'Finalizing master video...',
         });
         const finalOutput = path.join(outputDir, "final.mp4");
-        if (input.isShort) {
+        if (input.isShort && enableShortsLogo) {
             console.error(`  📱 Overlaying logo for Shorts format...`);
             await this.overlayLogo(finalVideo, input.branding?.logo, finalOutput, (outTimeMs) => {
                 const ratio = Math.max(0, Math.min(1, outTimeMs / combinedDurationMs));
