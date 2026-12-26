@@ -258,6 +258,15 @@ jobs:
         run: |
           npx tsx .github/scripts/render-scenes.ts "${{ needs.generate-script.outputs.video_id }}" >> $GITHUB_OUTPUT
 
+      - name: Upload scene contact sheets
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: contact-sheets-longform-${{ github.run_id }}
+          path: contact-sheets/**/*.png
+          if-no-files-found: ignore
+          retention-days: 7
+
   # Step 4: Generate thumbnail (runs in parallel with everything above)
   generate-thumbnail:
     name: Generate Thumbnail
@@ -543,6 +552,15 @@ jobs:
           SCRIPT_DATA: ${{ needs.generate-script.outputs.script_data }}
         run: |
           npx tsx .github/scripts/process-single-short.ts "${{ needs.generate-script.outputs.video_id }}"
+
+      - name: Upload short contact sheets
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: contact-sheets-short-${{ matrix.short_index }}-${{ github.run_id }}
+          path: contact-sheets/**/*.png
+          if-no-files-found: ignore
+          retention-days: 7
 
   # Update shorts job status immediately once parallel shorts complete
   shorts-status-update:

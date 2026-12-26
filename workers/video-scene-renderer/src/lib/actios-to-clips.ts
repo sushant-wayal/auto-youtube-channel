@@ -4,11 +4,13 @@ import Redis from "ioredis";
 
 import { SceneHtmlRenderer } from "./scene-rendring/action-flow-to-html";
 import { HtmlToVideoService } from "./scene-rendring/htmlToVideoService";
+import { runHtmlQualityGate } from "./scene-rendring/html-quality-gate";
 import { acquireSceneHtmlTicket } from "./scene-html-ticket-queue";
 import { ActionIR, SceneIR } from "../types";
 import CloudinaryService from '../../../../shared/services/cloudinary-service';
 import type { SoundEvent } from '../../../../workers/video-assembler/src/lib/assests/sfx-mixer';
 import type { WordTiming } from '../../../../shared/services/scene-timings-store';
+import { loadVideoStoryboard, saveVideoStoryboard, type StoredVideoStoryboard } from '../../../../shared/services/storyboard-store';
 
 export const SCENE_AUDIO_PAD_SECONDS = 0.05;
 
@@ -96,6 +98,11 @@ export class ClipsRenderService {
     try {
       await this.pruneStaleSceneUrls(redis);
 
+      let videoStoryboard: StoredVideoStoryboard | null = null;
+      if (this.renderMethod === "ai") {
+        videoStoryboard = await this.ensureVideoStoryboard();
+      }
+
       for (let i = 0; i < this.scenes.length; i++) {
         const scene = this.scenes[i];
         // Version the cache and include the render mode. Older AI runs could
@@ -156,10 +163,65 @@ export class ClipsRenderService {
           let plannedSoundEvents: SoundEvent[] | undefined;
 
           if (this.renderMethod === "ai") {
-            const generated = await this.generateAiSceneHtml(scene, duration, i, this.wordTimingsByScene?.[i]);
+            const isFinalScene = i === this.scenes.length - 1;
+            const sceneBoard = videoStoryboard?.scenes.find(s => s.sceneId === scene.id) ?? videoStoryboard?.scenes[i];
+            const generated = await this.generateAiSceneHtml(
+              scene,
+              duration,
+              i,
+              this.wordTimingsByScene?.[i],
+              videoStoryboard,
+              sceneBoard,
+              isFinalScene,
+            );
             html = generated.html;
             animationStopTime = generated.animationStopTime;
             plannedSoundEvents = generated.soundEvents;
+
+            const contactSheetPath = path.resolve(
+              process.env.CONTACT_SHEETS_DIR || "contact-sheets",
+              this.jobId,
+              `${scene.id}.png`,
+            );
+            let gate = await runHtmlQualityGate({
+              html,
+              width,
+              height,
+              duration,
+              isShort: this.isShort,
+              contactSheetPath,
+              sceneLabel: `${this.jobId}/${scene.id}`,
+            });
+
+            if (!gate.ok) {
+              console.warn(`[QualityGate] Scene ${scene.id} failed initial check (${gate.errors.join("; ")}); sending 1 repair call...`);
+              const repaired = await this.generateAiSceneHtml(
+                scene,
+                duration,
+                i,
+                this.wordTimingsByScene?.[i],
+                videoStoryboard,
+                sceneBoard,
+                isFinalScene,
+                { previousHtml: html, repairErrors: gate.errors },
+              );
+              html = repaired.html;
+              gate = await runHtmlQualityGate({
+                html,
+                width,
+                height,
+                duration,
+                isShort: this.isShort,
+                contactSheetPath,
+                sceneLabel: `${this.jobId}/${scene.id} (repaired)`,
+              });
+              if (!gate.ok) {
+                throw new Error(
+                  `Quality gate failed for ${scene.id} after 1 repair attempt: ${gate.errors.join(" | ")} (contact sheet: ${contactSheetPath})`,
+                );
+              }
+              console.error(`✅ [QualityGate] Scene ${scene.id} passed after 1 repair call.`);
+            }
           } else {
             const rendered = this.htmlRenderer.render({
                 duration: scene.baseDuration,
@@ -328,11 +390,61 @@ export class ClipsRenderService {
     await redis.expire(key, 86400 * 7);
   }
 
+  private async ensureVideoStoryboard(): Promise<StoredVideoStoryboard | null> {
+    const cached = await loadVideoStoryboard(this.jobId).catch(() => null);
+    if (cached) {
+      console.error(`♻️ Reusing cached video-wide storyboard for ${this.jobId}`);
+      return cached;
+    }
+
+    const releaseTicket = await acquireSceneHtmlTicket(`${this.jobId}/storyboard`);
+    try {
+      const res = await fetch(`${this.websiteDomain}/api/generate-storyboard`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          videoId: this.jobId,
+          isShort: this.isShort,
+          scenes: this.scenes.map((s, idx) => ({
+            id: s.id,
+            sceneTitle: s.sceneTitle,
+            narration: s.narration || "",
+            duration: (() => {
+              const m = this.measuredDurations?.[idx];
+              const d = (typeof m === "number" && Number.isFinite(m) && m > 0)
+                ? m + SCENE_AUDIO_PAD_SECONDS
+                : s.baseDuration + (s.holdDuration ?? 0);
+              return Math.min(d, 120);
+            })(),
+          })),
+        }),
+        signal: AbortSignal.timeout(270_000),
+      });
+      if (!res.ok) {
+        console.warn(`[Storyboard] /api/generate-storyboard failed (${res.status}); falling back to per-scene generation.`);
+        return null;
+      }
+      const data = await res.json() as { storyboard?: StoredVideoStoryboard };
+      if (!data.storyboard) return null;
+      await saveVideoStoryboard(this.jobId, data.storyboard).catch(() => {});
+      return data.storyboard;
+    } catch (err) {
+      console.warn("[Storyboard] Video-wide storyboard call failed; falling back to per-scene generation:", err);
+      return null;
+    } finally {
+      await releaseTicket();
+    }
+  }
+
   private async generateAiSceneHtml(
     scene: SceneIR,
     duration: number,
     sceneIndex: number,
-    wordTimings?: WordTiming[]
+    wordTimings?: WordTiming[],
+    videoStoryboard?: StoredVideoStoryboard | null,
+    sceneBoard?: StoredVideoStoryboard["scenes"][number],
+    isFinalScene?: boolean,
+    repair?: { previousHtml: string; repairErrors: string[] },
   ): Promise<{ html: string; animationStopTime: number; soundEvents?: SoundEvent[] }> {
     // Keep the FIFO wait in the long-running renderer worker, not inside a
     // five-minute Vercel request. The website's project limiter still reserves
@@ -343,7 +455,7 @@ export class ClipsRenderService {
       totalScenes: this.scenes.length,
       sceneId: scene.id,
     });
-    const releaseTicket = await acquireSceneHtmlTicket(`${this.jobId}/${scene.id}`);
+    const releaseTicket = await acquireSceneHtmlTicket(`${this.jobId}/${scene.id}${repair ? "/repair" : ""}`);
     let response: Response;
     try {
       await this.onProgress?.({
@@ -361,8 +473,16 @@ export class ClipsRenderService {
           narration: scene.narration || "",
           duration,
           isShort: this.isShort,
+          isFinalScene: Boolean(isFinalScene),
           allowEmptyNarration: true,
           ...(wordTimings && wordTimings.length > 0 ? { wordTimings } : {}),
+          ...(sceneBoard ? { videoStoryboard: sceneBoard } : {}),
+          ...(videoStoryboard ? {
+            videoPalette: videoStoryboard.palette,
+            videoRecurringSubject: videoStoryboard.recurringSubject,
+            videoVisualStyle: videoStoryboard.visualStyle,
+          } : {}),
+          ...(repair ? { previousHtml: repair.previousHtml, repairErrors: repair.repairErrors } : {}),
         }),
         signal: AbortSignal.timeout(270_000),
       });
@@ -379,7 +499,7 @@ export class ClipsRenderService {
       html?: string;
       soundEvents?: SoundEvent[];
       error?: string;
-      generationMode?: "storyboard" | "direct-html-fallback";
+      generationMode?: "video-storyboard" | "storyboard" | "direct-html-fallback" | "repair";
     };
     if (!data.html) {
       throw new Error(data.error || "AI scene HTML generation returned no HTML");
