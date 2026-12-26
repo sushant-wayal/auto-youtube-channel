@@ -323,12 +323,24 @@ function applyDependencyBlocking(
         }
     }
 
-    if (failedOrBlocked('renderScenes') || failedOrBlocked('generateVoiceover')) {
+    // Voice-first DAG: generateVoiceover failure blocks renderScenes, assembleLongForm, and uploadYoutube.
+    if (failedOrBlocked('generateVoiceover')) {
+        if (canBlockOrReset('renderScenes')) {
+            stages.renderScenes.status = 'blocked';
+            stages.renderScenes.currentActivity = 'Blocked: Voiceover generation failed';
+        }
         if (canBlockOrReset('assembleLongForm')) {
             stages.assembleLongForm.status = 'blocked';
-            stages.assembleLongForm.currentActivity = failedOrBlocked('renderScenes')
-                ? 'Blocked: Scene rendering failed'
-                : 'Blocked: Voiceover generation failed';
+            stages.assembleLongForm.currentActivity = 'Blocked: Voiceover generation failed';
+        }
+        if (canBlockOrReset('uploadYoutube')) {
+            stages.uploadYoutube.status = 'blocked';
+            stages.uploadYoutube.currentActivity = 'Blocked: Video assembly cannot run';
+        }
+    } else if (failedOrBlocked('renderScenes')) {
+        if (canBlockOrReset('assembleLongForm')) {
+            stages.assembleLongForm.status = 'blocked';
+            stages.assembleLongForm.currentActivity = 'Blocked: Scene rendering failed';
         }
         if (canBlockOrReset('uploadYoutube')) {
             stages.uploadYoutube.status = 'blocked';
@@ -336,7 +348,7 @@ function applyDependencyBlocking(
         }
     } else if (isNotSucceeded('renderScenes') || isNotSucceeded('generateVoiceover')) {
         if (stages.assembleLongForm.status === 'skipped') {
-            resetToPending(stages.assembleLongForm, 'Waiting for scenes and voiceover');
+            resetToPending(stages.assembleLongForm, 'Waiting for voiceover and scenes');
         }
         if (stages.uploadYoutube.status === 'skipped') {
             resetToPending(stages.uploadYoutube, 'Waiting for video assembly');
