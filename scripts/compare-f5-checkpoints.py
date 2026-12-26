@@ -39,12 +39,28 @@ def main() -> int:
 
     try:
         import soundfile as sf
+        import torch
+        import torchaudio
         from f5_tts.api import F5TTS
         from huggingface_hub import hf_hub_download
     except ImportError as exc:
         print(f"Missing required Python package: {exc}", file=sys.stderr)
         print("Install with: python -m pip install f5-tts soundfile huggingface_hub", file=sys.stderr)
         return 1
+
+    # Fallback when torchaudio>=2.9 cannot find shared FFmpeg DLLs for torchcodec.
+    orig_load = torchaudio.load
+
+    def _safe_load(uri, *load_args, **load_kwargs):
+        try:
+            return orig_load(uri, *load_args, **load_kwargs)
+        except Exception as exc:
+            if "torchcodec" not in str(exc).lower() and "libtorchcodec" not in str(exc).lower():
+                raise
+            data, sr = sf.read(uri, dtype="float32", always_2d=True)
+            return torch.from_numpy(data.T.copy()), int(sr)
+
+    torchaudio.load = _safe_load
 
     # 1. Default SWivid checkpoint (CC-BY-NC-4.0 — non-commercial reference only)
     print("[1/2] Loading default F5-TTS checkpoint (CC-BY-NC-4.0)...", flush=True)

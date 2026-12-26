@@ -6,6 +6,64 @@ import Redis from 'ioredis';
 import CloudinaryService from '../../../../../shared/services/cloudinary-service';
 import type { VoiceoverCheckpointMap, VoiceoverProgressEvent } from '../gemini/gemini-tts-service';
 
+import { saveSceneTimings, SceneTimingRecord } from '../../../../../shared/services/scene-timings-store';
+
+export interface PronunciationDict {
+    version: string;
+    entries: Record<string, string>;
+}
+
+const DEFAULT_DICT_PATH = path.resolve(__dirname, '..', '..', 'assests', 'pronunciation-dict.json');
+
+export function loadPronunciationDict(dictPath: string = DEFAULT_DICT_PATH): PronunciationDict {
+    try {
+        const parsed = JSON.parse(fs.readFileSync(dictPath, 'utf8'));
+        return {
+            version: String(parsed.version || '1.0.0'),
+            entries: parsed.entries && typeof parsed.entries === 'object' ? parsed.entries : {},
+        };
+    } catch {
+        return { version: '0', entries: {} };
+    }
+}
+
+/** Replace tech acronyms/terms using whole-word boundaries (longest keys first). */
+export function applyPronunciationDict(text: string, dict: PronunciationDict): string {
+    const keys = Object.keys(dict.entries).sort((a, b) => b.length - a.length);
+    let out = text;
+    for (const key of keys) {
+        const escaped = key.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+        const re = new RegExp(`(?<![A-Za-z0-9_])${escaped}(?![A-Za-z0-9_])`, 'gi');
+        out = out.replace(re, dict.entries[key]);
+    }
+    return out;
+}
+
+/** Cache hash covering text, speed, model/checkpoint/vocab, reference audio content, and dict version. */
+export function computeF5CacheHash(params: {
+    text: string;
+    speed: number;
+    model?: string;
+    ckptFile?: string;
+    vocabFile?: string;
+    refAudioSha256: string;
+    dictVersion: string;
+}): string {
+    return crypto
+        .createHash('sha256')
+        .update(JSON.stringify({
+            text: params.text || '',
+            speed: Number(params.speed.toFixed(3)),
+            model: params.model || '',
+            ckptFile: params.ckptFile || '',
+            vocabFile: params.vocabFile || '',
+            refAudioSha256: params.refAudioSha256,
+            dictVersion: params.dictVersion,
+        }))
+        .digest('hex')
+        .slice(0, 16);
+}
+
 export interface F5TTSConfig {
     referenceAudioPath?: string;
     referenceText?: string;
@@ -13,6 +71,10 @@ export interface F5TTSConfig {
     model?: string;
     ckptFile?: string;
     vocabFile?: string;
+    speed?: number;
+    whisperModel?: string;
+    verifyWhisper?: boolean;
+    pronunciationDictPath?: string;
 }
 
 export interface F5InitKwargs {
@@ -69,6 +131,13 @@ class F5TTSService {
     private referenceText: string;
     private pythonBin: string;
     private modelConfig: Pick<F5TTSConfig, 'model' | 'ckptFile' | 'vocabFile'>;
+    private speedLong: number;
+    private speedShort: number;
+    private explicitSpeed?: number;
+    private whisperModel: string;
+    private verifyWhisper: boolean;
+    private pronunciationDict: PronunciationDict;
+    private refAudioSha256: string;
 
     constructor(config?: F5TTSConfig) {
         this.cloudinaryService = CloudinaryService.getInstance();
@@ -89,6 +158,21 @@ class F5TTSService {
             ckptFile: config?.ckptFile ?? process.env.F5_CKPT_FILE,
             vocabFile: config?.vocabFile ?? process.env.F5_VOCAB_FILE,
         };
+        this.explicitSpeed = config?.speed;
+        this.speedLong = Number(process.env.F5_SPEED_LONGFORM || 1.15) || 1.15;
+        this.speedShort = Number(process.env.F5_SPEED_SHORT || 1.25) || 1.25;
+        this.whisperModel = config?.whisperModel || process.env.F5_WHISPER_MODEL || 'base.en';
+        this.verifyWhisper = config?.verifyWhisper ?? process.env.F5_VERIFY_WHISPER !== '0';
+        this.pronunciationDict = loadPronunciationDict(config?.pronunciationDictPath || DEFAULT_DICT_PATH);
+        try {
+            this.refAudioSha256 = crypto
+                .createHash('sha256')
+                .update(fs.readFileSync(this.referenceAudioPath))
+                .digest('hex')
+                .slice(0, 16);
+        } catch {
+            this.refAudioSha256 = 'missing';
+        }
         const info = describeF5CheckpointLicense(this.modelConfig);
         console.error(`[F5] Checkpoint: ${info.checkpoint} | ${info.licenseNote}`);
     }
@@ -149,153 +233,71 @@ class F5TTSService {
     }
 
     private async runPythonBatch(
-        tasks: Array<{ text: string; outputPath: string; originalIndex: number }>,
+        tasks: Array<{
+            spokenText: string;
+            canonicalText: string;
+            outputPath: string;
+            timingsPath: string;
+            originalIndex: number;
+            isShort: boolean;
+        }>,
         outputDir: string,
         totalScenes: number,
+        speed: number,
         onProgress?: (event: VoiceoverProgressEvent) => void | Promise<void>
     ): Promise<void> {
-        if (tasks.length === 0) {
-            return;
-        }
+        if (tasks.length === 0) return;
 
         await fs.promises.mkdir(outputDir, { recursive: true });
-
-        const scriptPath = path.join(
+        const workerScript = path.resolve(__dirname, 'f5_batch_worker.py');
+        const configPath = path.join(
             outputDir,
-            `f5_tts_batch_${Date.now()}_${Math.random().toString(36).slice(2)}.py`
+            `f5_batch_cfg_${Date.now()}_${Math.random().toString(36).slice(2)}.json`
         );
-        const tasksPath = path.join(
-            outputDir,
-            `f5_tts_tasks_${Date.now()}_${Math.random().toString(36).slice(2)}.json`
-        );
-
         const initKwargs = buildF5InitKwargs(this.modelConfig);
-        const pythonCode =
-            `import json\n` +
-            `import time\n` +
-            `import traceback\n` +
-            `import soundfile as sf\n` +
-            `from f5_tts.api import F5TTS\n\n` +
 
-            `REFERENCE_AUDIO = ${JSON.stringify(this.referenceAudioPath)}\n` +
-            `REFERENCE_TEXT = ${JSON.stringify(this.referenceText)}\n` +
-            `TASKS_PATH = ${JSON.stringify(tasksPath)}\n` +
-            `INIT_KWARGS = ${JSON.stringify(initKwargs)}\n\n` +
-
-            `print("[F5] Script started", flush=True)\n` +
-
-            `with open(TASKS_PATH, 'r', encoding='utf-8') as f:\n` +
-            `    tasks = json.load(f)\n\n` +
-
-            `print(f"[F5] Loaded {len(tasks)} tasks", flush=True)\n` +
-
-            `for idx, task in enumerate(tasks, start=1):\n` +
-            `    text = task['text']\n` +
-            `    print(\n` +
-            `        f"[F5] Task {idx}: chars={len(text)} words={len(text.split())}",\n` +
-            `        flush=True\n` +
-            `    )\n` +
-
-            `print("[F5] Starting model load...", flush=True)\n` +
-            `model_load_start = time.time()\n` +
-
-            `tts = F5TTS(**INIT_KWARGS)\n` +
-            `print(f"[F5] Resolved ckpt_file={getattr(tts, 'ckpt_file', 'default')} model={INIT_KWARGS.get('model', 'default')}", flush=True)\n\n` +
-
-            `print(\n` +
-            `    f"[F5] Model loaded in {time.time() - model_load_start:.2f}s",\n` +
-            `    flush=True\n` +
-            `)\n\n` +
-
-            `for idx, task in enumerate(tasks, start=1):\n` +
-            `    text = task['text']\n` +
-            `    output_path = task['outputPath']\n\n` +
-
-            `    print(\n` +
-            `        f"[F5] Starting inference {idx}/{len(tasks)}",\n` +
-            `        flush=True\n` +
-            `    )\n` +
-
-            `    inference_start = time.time()\n\n` +
-
-            `    try:\n` +
-            `        wav, sr, _ = tts.infer(\n` +
-            `            ref_file=REFERENCE_AUDIO,\n` +
-            `            ref_text=REFERENCE_TEXT,\n` +
-            `            gen_text=text,\n` +
-            `        )\n\n` +
-
-            `        inference_time = time.time() - inference_start\n\n` +
-
-            `        print(\n` +
-            `            f"[F5] Inference {idx} completed in {inference_time:.2f}s",\n` +
-            `            flush=True\n` +
-            `        )\n\n` +
-
-            `        sf.write(output_path, wav, sr)\n\n` +
-
-            `        print(\n` +
-            `            f"[F5] Wrote {idx}/{len(tasks)}: {output_path}",\n` +
-            `            flush=True\n` +
-            `        )\n` +
-
-            `    except Exception as e:\n` +
-            `        print(\n` +
-            `            f"[F5] ERROR during task {idx}: {str(e)}",\n` +
-            `            flush=True\n` +
-            `        )\n` +
-            `        traceback.print_exc()\n` +
-            `        raise\n`;
-
-        await fs.promises.writeFile(scriptPath, pythonCode, 'utf8');
-        await fs.promises.writeFile(tasksPath, JSON.stringify(tasks), 'utf8');
+        await fs.promises.writeFile(
+            configPath,
+            JSON.stringify({
+                referenceAudioPath: this.referenceAudioPath,
+                referenceText: this.referenceText,
+                initKwargs,
+                speed,
+                verifyWhisper: this.verifyWhisper,
+                whisperModel: this.whisperModel,
+                tasks: tasks.map((t, idx) => ({
+                    spokenText: t.spokenText,
+                    canonicalText: t.canonicalText,
+                    outputPath: t.outputPath,
+                    timingsPath: t.timingsPath,
+                    isShort: t.isShort,
+                    seedBase: 1337 + idx * 101,
+                })),
+            }),
+            'utf8'
+        );
 
         try {
-            let lineBuf = '';
-            await this.runPythonScript(scriptPath, (line) => {
+            await this.runPythonScriptWithArgs([workerScript, configPath], (line) => {
                 if (line.includes('[F5] Starting model load')) {
-                    void onProgress?.({
-                        type: 'model_loading',
-                        index: tasks[0]?.originalIndex ?? 0,
-                        total: totalScenes,
-                        provider: 'f5',
-                    });
+                    void onProgress?.({ type: 'model_loading', index: tasks[0]?.originalIndex ?? 0, total: totalScenes, provider: 'f5' });
                 } else if (line.includes('[F5] Model loaded')) {
-                    void onProgress?.({
-                        type: 'model_loaded',
-                        index: tasks[0]?.originalIndex ?? 0,
-                        total: totalScenes,
-                        provider: 'f5',
-                    });
+                    void onProgress?.({ type: 'model_loaded', index: tasks[0]?.originalIndex ?? 0, total: totalScenes, provider: 'f5' });
                 } else {
                     const startMatch = line.match(/\[F5\] Starting inference (\d+)\/(\d+)/);
                     if (startMatch) {
                         const batchPos = parseInt(startMatch[1], 10) - 1;
-                        const origIdx = tasks[batchPos]?.originalIndex ?? batchPos;
-                        void onProgress?.({
-                            type: 'scene_start',
-                            index: origIdx,
-                            total: totalScenes,
-                            provider: 'f5',
-                        });
+                        void onProgress?.({ type: 'scene_start', index: tasks[batchPos]?.originalIndex ?? batchPos, total: totalScenes, provider: 'f5' });
                     }
                     const wroteMatch = line.match(/\[F5\] Wrote (\d+)\/(\d+):/);
                     if (wroteMatch) {
                         const batchPos = parseInt(wroteMatch[1], 10) - 1;
-                        const origIdx = tasks[batchPos]?.originalIndex ?? batchPos;
-                        void onProgress?.({
-                            type: 'scene_inferred',
-                            index: origIdx,
-                            total: totalScenes,
-                            provider: 'f5',
-                        });
+                        void onProgress?.({ type: 'scene_inferred', index: tasks[batchPos]?.originalIndex ?? batchPos, total: totalScenes, provider: 'f5' });
                     }
                 }
-                void lineBuf;
             });
         } finally {
-            await fs.promises.rm(scriptPath, { force: true });
-            await fs.promises.rm(tasksPath, { force: true });
+            await fs.promises.rm(configPath, { force: true });
         }
 
         for (const task of tasks) {
@@ -306,8 +308,12 @@ class F5TTSService {
     }
 
     private runPythonScript(scriptPath: string, onLine?: (line: string) => void): Promise<void> {
+        return this.runPythonScriptWithArgs([scriptPath], onLine);
+    }
+
+    private runPythonScriptWithArgs(scriptArgs: string[], onLine?: (line: string) => void): Promise<void> {
         return new Promise((resolve, reject) => {
-            const proc = spawn(this.pythonBin, [scriptPath], {
+            const proc = spawn(this.pythonBin, scriptArgs, {
                 stdio: ['ignore', 'pipe', 'pipe'],
             });
 
@@ -431,17 +437,37 @@ class F5TTSService {
         outputDir: string,
         options?: {
             isShort?: boolean;
+            sceneIds?: string[];
             checkpoints?: VoiceoverCheckpointMap;
             onProgress?: (event: VoiceoverProgressEvent) => void | Promise<void>;
         }
     ): Promise<string[]> {
         const audioUrls: string[] = new Array(narrations.length);
+        const isShort = options?.isShort === true;
+        const speed = this.explicitSpeed ?? (isShort ? this.speedShort : this.speedLong);
 
-        const batchTasks: Array<{ text: string; outputPath: string; index: number; textHash: string }> = [];
+        const batchTasks: Array<{
+            spokenText: string;
+            canonicalText: string;
+            outputPath: string;
+            timingsPath: string;
+            sceneId: string;
+            index: number;
+            textHash: string;
+        }> = [];
 
         for (let i = 0; i < narrations.length; i++) {
             const narration = narrations[i];
-            const textHash = crypto.createHash('sha256').update(narration || '').digest('hex').slice(0, 16);
+            const sceneId = options?.sceneIds?.[i] || `scene-${i + 1}`;
+            const textHash = computeF5CacheHash({
+                text: narration || '',
+                speed,
+                model: this.modelConfig.model,
+                ckptFile: this.modelConfig.ckptFile,
+                vocabFile: this.modelConfig.vocabFile,
+                refAudioSha256: this.refAudioSha256,
+                dictVersion: this.pronunciationDict.version,
+            });
             const cached = options?.checkpoints?.[i];
 
             if (cached && cached.url && cached.textHash === textHash) {
@@ -459,30 +485,44 @@ class F5TTSService {
             }
 
             const outputPath = path.join(outputDir, `narration-part-${i + 1}.wav`);
+            const timingsPath = path.join(outputDir, `narration-part-${i + 1}.timings.json`);
 
             if (!narration || narration.trim() === '') {
                 console.error(`🔇 Empty narration detected - creating 1 second silence`);
                 const silentPath = await this.createSilenceAudio(outputPath, 1.0);
-                batchTasks.push({ text: '', outputPath: silentPath, index: i, textHash });
+                await saveSceneTimings(jobId, sceneId, { durationSec: 1.0, wordTimings: [] }).catch(() => {});
+                batchTasks.push({ spokenText: '', canonicalText: '', outputPath: silentPath, timingsPath, sceneId, index: i, textHash });
             } else {
-                const sanitizedNarration = this.sanitizeNarrationForF5(narration);
+                const canonicalText = this.sanitizeNarrationForF5(narration);
+                const spokenText = applyPronunciationDict(canonicalText, this.pronunciationDict);
 
                 batchTasks.push({
-                    text: sanitizedNarration,
+                    spokenText,
+                    canonicalText,
                     outputPath,
+                    timingsPath,
+                    sceneId,
                     index: i,
                     textHash,
                 });
             }
         }
 
-        const nonEmptyTasks = batchTasks.filter((task) => task.text.trim() !== '');
+        const nonEmptyTasks = batchTasks.filter((task) => task.spokenText.trim() !== '');
         if (nonEmptyTasks.length > 0) {
-            console.error(`Generating ${nonEmptyTasks.length} narration parts in a single F5 batch...`);
+            console.error(`Generating ${nonEmptyTasks.length} narration parts in a single F5 batch (speed=${speed})...`);
             await this.runPythonBatch(
-                nonEmptyTasks.map(({ text, outputPath, index }) => ({ text, outputPath, originalIndex: index })),
+                nonEmptyTasks.map(({ spokenText, canonicalText, outputPath, timingsPath, index }) => ({
+                    spokenText,
+                    canonicalText,
+                    outputPath,
+                    timingsPath,
+                    originalIndex: index,
+                    isShort,
+                })),
                 outputDir,
                 narrations.length,
+                speed,
                 options?.onProgress
             );
         }
@@ -491,6 +531,11 @@ class F5TTSService {
             const task = batchTasks[i];
             const audioPath = task.outputPath;
             try {
+                if (task.spokenText.trim() !== '' && fs.existsSync(task.timingsPath)) {
+                    const timings = JSON.parse(await fs.promises.readFile(task.timingsPath, 'utf8')) as SceneTimingRecord;
+                    await saveSceneTimings(jobId, task.sceneId, timings);
+                    await fs.promises.rm(task.timingsPath, { force: true });
+                }
                 await options?.onProgress?.({
                     type: 'scene_upload',
                     index: task.index,

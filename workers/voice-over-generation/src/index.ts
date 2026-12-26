@@ -15,6 +15,7 @@ export type { VoiceoverProgressEvent, VoiceoverCheckpointMap };
  */
 export async function generateVoiceOvers({
     perSceneNarration,
+    sceneIds,
     videoId,
     voice = 'Puck',
     isShort = false,
@@ -22,6 +23,7 @@ export async function generateVoiceOvers({
     onProgress,
 }: {
     perSceneNarration: string[];
+    sceneIds?: string[];
     videoId: string;
     voice?: string;
     isShort?: boolean;
@@ -62,7 +64,7 @@ export async function generateVoiceOvers({
                 videoId,
                 perSceneNarration,
                 outputDir,
-                { isShort, checkpoints: workingCheckpoints, onProgress: trackedProgress }
+                { isShort, sceneIds, checkpoints: workingCheckpoints, onProgress: trackedProgress }
             );
             await fs.rm(outputDir, { recursive: true, force: true });
             return { urls, providerUsed: 'f5', fallbackUsed: false };

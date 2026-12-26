@@ -22,6 +22,7 @@ import Redis from 'ioredis';
 interface ScriptData {
     script: {
         scenes: Array<{
+            id?: string;
             narration: string;
         }>;
     };
@@ -46,11 +47,12 @@ async function syncLegacyVoiceoverList(urlsByIndex: Map<number, string>): Promis
 
 async function generateNarration(videoId: string, scriptData: string) {
     validateConfig(['cloudinary', 'voiceover']);
-    const initialProvider = (process.env.VOICEOVER_PROVIDER || 'gemini').toLowerCase() === 'f5' ? 'f5' : 'gemini';
-    console.error(`🎛️ Voiceover setting received: ${initialProvider}`);
+    const initialProvider = 'f5';
+    console.error(`🎛️ Voiceover provider locked to: ${initialProvider}`);
 
     const data: ScriptData = JSON.parse(scriptData);
     const narrations = data.script.scenes.map(s => s.narration);
+    const sceneIds = data.script.scenes.map((s, idx) => s.id || `scene-${idx + 1}`);
     const total = narrations.length;
     console.error(`🎤 Generating ${total} voice-overs for video ${videoId}`);
 
@@ -385,6 +387,7 @@ async function generateNarration(videoId: string, scriptData: string) {
 
         const result = await generateVoiceOvers({
             perSceneNarration: narrations,
+            sceneIds,
             videoId,
             voice: 'Puck',
             checkpoints,
