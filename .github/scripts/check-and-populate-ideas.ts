@@ -10,6 +10,8 @@
 
 import Redis from 'ioredis';
 import { runIdeaSelector } from '../../workers/idea-selector/src/index';
+import { YouTubeDataService } from '../../workers/idea-selector/src/lib/youtube-data-service';
+import { buildRetentionFeedbackSummary } from '../../workers/idea-selector/src/lib/retention-feedback';
 import { SeriesManager } from '../../shared/services/series-manager';
 import { classifyPipelineError } from '../../shared/progress/error-classifier';
 import {
@@ -75,6 +77,34 @@ async function checkQueueAndPopulate(): Promise<void> {
             await seriesManager.auditSeriesPerformance();
         } catch (auditErr) {
             console.error(`⚠️ Series performance audit non-critical error:`, auditErr);
+        }
+
+        // 1b. Refresh retention feedback summary from YouTube Analytics (non-fatal, ignores low-view videos)
+        if (process.env.YT_REFRESH_TOKEN && process.env.YT_CLIENT_ID && process.env.YT_CLIENT_SECRET) {
+            try {
+                const yt = new YouTubeDataService();
+                const recent = await yt.fetchRecentVideos(30, 60);
+                const stats = await yt.fetchVideoAnalytics(recent, 60);
+                const inputs = [];
+                for (const s of stats.filter(st => st.views >= 50).slice(0, 10)) {
+                    const curve = await yt.fetchRetentionCurve(s.videoId, 60);
+                    inputs.push({
+                        videoId: s.videoId,
+                        title: s.title,
+                        views: s.views,
+                        isShort: s.isShort,
+                        averageViewPercentage: s.averageViewPercentage,
+                        curve,
+                    });
+                }
+                const summary = buildRetentionFeedbackSummary(inputs, 50);
+                if (summary.text) {
+                    await redis.set('analytics:retention_feedback_summary', summary.text, 'EX', 60 * 60 * 24 * 7);
+                    console.error(`📈 Updated retention feedback summary (${summary.analyzedCount} videos, skipped ${summary.skippedLowViewsCount} low-view).`);
+                }
+            } catch (retErr) {
+                console.warn('⚠️ Retention feedback refresh skipped (non-fatal):', retErr);
+            }
         }
 
         // 2. Evaluate if a new series should be auto-initiated by AI Strategist (strictly throttled)

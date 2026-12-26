@@ -209,6 +209,34 @@ export class YouTubeDataService {
     }
 
     /**
+     * Fetch audience retention curve (audienceWatchRatio by elapsedVideoTimeRatio).
+     */
+    async fetchRetentionCurve(videoId: string, daysBack: number = 90): Promise<Array<{ elapsedRatio: number; watchRatio: number }>> {
+        const endDate = new Date();
+        const startDate = new Date();
+        startDate.setDate(startDate.getDate() - daysBack);
+        try {
+            const response = await this.youtubeAnalytics.reports.query({
+                ids: 'channel==MINE',
+                startDate: startDate.toISOString().split('T')[0],
+                endDate: endDate.toISOString().split('T')[0],
+                metrics: 'audienceWatchRatio',
+                dimensions: 'elapsedVideoTimeRatio',
+                filters: `video==${videoId}`,
+                sort: 'elapsedVideoTimeRatio',
+            });
+            return (response.data.rows || [])
+                .map(row => ({ elapsedRatio: Number(row[0]), watchRatio: Number(row[1]) }))
+                .filter(pt => Number.isFinite(pt.elapsedRatio) && Number.isFinite(pt.watchRatio));
+        } catch (error: any) {
+            if (!error.message?.includes('insufficientPermissions')) {
+                console.error(`⚠️ Could not fetch retention curve for ${videoId}:`, error.message);
+            }
+            return [];
+        }
+    }
+
+    /**
      * Parse ISO 8601 duration to seconds
      */
     private parseDuration(duration: string): number {
