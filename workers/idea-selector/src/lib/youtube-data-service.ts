@@ -167,7 +167,9 @@ export class YouTubeDataService {
                         ids: 'channel==MINE',
                         startDate: startDate.toISOString().split('T')[0],
                         endDate: endDate.toISOString().split('T')[0],
-                        metrics: 'views,estimatedMinutesWatched,averageViewDuration,averageViewPercentage,cardImpressions,cardClickRate,comments,likes',
+                        // Thumbnail CTR (videoThumbnailImpressionsClickRate) is only in bulk YouTube Reporting API,
+                        // not Analytics API v2 reports.query; never substitute cardClickRate (info-card clicks).
+                        metrics: 'views,estimatedMinutesWatched,averageViewDuration,averageViewPercentage,comments,likes',
                         dimensions: 'video',
                         filters: `video==${video.id}`,
                         sort: '-views',
@@ -179,12 +181,12 @@ export class YouTubeDataService {
                             videoId: video.id,
                             title: video.title,
                             views: Number(row[1]) || 0,
-                            impressions: Number(row[5]) || Number(row[1]) || 0, // cardImpressions or fallback to views
-                            ctr: Number(row[6]) || 0, // cardClickRate
+                            impressions: 0,
+                            ctr: 0,
                             averageViewDuration: Number(row[3]) || 0,
                             averageViewPercentage: Number(row[4]) || 0,
-                            comments: Number(row[7]) || 0,
-                            likes: Number(row[8]) || 0,
+                            comments: Number(row[5]) || 0,
+                            likes: Number(row[6]) || 0,
                             publishedAt: video.publishedAt,
                             isShort: video.isShort,
                         });

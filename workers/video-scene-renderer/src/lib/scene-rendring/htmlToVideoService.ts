@@ -1,4 +1,5 @@
 import fs from "fs";
+import os from "os";
 import path from "path";
 import puppeteer from "puppeteer";
 import { spawn } from "child_process";
@@ -63,97 +64,138 @@ function normalizeSoundEvents(raw: unknown, duration: number): SoundEvent[] {
   return accepted;
 }
 
+const SAFE_CHROME_ENV_KEYS = [
+  "PATH", "HOME", "TMPDIR", "TEMP", "TMP", "LANG", "LC_ALL",
+  "DISPLAY", "XDG_RUNTIME_DIR", "XDG_CACHE_HOME", "XDG_CONFIG_HOME",
+  "SYSTEMROOT", "WINDIR", "USERPROFILE", "LOCALAPPDATA", "APPDATA",
+  "CHROME_PATH", "PUPPETEER_EXECUTABLE_PATH",
+];
+
+export function buildMinimalChromeEnv(sourceEnv: NodeJS.ProcessEnv = process.env): Record<string, string> {
+  const env: Record<string, string> = {};
+  for (const key of SAFE_CHROME_ENV_KEYS) {
+    const val = sourceEnv[key];
+    if (val !== undefined) env[key] = val;
+  }
+  return env;
+}
+
 export class HtmlToVideoService {
   async render(opts: RenderOptions): Promise<{ soundEvents: SoundEvent[] }> {
     const { html, width, height, fps, duration, output, soundEvents: plannedSoundEvents } = opts;
 
     const totalFrames = Math.ceil(duration * fps);
-    const framesDir = path.resolve(".frames_tmp");
+    const framesDir = fs.mkdtempSync(path.join(os.tmpdir(), "scene-frames-"));
 
-    fs.rmSync(framesDir, { recursive: true, force: true });
-    fs.mkdirSync(framesDir, { recursive: true });
-
+    // shortcut: --no-sandbox required on Ubuntu CI without user namespaces; isolated via minimal env + network abort.
     const browser = await puppeteer.launch({
       headless: true,
-      args: ["--no-sandbox", "--disable-setuid-sandbox"]
+      env: buildMinimalChromeEnv(),
+      args: ["--no-sandbox", "--disable-setuid-sandbox"],
     });
 
-    const page = await browser.newPage();
-    await page.setViewport({ width, height });
+    const pageErrors: string[] = [];
+    let soundEvents: SoundEvent[] = [];
 
-    await page.setContent(html, { waitUntil: "load" });
-    await page.waitForFunction(
-      "typeof document === 'undefined' || !document.fonts || document.fonts.status === 'loaded'"
-    );
+    try {
+      const page = await browser.newPage();
+      await page.setViewport({ width, height });
 
-    // Freeze CSS keyframes so they do not auto-play on wall-clock time
-    await page.addStyleTag({
-      content: `* { animation-play-state: paused !important; }`
-    });
-
-    await page.evaluate(() => {
-      // @ts-ignore
-      if (typeof window.renderFrame !== "function") {
-        // @ts-ignore
-        window.renderFrame = () => { };
-      }
-    });
-
-    // Extract sound events embedded in HTML by Gemini (window.SOUND_EVENTS)
-    const embeddedSoundEvents = await page.evaluate(() => {
-      // @ts-ignore
-      const raw = window.SOUND_EVENTS;
-      if (!Array.isArray(raw)) return [];
-      return raw;
-    }).catch(() => []);
-    const soundEvents = plannedSoundEvents !== undefined
-      ? normalizeSoundEvents(plannedSoundEvents, duration)
-      : normalizeSoundEvents(embeddedSoundEvents, duration);
-
-    // crash early if renderer JS errors
-    page.on("pageerror", (err: any) => {
-      const message = typeof err === "object" && err !== null && "message" in err
-        ? (err as { message: string }).message
-        : String(err);
-      throw new Error("Scene JS error: " + message);
-    });
-
-    console.error(`🎥 Starting frame rendering: ${totalFrames} frames at ${fps} fps (found ${soundEvents.length} SFX events)`);
-
-    for (let frame = 0; frame < totalFrames; frame++) {
-      const time = frame / fps;
-
-      await page.evaluate((t: number) => {
-        // @ts-ignore
-        window.renderFrame(t);
-
-        // Force Web Animations API seeking to exact millisecond t * 1000
-        // @ts-ignore
-        if (typeof document !== 'undefined' && document.getAnimations) {
-          // @ts-ignore
-          document.getAnimations().forEach((anim: any) => {
-            try {
-              anim.pause();
-              anim.currentTime = t * 1000;
-            } catch (e) {}
-          });
+      // Block all outbound requests from untrusted AI-generated HTML.
+      await page.setRequestInterception(true);
+      page.on("request", (req) => {
+        const url = req.url();
+        if (url.startsWith("data:") || url.startsWith("about:")) {
+          void req.continue();
+        } else {
+          void req.abort("blockedbyclient");
         }
-      }, time);
+      });
 
-      const framePath = path.join(
-        framesDir,
-        `frame_${String(frame).padStart(5, "0")}.png`
+      // Attach error listener BEFORE loading content and collect errors instead of throwing in callback.
+      page.on("pageerror", (err: unknown) => {
+        const message = typeof err === "object" && err !== null && "message" in err
+          ? String((err as { message: unknown }).message)
+          : String(err);
+        pageErrors.push(message);
+      });
+
+      await page.setContent(html, { waitUntil: "load" });
+      await page.waitForFunction(
+        "typeof document === 'undefined' || !document.fonts || document.fonts.status === 'loaded'"
       );
 
-      await page.screenshot({ path: framePath });
-      opts.onFrameProgress?.(frame + 1, totalFrames);
+      if (pageErrors.length > 0) {
+        throw new Error(`Scene JS error during load: ${pageErrors.join(" | ")}`);
+      }
+
+      // Freeze CSS keyframes so they do not auto-play on wall-clock time
+      await page.addStyleTag({
+        content: `* { animation-play-state: paused !important; }`
+      });
+
+      await page.evaluate(() => {
+        // @ts-ignore
+        if (typeof window.renderFrame !== "function") {
+          // @ts-ignore
+          window.renderFrame = () => { };
+        }
+      });
+
+      // Extract sound events embedded in HTML by Gemini (window.SOUND_EVENTS)
+      const embeddedSoundEvents = await page.evaluate(() => {
+        // @ts-ignore
+        const raw = window.SOUND_EVENTS;
+        if (!Array.isArray(raw)) return [];
+        return raw;
+      }).catch(() => []);
+      soundEvents = plannedSoundEvents !== undefined
+        ? normalizeSoundEvents(plannedSoundEvents, duration)
+        : normalizeSoundEvents(embeddedSoundEvents, duration);
+
+      console.error(`🎥 Starting frame rendering: ${totalFrames} frames at ${fps} fps (found ${soundEvents.length} SFX events)`);
+
+      for (let frame = 0; frame < totalFrames; frame++) {
+        const time = frame / fps;
+
+        await page.evaluate((t: number) => {
+          // @ts-ignore
+          window.renderFrame(t);
+
+          // Force Web Animations API seeking to exact millisecond t * 1000
+          // @ts-ignore
+          if (typeof document !== 'undefined' && document.getAnimations) {
+            // @ts-ignore
+            document.getAnimations().forEach((anim: any) => {
+              try {
+                anim.pause();
+                anim.currentTime = t * 1000;
+              } catch (e) {}
+            });
+          }
+        }, time);
+
+        if (pageErrors.length > 0) {
+          throw new Error(`Scene JS error at frame ${frame} (${time.toFixed(2)}s): ${pageErrors.join(" | ")}`);
+        }
+
+        const framePath = path.join(
+          framesDir,
+          `frame_${String(frame).padStart(5, "0")}.png`
+        );
+
+        await page.screenshot({ path: framePath });
+        opts.onFrameProgress?.(frame + 1, totalFrames);
+      }
+    } finally {
+      await browser.close();
     }
 
-    await browser.close();
-
-    await this.encodeVideo(framesDir, fps, output, duration, opts.onEncodeProgress);
-
-    fs.rmSync(framesDir, { recursive: true, force: true });
+    try {
+      await this.encodeVideo(framesDir, fps, output, duration, opts.onEncodeProgress);
+    } finally {
+      fs.rmSync(framesDir, { recursive: true, force: true });
+    }
 
     return { soundEvents };
   }
