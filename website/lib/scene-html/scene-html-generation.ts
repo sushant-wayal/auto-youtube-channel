@@ -1,4 +1,33 @@
 import { GeminiService } from "@/lib/ai";
+import {
+  MOTION_KIT_API_DOC,
+  buildMotionKitHeadHtml,
+  buildMotionKitRenderWrapper,
+  type WordTiming,
+} from "./motion-kit";
+
+export interface VideoSceneStoryboardInput {
+  id: string;
+  sceneTitle?: string;
+  narration: string;
+  duration: number;
+}
+
+export interface VideoSceneStoryboard {
+  sceneId: string;
+  visualPremise: string;
+  transitionIn: string;
+  transitionOut: string;
+  beats: StoryboardBeat[];
+  soundEvents: PlannedSoundEvent[];
+}
+
+export interface VideoStoryboard {
+  visualStyle: string;
+  recurringSubject: string;
+  palette: string[];
+  scenes: VideoSceneStoryboard[];
+}
 
 export interface SceneHtmlGenerationInput {
   narration: string;
@@ -6,6 +35,15 @@ export interface SceneHtmlGenerationInput {
   sceneId?: string;
   sceneTitle?: string;
   duration?: number;
+  wordTimings?: WordTiming[];
+  enableCaptions?: boolean;
+  videoStoryboard?: VideoSceneStoryboard;
+  videoPalette?: string[];
+  videoRecurringSubject?: string;
+  videoVisualStyle?: string;
+  isFinalScene?: boolean;
+  repairErrors?: string[];
+  previousHtml?: string;
 }
 
 /** Sound types must match the filenames in workers/video-assembler/src/lib/assests/sfx/ */
@@ -36,7 +74,7 @@ export interface SceneHtmlGenerationResult {
   html: string;
   soundEvents?: SoundEvent[];
   storyboard?: SceneStoryboard;
-  generationMode: "storyboard" | "direct-html-fallback";
+  generationMode: "video-storyboard" | "storyboard" | "direct-html-fallback" | "repair";
 }
 
 const SCENE_GENERATION_BUDGET_MS = 240_000;
@@ -85,6 +123,42 @@ const SFX_GUIDE = `Available sound effects (use only when the pictured action de
 - data: packets or a stream visibly move
 
 SFX mixing contract: t is the desired sound peak / impact moment, aligned with the corresponding visible action. The renderer compensates for each sample's measured attack time. Do not schedule sound at narration syllables unless the visual action also lands there. Use 0–8 deliberate events per scene (usually 2–5), never a constant sound bed, and leave at least 0.20 seconds between events. Keep intensity between 0.25 and 0.70 so effects sit below narration. Only add duration for an intentional short typewriter/data texture, no longer than 1.2 seconds. Avoid sounds under quiet or emotionally serious narration.`;
+
+const VIDEO_STORYBOARD_SYSTEM_PROMPT = `You are the lead visual director for a premium explanatory motion-graphics film. Produce ONE cohesive storyboard covering ALL scenes of this video in a single JSON response.
+
+Define:
+- ONE consistent 5-6 hex color palette (dark bg, surface, accent, warn, ok, high-contrast ink);
+- ONE unified visualStyle across every scene;
+- ONE specific recurringSubject that evolves from scene 1 through the final scene;
+- transitionIn / transitionOut connecting consecutive scenes seamlessly.
+
+For each scene, produce contiguous beats covering the scene's full narration. Anchor EVERY beat with an exact short phrase copied verbatim from that scene's narration in "narrationAnchor" (our Motion Kit resolves exact spoken times with MK.cue(narrationAnchor) — do NOT invent or guess timestamps). Aim for a meaningful visual change every 4-5 seconds, no strobing, no caption bars (captions are added automatically by the Motion Kit). For the final long-form scene, keep the right third clean during the final 8-10s for a YouTube end screen.
+
+Return ONLY valid JSON:
+{
+  "visualStyle": "...",
+  "recurringSubject": "...",
+  "palette": ["#0B1220","#162033","#38BDF8","#F59E0B","#22C55E","#F8FAFC"],
+  "scenes": [{
+    "sceneId": "exact scene id",
+    "visualPremise": "one sentence",
+    "transitionIn": "how it enters from previous scene",
+    "transitionOut": "how it hands off to next scene",
+    "beats": [{
+      "start": 0,
+      "end": 5,
+      "narrationAnchor": "exact short phrase from narration",
+      "dramaticPurpose": "...",
+      "visualAction": "concrete cause-and-effect motion",
+      "composition": "...",
+      "depthAndLighting": "...",
+      "cameraMove": "...",
+      "transition": "...",
+      "onScreenWords": ["short label"]
+    }],
+    "soundEvents": [{ "t": 1.2, "type": "ping", "intensity": 0.45, "visualMoment": "..." }]
+  }]
+}`;
 
 const STORYBOARD_SYSTEM_PROMPT = `You are the lead visual director for a premium explanatory motion-graphics film. Before any HTML is written, create a compact, executable edit storyboard for this exact narration segment.
 
@@ -429,11 +503,121 @@ export class SceneHtmlGenerationService {
     return result.html;
   }
 
+  async generateVideoStoryboard(input: {
+    videoId: string;
+    isShort?: boolean;
+    scenes: VideoSceneStoryboardInput[];
+  }): Promise<VideoStoryboard> {
+    const prompt = `${VIDEO_STORYBOARD_SYSTEM_PROMPT}
+
+VIDEO FORMAT: ${input.isShort ? "vertical 9:16 YouTube Short (1080x1920)" : "landscape 16:9 YouTube explainer (1920x1080)"}
+${SFX_GUIDE}
+
+SCENES (keep exact sceneId values):
+${input.scenes.map((s, idx) => `--- Scene ${idx + 1}/${input.scenes.length} (id="${s.id}", duration=${s.duration.toFixed(2)}s, title="${s.sceneTitle || s.id}") ---\n${s.narration || "(silent hook)"}`).join("\n\n")}`;
+
+    const raw = await this.createDirectionGemini().generateText(prompt, {
+      model: process.env.GEMINI_DIRECTION_MODEL || "gemini-3.6-flash",
+      feature: "video_storyboard",
+      temperature: 0.4,
+      topP: 0.9,
+      maxOutputTokens: 12000,
+      maxAttempts: 2,
+      deadlineAt: Date.now() + SCENE_GENERATION_BUDGET_MS,
+    });
+
+    const parsed = parseJsonObject(raw);
+    const palette = parsed && Array.isArray(parsed.palette)
+      ? parsed.palette.filter((c): c is string => typeof c === "string" && /^#[0-9a-f]{6}$/i.test(c)).slice(0, 6)
+      : [];
+    const fallbackPalette = ["#0B1220", "#162033", "#38BDF8", "#F59E0B", "#22C55E", "#F8FAFC"];
+    const rawScenes = parsed && Array.isArray(parsed.scenes) ? parsed.scenes.filter(isRecord) : [];
+
+    const scenes: VideoSceneStoryboard[] = input.scenes.map((sc, idx) => {
+      const match = rawScenes.find(r => r.sceneId === sc.id) || rawScenes[idx];
+      const normalized = normalizeStoryboard(match, {
+        narration: sc.narration,
+        isShort: input.isShort,
+        sceneId: sc.id,
+        sceneTitle: sc.sceneTitle,
+        duration: sc.duration,
+      });
+      return {
+        sceneId: sc.id,
+        visualPremise: normalized.visualPremise,
+        transitionIn: typeof match?.transitionIn === "string" ? match.transitionIn.slice(0, 260) : "Carry the recurring subject smoothly into frame.",
+        transitionOut: typeof match?.transitionOut === "string" ? match.transitionOut.slice(0, 260) : "Hand the recurring subject smoothly into the next scene.",
+        beats: normalized.beats,
+        soundEvents: normalized.soundEvents,
+      };
+    });
+
+    return {
+      visualStyle: typeof parsed?.visualStyle === "string" && parsed.visualStyle.trim()
+        ? parsed.visualStyle.trim().slice(0, 400)
+        : "Editorial 2.5D motion graphics with crisp typography, layered depth, and purposeful cause-and-effect motion.",
+      recurringSubject: typeof parsed?.recurringSubject === "string" && parsed.recurringSubject.trim()
+        ? parsed.recurringSubject.trim().slice(0, 300)
+        : "One recognizable visual subject representing the core system mechanism across every scene.",
+      palette: palette.length >= 2 ? palette : fallbackPalette,
+      scenes,
+    };
+  }
+
   async generateScene(input: SceneHtmlGenerationInput): Promise<SceneHtmlGenerationResult> {
     const duration = Math.min(Math.max(input.duration ?? 30, 1), 120);
     const sceneInput = { ...input, duration };
     const sceneLabel = input.sceneId || "unknown scene";
     const deadlineAt = Date.now() + SCENE_GENERATION_BUDGET_MS;
+
+    // One-shot quality-gate repair path
+    if (input.previousHtml && Array.isArray(input.repairErrors) && input.repairErrors.length > 0) {
+      const repairRaw = await this.createHtmlGemini().generateText(this.buildRepairPrompt(sceneInput), {
+        model: process.env.GEMINI_HTML_MODEL || process.env.GEMINI_MODEL || "gemini-3.8-flash",
+        feature: "scene_html_repair",
+        temperature: 0.35,
+        topP: 0.9,
+        maxAttempts: 1,
+        deadlineAt,
+      });
+      assertGeneratedHtml(repairRaw);
+      return {
+        html: sanitizeGeneratedHtml(repairRaw, sceneInput),
+        generationMode: "repair",
+      };
+    }
+
+    // Video-wide storyboard path: skips the per-scene storyboard call (1 HTML call/scene).
+    if (input.videoStoryboard) {
+      const vs = input.videoStoryboard;
+      const storyboard: SceneStoryboard = {
+        visualPremise: vs.visualPremise,
+        recurringSubject: input.videoRecurringSubject || "Recurring visual subject from video storyboard.",
+        visualStyle: input.videoVisualStyle || "Cohesive editorial 2.5D motion graphics matching the video storyboard.",
+        palette: input.videoPalette && input.videoPalette.length >= 2
+          ? input.videoPalette
+          : ["#0B1220", "#162033", "#38BDF8", "#F59E0B", "#22C55E", "#F8FAFC"],
+        beats: vs.beats,
+        soundEvents: vs.soundEvents,
+      };
+      const rawHtml = await this.createHtmlGemini().generateText(this.buildHtmlPrompt({ ...sceneInput, videoPalette: storyboard.palette }, storyboard), {
+        model: process.env.GEMINI_HTML_MODEL || process.env.GEMINI_MODEL || "gemini-3.8-flash",
+        feature: "scene_html",
+        temperature: 0.7,
+        topP: 0.92,
+        maxAttempts: 2,
+        deadlineAt,
+      });
+      assertGeneratedHtml(rawHtml);
+      const soundEvents: SoundEvent[] = storyboard.soundEvents.map(({ visualMoment: _vm, ...event }) => event);
+      return {
+        html: sanitizeGeneratedHtml(rawHtml, { ...sceneInput, videoPalette: storyboard.palette }, soundEvents),
+        soundEvents,
+        storyboard,
+        generationMode: "video-storyboard",
+      };
+    }
+
     let storyboard: SceneStoryboard;
 
     try {
@@ -518,10 +702,7 @@ export class SceneHtmlGenerationService {
   }
 
   private createDirectionGemini(): GeminiService {
-    const apiKey = process.env.GEMINI_DIRECTION_API_KEY || process.env.SCENE_PILOT_GEMINI_API_KEY;
-    if (!apiKey) {
-      throw new Error("Set GEMINI_DIRECTION_API_KEY to the pilot project's key before using storyboard scene generation");
-    }
+    const apiKey = process.env.GEMINI_DIRECTION_API_KEY || process.env.SCENE_PILOT_GEMINI_API_KEY || undefined;
 
     const projectId = process.env.GEMINI_DIRECTION_PROJECT_ID && process.env.GEMINI_HTML_PROJECT_ID
       ? process.env.GEMINI_DIRECTION_PROJECT_ID
@@ -570,12 +751,18 @@ ${input.narration || '(silent visual hook; create a visual question without inve
 
     return `${HTML_SYSTEM_PROMPT}
 
+${MOTION_KIT_API_DOC}
+
 SCENE CONTEXT:
 - Scene title: ${input.sceneTitle?.trim() || input.sceneId || 'Unspecified scene'}
 - Format: ${format}
 - Duration: ${maxDuration.toFixed(2)} seconds
+- Final long-form scene: ${input.isFinalScene && !input.isShort ? "YES — keep right third (x > 1280) clean for final 8–10s end screen" : "no"}
+- Transitions: in="${input.videoStoryboard?.transitionIn || 'smooth enter'}" | out="${input.videoStoryboard?.transitionOut || 'smooth handoff'}"
+- Anchor every beat reveal to MK.cue("exact narrationAnchor") — do NOT guess seconds when a narrationAnchor exists.
+- Minimum font size: ${input.isShort ? 48 : 32}px. Never draw your own captions/subtitles.
 
-APPROVED STORYBOARD (follow these timed beats):
+APPROVED STORYBOARD (follow these beats):
 ${JSON.stringify(storyboard, null, 2)}
 
 SCREEN DIMENSIONS:
@@ -624,22 +811,49 @@ SOUND EVENTS:
 
     return `${DIRECT_HTML_SYSTEM_PROMPT}
 
+${MOTION_KIT_API_DOC}
+
 SCENE CONTEXT:
 - Scene title: ${input.sceneTitle?.trim() || input.sceneId || "Unspecified scene"}
 - Format: ${format}
 - Duration: ${duration.toFixed(2)} seconds
+- Minimum font size: ${input.isShort ? 48 : 32}px. Do NOT draw your own captions/subtitles.
 
 SCREEN DIMENSIONS:
 - Exact canvas size: ${width}x${height} pixels.
 - Keep html/body block-level. Position the root visual container at exactly ${width}x${height}px and center it using absolute positioning; do not rely on scrolling.
-- Fill the screen with intentional artwork. Keep essential visual elements inside the safe area.
+- Fill the screen with intentional artwork. Keep essential visual elements inside MK.SAFE.
 
 ${SFX_GUIDE}
 
 NARRATION SEGMENT:
 ${input.narration || "(silent visual hook; create a visual question without inventing narration)"}
 
-The complete visual timeline should cover 0–${duration.toFixed(2)} seconds. Define window.renderFrame(seconds) for deterministic seeking. Output one complete HTML document only.`;
+The complete visual timeline should cover 0–${duration.toFixed(2)} seconds. Anchor reveals with MK.cue("exact phrase") and define window.renderFrame(seconds). Output one complete HTML document only.`;
+  }
+
+  private buildRepairPrompt(input: SceneHtmlGenerationInput): string {
+    const width = input.isShort ? 1080 : 1920;
+    const height = input.isShort ? 1920 : 1080;
+    return `Fix ALL quality-gate failures listed below in this self-contained HTML motion-graphics scene (${width}x${height}, duration=${(input.duration ?? 30).toFixed(2)}s). Preserve the visual premise, palette, and narration anchors. Return ONLY the complete repaired HTML document, no Markdown fences.
+
+${MOTION_KIT_API_DOC}
+
+QUALITY-GATE ERRORS TO FIX:
+${(input.repairErrors || []).map((e, i) => `${i + 1}. ${e}`).join("\n")}
+
+MINIMUM REQUIREMENTS:
+- Zero JS errors in load or window.renderFrame(t)
+- Every MK.cue("...") phrase must exist verbatim in the narration below
+- No blank frames, no text off-screen/clipped/overlapping
+- Minimum font size ${input.isShort ? 48 : 32}px
+- Continuous visible motion (no stretch > 5s without visual change)
+
+NARRATION:
+${input.narration || "(silent scene)"}
+
+PREVIOUS HTML:
+${(input.previousHtml || "").slice(0, 48000)}`;
   }
 }
 
@@ -669,6 +883,9 @@ export function sanitizeGeneratedHtml(
   }
 
   html = html
+    .replace(/<style\b[^>]*id=["']mk-styles["'][^>]*>[\s\S]*?<\/style>/gi, "")
+    .replace(/<script\b[^>]*id=["']mk-runtime["'][^>]*>[\s\S]*?<\/script>/gi, "")
+    .replace(/<script\b[^>]*id=["']mk-render-wrap["'][^>]*>[\s\S]*?<\/script>/gi, "")
     .replace(/<script\b[^>]*\bsrc\s*=\s*["'][^"']*["'][^>]*>\s*<\/script>/gi, "")
     .replace(/<link\b[^>]*\bhref\s*=\s*["']https?:\/\/[^"']*["'][^>]*>/gi, "")
     .replace(/@import\s+url\([^)]*\)\s*;?/gi, "")
@@ -713,14 +930,23 @@ function ensureSoundEventsHook(html: string, soundEvents: SoundEvent[]): string 
 function ensureHeadMetadata(html: string, input: Partial<SceneHtmlGenerationInput>): string {
   const width = input.isShort ? 1080 : 1920;
   const height = input.isShort ? 1920 : 1080;
-  // Reset body/html so flex-shrink never collapses the canvas before JS scaling runs.
+  // Reset body/html so flex-shrink never collapses the canvas before JS scaling runs, then inline Motion Kit.
   const metadata = `<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><style>html,body{margin:0;padding:0;width:100vw;height:100vh;overflow:hidden;background:#090D16;display:block!important;flex-shrink:0!important;}body{min-width:${width}px;min-height:${height}px;position:relative;}#app{position:absolute;left:50%;top:50%;margin-left:-${width / 2}px;margin-top:-${height / 2}px;width:${width}px;height:${height}px;overflow:hidden;}</style>`;
+  const motionKit = buildMotionKitHeadHtml({
+    width,
+    height,
+    isShort: input.isShort,
+    duration: input.duration,
+    wordTimings: input.wordTimings,
+    enableCaptions: input.enableCaptions,
+    palette: input.videoPalette,
+  });
 
   if (/<head[\s\S]*?>/i.test(html)) {
-    return html.replace(/<head[\s\S]*?>/i, match => `${match}${metadata}`);
+    return html.replace(/<head[\s\S]*?>/i, match => `${match}${metadata}${motionKit}`);
   }
 
-  return html.replace(/<html[\s\S]*?>/i, match => `${match}<head>${metadata}</head>`);
+  return html.replace(/<html[\s\S]*?>/i, match => `${match}<head>${metadata}${motionKit}</head>`);
 }
 
 /**
@@ -821,34 +1047,7 @@ function ensureFullscreenFix(html: string, input: Partial<SceneHtmlGenerationInp
 }
 
 function ensureRenderFrameHook(html: string, duration?: number): string {
-  const sceneDuration = duration ?? 30;
-  const hook = `<script>
-(function(){
-  const originalRenderFrame = typeof window.renderFrame === "function" ? window.renderFrame.bind(window) : null;
-  const totalDuration = ${sceneDuration};
-  window.renderFrame = function(seconds) {
-    const s = Math.max(0, Number(seconds) || 0);
-    const ms = s * 1000;
-    if (typeof originalRenderFrame === "function") {
-      try {
-        originalRenderFrame(s);
-      } catch (err) {
-        console.error("AI renderFrame error:", err);
-      }
-    }
-    if (document.getAnimations) {
-      document.getAnimations().forEach(function(animation) {
-        try {
-          animation.pause();
-          animation.currentTime = ms;
-        } catch (_) {}
-      });
-    }
-    document.documentElement.style.setProperty("--scene-time", String(s));
-    document.documentElement.style.setProperty("--scene-progress", String(totalDuration > 0 ? Math.min(1, s / totalDuration) : 0));
-  };
-})();
-</script>`;
+  const hook = buildMotionKitRenderWrapper(duration);
 
   if (/<\/body>/i.test(html)) {
     return html.replace(/<\/body>/i, `${hook}</body>`);

@@ -24,6 +24,15 @@ export async function POST(request: NextRequest) {
       sceneId,
       sceneTitle: typeof body.sceneTitle === "string" ? body.sceneTitle : undefined,
       duration: typeof body.duration === "number" ? body.duration : undefined,
+      wordTimings: Array.isArray(body.wordTimings) ? body.wordTimings : undefined,
+      enableCaptions: typeof body.enableCaptions === "boolean" ? body.enableCaptions : undefined,
+      videoStoryboard: body.videoStoryboard && typeof body.videoStoryboard === "object" ? body.videoStoryboard : undefined,
+      videoPalette: Array.isArray(body.videoPalette) ? body.videoPalette : undefined,
+      videoRecurringSubject: typeof body.videoRecurringSubject === "string" ? body.videoRecurringSubject : undefined,
+      videoVisualStyle: typeof body.videoVisualStyle === "string" ? body.videoVisualStyle : undefined,
+      isFinalScene: body.isFinalScene === true,
+      repairErrors: Array.isArray(body.repairErrors) ? body.repairErrors : undefined,
+      previousHtml: typeof body.previousHtml === "string" ? body.previousHtml : undefined,
     });
 
     console.log(`[SceneHTML] Scene ${sceneId || "unknown"} completed via ${generatedScene.generationMode}.`);

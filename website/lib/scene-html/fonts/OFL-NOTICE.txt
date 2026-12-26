@@ -1,0 +1,4 @@
+Bundled static Latin subset fonts sourced from Fontsource (jsDelivr):
+- inter-400.woff2, inter-700.woff2: Inter (Rasmus Andersson) — SIL Open Font License 1.1
+- jetbrains-mono-500.woff2: JetBrains Mono (JetBrains) — SIL Open Font License 1.1
+Both fonts are licensed under SIL OFL 1.1, permitting free commercial and embedded use.
