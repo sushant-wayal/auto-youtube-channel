@@ -139,10 +139,141 @@ jobs:
             echo "SCRIPT_DATA_EOF"
           } >> "$GITHUB_OUTPUT"
 
-  # Step 2: Render scenes (runs in parallel with voice-over and thumbnail)
+  # Step 2a: Compute scene indices so OpenF5 runs in parallel (single runner would exceed 3h at nfe_step=32).
+  voiceover-matrix-setup:
+    name: Setup Voiceover Matrix
+    needs: [generate-script, pipeline-settings]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      scene_indices: ${{ steps.matrix.outputs.scene_indices }}
+    steps:
+      - name: Compute scene indices from script data
+        id: matrix
+        env:
+          SCRIPT_DATA: ${{ needs.generate-script.outputs.script_data }}
+        run: |
+          SCENE_INDICES=$(node -e "
+            const data = JSON.parse(process.env.SCRIPT_DATA);
+            const scenes = (data.script && data.script.scenes) || [];
+            console.log(JSON.stringify(Array.from({length: scenes.length}, (_, i) => i)));
+          ")
+          echo "scene_indices=$SCENE_INDICES" >> "$GITHUB_OUTPUT"
+          echo "Voiceover scenes to synthesize in parallel: $SCENE_INDICES"
+
+  # Step 2b: Parallel per-scene OpenF5-TTS-Base (pruned EMA fp16 ~675 MB)
+  generate-voiceover-scene:
+    name: "Voiceover Scene #${{ matrix.scene_index }}"
+    needs: [generate-script, voiceover-matrix-setup, pipeline-settings]
+    if: needs.voiceover-matrix-setup.outputs.scene_indices != '[]'
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        scene_index: ${{ fromJson(needs.voiceover-matrix-setup.outputs.scene_indices) }}
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: 'npm'
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Cache pip packages
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/pip
+          key: pip-f5-${{ runner.os }}-py311-v2
+
+      - name: Cache pruned OpenF5 EMA + Vocos + Whisper (~880 MB total)
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cache/huggingface/openf5_ema
+            ~/.cache/huggingface/hub/models--charactr--vocos-mel-24khz
+            ~/.cache/huggingface/hub/models--Systran--faster-whisper-base.en
+          key: hf-models-${{ runner.os }}-openf5-ema-fp16-v1
+
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ffmpeg
+
+      - name: Install Python dependencies (pinned F5-TTS + faster-whisper + safetensors)
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -q "f5-tts==1.2.1" "faster-whisper==1.2.1" soundfile librosa torchaudio safetensors
+
+      - name: Install dependencies
+        run: npm install
+
+      - name: Synthesize scene ${{ matrix.scene_index }} voice-over
+        env:
+          SCENE_INDEX: ${{ matrix.scene_index }}
+          CLOUDINARY_CLOUD_NAME: ${{ secrets.CLOUDINARY_CLOUD_NAME }}
+          CLOUDINARY_API_KEY: ${{ secrets.CLOUDINARY_API_KEY }}
+          CLOUDINARY_API_SECRET: ${{ secrets.CLOUDINARY_API_SECRET }}
+          VOICEOVER_PROVIDER: f5
+          F5_MODEL: ${{ vars.F5_MODEL }}
+          F5_CKPT_FILE: ${{ vars.F5_CKPT_FILE }}
+          F5_VOCAB_FILE: ${{ vars.F5_VOCAB_FILE }}
+          F5_SPEED_LONGFORM: ${{ vars.F5_SPEED_LONGFORM }}
+          F5_SPEED_SHORT: ${{ vars.F5_SPEED_SHORT }}
+          F5_NFE_STEP: ${{ vars.F5_NFE_STEP }}
+          SCRIPT_DATA: ${{ needs.generate-script.outputs.script_data }}
+          WEBSITE_DOMAIN: ${{ vars.WEBSITE_DOMAIN }}
+          PIPELINE_WEBHOOK_SECRET: ${{ secrets.PIPELINE_WEBHOOK_SECRET }}
+          REDIS_URL: ${{ secrets.REDIS_URL }}
+          GITHUB_RUN_ID: ${{ github.run_id }}
+          GITHUB_RUN_ATTEMPT: ${{ github.run_attempt }}
+        run: |
+          npx tsx .github/scripts/generate-voiceover.ts "${{ needs.generate-script.outputs.video_id }}"
+
+  # Step 2c: Collect parallel voiceover URLs in order for downstream render/assemble jobs
+  generate-voiceover:
+    name: Collect Voice-overs
+    needs: [generate-script, voiceover-matrix-setup, generate-voiceover-scene]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      voiceover_data: ${{ steps.voiceover.outputs.voiceover_data }}
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: 'npm'
+
+      - name: Install dependencies
+        run: npm install
+
+      - name: Collect ordered voiceover URLs from Redis
+        id: voiceover
+        env:
+          COLLECT_ONLY: '1'
+          SCRIPT_DATA: ${{ needs.generate-script.outputs.script_data }}
+          REDIS_URL: ${{ secrets.REDIS_URL }}
+          GITHUB_RUN_ID: ${{ github.run_id }}
+          GITHUB_RUN_ATTEMPT: ${{ github.run_attempt }}
+        run: |
+          npx tsx .github/scripts/generate-voiceover.ts "${{ needs.generate-script.outputs.video_id }}" >> $GITHUB_OUTPUT
+
+  # Step 3: Render scenes using measured voiceover durations
   render-scenes:
     name: Render Video Scenes
-    needs: [generate-script, pipeline-settings]
+    needs: [generate-script, generate-voiceover, pipeline-settings]
+    if: always() && needs.generate-script.result == 'success' && needs.generate-voiceover.result == 'success' && needs.pipeline-settings.result == 'success'
     runs-on: ubuntu-latest
     timeout-minutes: 120
     outputs:
@@ -181,6 +312,8 @@ jobs:
           WEBSITE_DOMAIN: ${{ vars.WEBSITE_DOMAIN }}
           PIPELINE_WEBHOOK_SECRET: ${{ secrets.PIPELINE_WEBHOOK_SECRET }}
           SCENE_RENDER_METHOD: ${{ needs.pipeline-settings.outputs.scene_render_method }}
+          SCENE_VISUAL_CRITIQUE: ${{ vars.SCENE_VISUAL_CRITIQUE }}
+          SCENE_MAX_VISUAL_FIXES: ${{ vars.SCENE_MAX_VISUAL_FIXES }}
           SCRIPT_DATA: ${{ needs.generate-script.outputs.script_data }}
           REDIS_URL: ${{ secrets.REDIS_URL }}
           GITHUB_RUN_ID: ${{ github.run_id }}
@@ -188,60 +321,14 @@ jobs:
         run: |
           npx tsx .github/scripts/render-scenes.ts "${{ needs.generate-script.outputs.video_id }}" >> $GITHUB_OUTPUT
 
-  # Step 3: Generate voice-overs (runs in parallel with scene rendering)
-  generate-voiceover:
-    name: Generate Voice-overs
-    needs: [generate-script, pipeline-settings]
-    runs-on: ubuntu-latest
-    timeout-minutes: 360
-    outputs:
-      voiceover_data: ${{ steps.voiceover.outputs.voiceover_data }}
-    
-    steps:
-      - name: Checkout code
-        uses: actions/checkout@v4
-
-      - name: Setup Node.js
-        uses: actions/setup-node@v4
+      - name: Upload scene contact sheets
+        if: always()
+        uses: actions/upload-artifact@v4
         with:
-          node-version: 20
-          cache: 'npm'
-
-      - name: Setup Python
-        uses: actions/setup-python@v5
-        with:
-          python-version: '3.11'
-
-      - name: Install system dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y ffmpeg
-
-      - name: Install Python dependencies (F5 TTS)
-        run: |
-          python -m pip install --upgrade pip
-          python -m pip install -q git+https://github.com/SWivid/F5-TTS.git soundfile librosa torchaudio
-
-      - name: Install dependencies
-        run: npm install
-
-      - name: Generate voice-overs
-        id: voiceover
-        env:
-          CLOUDINARY_CLOUD_NAME: ${{ secrets.CLOUDINARY_CLOUD_NAME }}
-          CLOUDINARY_API_KEY: ${{ secrets.CLOUDINARY_API_KEY }}
-          CLOUDINARY_API_SECRET: ${{ secrets.CLOUDINARY_API_SECRET }}
-          GEMINI_API_KEY_1: ${{ secrets.GEMINI_API_KEY_1 }}
-          GEMINI_API_KEY_2: ${{ secrets.GEMINI_API_KEY_2 }}
-          VOICEOVER_PROVIDER: ${{ needs.pipeline-settings.outputs.voiceover_provider }}
-          SCRIPT_DATA: ${{ needs.generate-script.outputs.script_data }}
-          WEBSITE_DOMAIN: ${{ vars.WEBSITE_DOMAIN }}
-          PIPELINE_WEBHOOK_SECRET: ${{ secrets.PIPELINE_WEBHOOK_SECRET }}
-          REDIS_URL: ${{ secrets.REDIS_URL }}
-          GITHUB_RUN_ID: ${{ github.run_id }}
-          GITHUB_RUN_ATTEMPT: ${{ github.run_attempt }}
-        run: |
-          npx tsx .github/scripts/generate-voiceover.ts "${{ needs.generate-script.outputs.video_id }}" >> $GITHUB_OUTPUT
+          name: contact-sheets-longform-${{ github.run_id }}
+          path: contact-sheets/**/*.png
+          if-no-files-found: ignore
+          retention-days: 7
 
   # Step 4: Generate thumbnail (runs in parallel with everything above)
   generate-thumbnail:
@@ -484,11 +571,25 @@ jobs:
         with:
           python-version: '3.11'
 
-      - name: Install Python dependencies (F5 TTS)
+      - name: Cache pip packages
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/pip
+          key: pip-f5-${{ runner.os }}-py311-v2
+
+      - name: Cache pruned OpenF5 EMA + Vocos + Whisper (~880 MB total)
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cache/huggingface/openf5_ema
+            ~/.cache/huggingface/hub/models--charactr--vocos-mel-24khz
+            ~/.cache/huggingface/hub/models--Systran--faster-whisper-base.en
+          key: hf-models-${{ runner.os }}-openf5-ema-fp16-v1
+
+      - name: Install Python dependencies (pinned F5-TTS + faster-whisper + safetensors)
         run: |
           python -m pip install --upgrade pip
-          python -m pip install -q git+https://github.com/SWivid/F5-TTS.git soundfile librosa torchaudio
-
+          python -m pip install -q "f5-tts==1.2.1" "faster-whisper==1.2.1" soundfile librosa torchaudio safetensors
 
       - name: Install dependencies
         run: npm install
@@ -502,18 +603,33 @@ jobs:
           CLOUDINARY_CLOUD_NAME: ${{ secrets.CLOUDINARY_CLOUD_NAME }}
           CLOUDINARY_API_KEY: ${{ secrets.CLOUDINARY_API_KEY }}
           CLOUDINARY_API_SECRET: ${{ secrets.CLOUDINARY_API_SECRET }}
-          GEMINI_API_KEY_1: ${{ secrets.GEMINI_API_KEY_1 }}
-          GEMINI_API_KEY_2: ${{ secrets.GEMINI_API_KEY_2 }}
-          VOICEOVER_PROVIDER: ${{ needs.pipeline-settings.outputs.voiceover_provider }}
+          VOICEOVER_PROVIDER: f5
+          F5_MODEL: ${{ vars.F5_MODEL }}
+          F5_CKPT_FILE: ${{ vars.F5_CKPT_FILE }}
+          F5_VOCAB_FILE: ${{ vars.F5_VOCAB_FILE }}
+          F5_SPEED_LONGFORM: ${{ vars.F5_SPEED_LONGFORM }}
+          F5_SPEED_SHORT: ${{ vars.F5_SPEED_SHORT }}
+          F5_NFE_STEP: ${{ vars.F5_NFE_STEP }}
           WEBSITE_DOMAIN: ${{ vars.WEBSITE_DOMAIN }}
           PIPELINE_WEBHOOK_SECRET: ${{ secrets.PIPELINE_WEBHOOK_SECRET }}
           SCENE_RENDER_METHOD: ${{ needs.pipeline-settings.outputs.scene_render_method }}
+          SCENE_VISUAL_CRITIQUE: ${{ vars.SCENE_VISUAL_CRITIQUE }}
+          SCENE_MAX_VISUAL_FIXES: ${{ vars.SCENE_MAX_VISUAL_FIXES }}
           YT_CLIENT_ID: ${{ secrets.YT_CLIENT_ID }}
           YT_CLIENT_SECRET: ${{ secrets.YT_CLIENT_SECRET }}
           YT_REFRESH_TOKEN: ${{ secrets.YT_REFRESH_TOKEN }}
           SCRIPT_DATA: ${{ needs.generate-script.outputs.script_data }}
         run: |
           npx tsx .github/scripts/process-single-short.ts "${{ needs.generate-script.outputs.video_id }}"
+
+      - name: Upload short contact sheets
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: contact-sheets-short-${{ matrix.short_index }}-${{ github.run_id }}
+          path: contact-sheets/**/*.png
+          if-no-files-found: ignore
+          retention-days: 7
 
   # Update shorts job status immediately once parallel shorts complete
   shorts-status-update:

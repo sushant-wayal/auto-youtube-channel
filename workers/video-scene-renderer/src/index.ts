@@ -17,11 +17,13 @@ export async function renderScenes({
     scenes,
     isShort = false,
     videoId,
+    measuredDurations,
     onProgress,
 }: {
     scenes: SceneIR[];
     isShort?: boolean;
     videoId: string;
+    measuredDurations?: Array<number | null | undefined>;
     onProgress?: (event: SceneRenderProgressEvent) => void | Promise<void>;
 }): Promise<{ urls: string[]; timings: number[]; animationStopTimes: number[]; perSceneSoundEvents: SoundEvent[][] }> {
     const renderMethod = config.sceneRendering.method === 'ai' ? 'ai' : 'code';
@@ -33,6 +35,7 @@ export async function renderScenes({
         renderMethod,
         isShort,
         websiteDomain: config.website.domain,
+        measuredDurations,
         onProgress,
     });
     return service.renderScenes(width, height, fps, outputDir);

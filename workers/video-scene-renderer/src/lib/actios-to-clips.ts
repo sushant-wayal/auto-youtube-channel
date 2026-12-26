@@ -9,6 +9,8 @@ import { ActionIR, SceneIR } from "../types";
 import CloudinaryService from '../../../../shared/services/cloudinary-service';
 import type { SoundEvent } from '../../../../workers/video-assembler/src/lib/assests/sfx-mixer';
 
+export const SCENE_AUDIO_PAD_SECONDS = 0.05;
+
 export interface SceneRenderProgressEvent {
   type:
     | 'scene_cached'
@@ -45,6 +47,7 @@ export class ClipsRenderService {
   private renderMethod: "code" | "ai";
   private isShort: boolean;
   private websiteDomain: string;
+  private measuredDurations?: Array<number | null | undefined>;
   private onProgress?: (event: SceneRenderProgressEvent) => void | Promise<void>;
 
   constructor(
@@ -54,6 +57,7 @@ export class ClipsRenderService {
       renderMethod?: "code" | "ai";
       isShort?: boolean;
       websiteDomain?: string;
+      measuredDurations?: Array<number | null | undefined>;
       onProgress?: (event: SceneRenderProgressEvent) => void | Promise<void>;
     }
   ) {
@@ -62,6 +66,7 @@ export class ClipsRenderService {
     this.renderMethod = options?.renderMethod || "code";
     this.isShort = options?.isShort === true;
     this.websiteDomain = options?.websiteDomain || "http://localhost:3000";
+    this.measuredDurations = options?.measuredDurations;
     this.onProgress = options?.onProgress;
     this.cloudinaryService = CloudinaryService.getInstance();
     this.htmlRenderer = new SceneHtmlRenderer();
@@ -137,7 +142,10 @@ export class ClipsRenderService {
             ? scene.sceneTheme
             : (i % 2 === 0 ? "light" : "dark");
 
-          const sceneDuration = scene.baseDuration + (scene.holdDuration ?? 0);
+          const measuredAudio = this.measuredDurations?.[i];
+          const sceneDuration = (typeof measuredAudio === "number" && Number.isFinite(measuredAudio) && measuredAudio > 0)
+            ? measuredAudio + SCENE_AUDIO_PAD_SECONDS
+            : scene.baseDuration + (scene.holdDuration ?? 0);
           let duration = this.renderMethod === "ai" ? Math.min(sceneDuration, 120) : sceneDuration;
           let html: string;
           let animationStopTime: number;

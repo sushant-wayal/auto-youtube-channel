@@ -8,7 +8,7 @@ import {
     uploadToYouTube,
     YouTubeUploadProgressEvent,
 } from '../../workers/youtube-upload/src/index';
-import { validateConfig } from '../../shared/config';
+import { config, validateConfig } from '../../shared/config';
 import { getLongFormPublishTime } from '../../shared/services/shorts-publish-time-service';
 import { classifyPipelineError } from '../../shared/progress/error-classifier';
 import type { SubstepProgress } from '../../shared/progress/types';
@@ -19,6 +19,7 @@ import {
     setMetadata,
 } from './utils/status-updater';
 import { SeriesManager } from '../../shared/services/series-manager';
+import fs from 'fs';
 
 interface ScriptData {
     script: {
@@ -51,12 +52,12 @@ function getPublishTimeFromISTTime(timeIST: string, dayOffset: number = 0): stri
     const istOffset = 5.5 * 60 * 60 * 1000;
     const istNow = new Date(now.getTime() + istOffset);
 
-    // Set to target time IST
+    // Set to target time IST (use UTC setters so shifted-epoch math is host-TZ independent)
     const targetIST = new Date(istNow);
-    targetIST.setHours(hours, minutes, 0, 0);
+    targetIST.setUTCHours(hours, minutes, 0, 0);
 
     // Add day offset
-    targetIST.setDate(targetIST.getDate() + dayOffset);
+    targetIST.setUTCDate(targetIST.getUTCDate() + dayOffset);
 
     // Convert back to UTC for YouTube API
     const utcPublishTime = new Date(targetIST.getTime() - istOffset);
@@ -128,9 +129,11 @@ async function uploadVideo(videoUrl: string, scriptData: string, thumbnailUrl?: 
                     : firstSentence;
             });
 
+            const hasIntro = config.branding.enableIntroOutro;
+            const hasOutro = config.branding.enableIntroOutro;
             if (sceneTitles && sceneDurations) {
                 console.error(`📊 Scene metadata: ${sceneTitles.length} titles, ${sceneDurations.length} durations`);
-                console.error(`📊 Video includes intro (8s) and outro (8s)`);
+                console.error(`📊 Branding intro/outro: ${hasIntro ? `enabled (${config.branding.introDurationSec}s/${config.branding.outroDurationSec}s)` : 'disabled'}`);
             }
         } catch (error) {
             console.error(`⚠️ Failed to parse scene durations:`, error);
@@ -165,22 +168,25 @@ async function uploadVideo(videoUrl: string, scriptData: string, thumbnailUrl?: 
             substeps: buildUploadSubsteps('init', existingCp?.youtubeId ? 85 : 0, hasThumb),
         }, { force: true });
 
+        const description = data.script.description;
+        const hasIntro = config.branding.enableIntroOutro;
+        const hasOutro = config.branding.enableIntroOutro;
         const result = await uploadToYouTube({
             videoUrl,
             isShort: false,
             title: videoTitle,
-            description: data.script.description,
+            description,
             tags: data.script.tags,
             thumbnailUrl: thumbnailUrl || undefined,
             privacyStatus: 'private',
             scheduledPublishTime,
             sceneTitles,
             sceneDurations,
-            hasIntro: true,
-            introDuration: 8,
+            hasIntro,
+            introDuration: hasIntro ? config.branding.introDurationSec : 0,
             introTitle: 'Intro',
-            hasOutro: true,
-            outroDuration: 8,
+            hasOutro,
+            outroDuration: hasOutro ? config.branding.outroDurationSec : 0,
             outroTitle: 'Outro',
             seriesTitle: data.seriesContext?.seriesTitle,
             existingYoutubeId: existingCp?.youtubeId,

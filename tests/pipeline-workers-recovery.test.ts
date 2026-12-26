@@ -99,15 +99,15 @@ const origLoad = (Module as any)._load;
     return origLoad.call(this, request, parent, isMain);
 };
 
-async function testVoiceoverFallbackReusesCheckpoints() {
-    console.log('🧪 Test 1: Voiceover fallback reuses primary checkpoints without double-synthesis...');
+async function testVoiceoverF5OnlyRetryReusesCheckpoints() {
+    console.log('🧪 Test 1: Voiceover is F5-only (ignores gemini setting), retries F5, and reuses checkpoints...');
     process.env.REDIS_URL = 'redis://localhost:6379';
     process.env.CLOUDINARY_CLOUD_NAME = 'demo';
     process.env.CLOUDINARY_API_KEY = 'k';
     process.env.CLOUDINARY_API_SECRET = 's';
     process.env.GEMINI_API_KEY_1 = 'g1';
     process.env.GEMINI_API_KEY_2 = 'g2';
-    process.env.VOICEOVER_PROVIDER = 'gemini';
+    process.env.VOICEOVER_PROVIDER = 'gemini'; // Must be ignored in favor of F5-only
 
     const GeminiTTSService = (await import('../workers/voice-over-generation/src/lib/gemini/gemini-tts-service')).default;
     const F5TTSService = (await import('../workers/voice-over-generation/src/lib/f5/f5-tts-service')).default;
@@ -117,19 +117,23 @@ async function testVoiceoverFallbackReusesCheckpoints() {
     const origF5Gen = F5TTSService.prototype.generateNarrationAudios;
 
     const events: string[] = [];
+    geminiTtsCalls = 0;
+    f5BatchCalls = 0;
 
-    // Primary succeeds on scene 0, fails on scene 1
-    GeminiTTSService.prototype.generateNarrationAudios = async function (_jobId, narrations, _dir, cfg) {
+    GeminiTTSService.prototype.generateNarrationAudios = async function () {
         geminiTtsCalls++;
-        const h0 = hashText(narrations[0]);
-        await cfg?.onProgress?.({ type: 'scene_done', index: 0, total: narrations.length, provider: 'gemini', url: 'https://cdn/s0.wav', textHash: h0 });
-        throw new Error('Gemini 503 overloaded on scene 2');
+        throw new Error('Gemini TTS must never be called');
     };
 
-    // Fallback should receive scene 0 checkpoint and only synthesize scene 1
+    // Attempt 1 succeeds on scene 0, fails on scene 1; attempt 2 receives scene 0 checkpoint.
     F5TTSService.prototype.generateNarrationAudios = async function (_jobId, narrations, _dir, opts) {
         f5BatchCalls++;
-        assert.strictEqual(opts?.checkpoints?.[0]?.url, 'https://cdn/s0.wav', 'Fallback must receive scene 0 checkpoint from primary');
+        if (f5BatchCalls === 1) {
+            const h0 = hashText(narrations[0]);
+            await opts?.onProgress?.({ type: 'scene_done', index: 0, total: narrations.length, provider: 'f5', url: 'https://cdn/s0.wav', textHash: h0 });
+            throw new Error('Transient F5 failure on scene 2');
+        }
+        assert.strictEqual(opts?.checkpoints?.[0]?.url, 'https://cdn/s0.wav', 'Retry must receive scene 0 checkpoint');
         assert.strictEqual(opts?.checkpoints?.[1], undefined, 'Scene 1 must not be checkpointed yet');
         const h1 = hashText(narrations[1]);
         await opts?.onProgress?.({ type: 'scene_done', index: 1, total: narrations.length, provider: 'f5', url: 'https://cdn/s1.wav', textHash: h1 });
@@ -139,15 +143,15 @@ async function testVoiceoverFallbackReusesCheckpoints() {
     try {
         const res = await generateVoiceOvers({
             perSceneNarration: ['Scene one narration', 'Scene two narration'],
-            videoId: 'vid-vo-fb',
+            videoId: 'vid-vo-f5-retry',
             onProgress: (ev) => { events.push(ev.type); },
         });
-        assert.strictEqual(geminiTtsCalls, 1);
-        assert.strictEqual(f5BatchCalls, 1);
+        assert.strictEqual(geminiTtsCalls, 0, 'Gemini TTS must never be invoked');
+        assert.strictEqual(f5BatchCalls, 2);
         assert.strictEqual(res.providerUsed, 'f5');
-        assert.strictEqual(res.fallbackUsed, true);
+        assert.strictEqual(res.fallbackUsed, false);
         assert.deepStrictEqual(res.urls, ['https://cdn/s0.wav', 'https://cdn/s1.wav']);
-        assert(events.includes('provider_fallback'));
+        assert(events.includes('scene_retrying'));
     } finally {
         GeminiTTSService.prototype.generateNarrationAudios = origGeminiGen;
         F5TTSService.prototype.generateNarrationAudios = origF5Gen;
@@ -243,7 +247,7 @@ async function testStaleRunWebhookIsolation() {
 }
 
 async function main() {
-    await testVoiceoverFallbackReusesCheckpoints();
+    await testVoiceoverF5OnlyRetryReusesCheckpoints();
     await testYouTubeCheckpointIdempotency();
     await testStaleRunWebhookIsolation();
     console.log('\n🎉 ALL WORKER RECOVERY & ISOLATION TESTS PASSED!');

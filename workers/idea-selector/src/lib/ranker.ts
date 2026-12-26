@@ -30,11 +30,10 @@ export function rankIdeas(
         const t = normalize(i.topic);
         const st = `${t}||${normalize(i.subtopic)}`;
 
-        // Positive signals
-        if (signals.topicCtrAboveAvg.has(t)) score += 2;
-        if (signals.subtopicHighRetention.has(st)) score += 2;
-        if (signals.shortWorked.has(st)) score += 1;
-        if (signals.longWorked.has(st)) score += 1;
+        // Positive signals (thumbnail CTR removed: Analytics API v2 has no thumbnail CTR metric)
+        if (signals.subtopicHighRetention.has(st)) score += 3;
+        if (signals.shortWorked.has(st)) score += 1.5;
+        if (signals.longWorked.has(st)) score += 1.5;
 
         // Penalize similarity to recent uploads (last 3)
         const recent = history.slice(-3);

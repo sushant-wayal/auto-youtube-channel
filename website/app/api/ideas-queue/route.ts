@@ -2,6 +2,7 @@ import { NextResponse } from 'next/server';
 import Redis from 'ioredis';
 
 const QUEUE_KEY = 'video:ideas';
+const NOTES_KEY = 'video:ideas:notes';
 
 function getRedisClient() {
     const redisUrl = process.env.REDIS_URL;
@@ -9,13 +10,19 @@ function getRedisClient() {
     return new Redis(redisUrl);
 }
 
+async function readQueueWithNotes(redis: Redis) {
+    const ideas = await redis.lrange(QUEUE_KEY, 0, -1);
+    const notesMap = ideas.length > 0 ? await redis.hmget(NOTES_KEY, ...ideas.map(i => i.trim())) : [];
+    const notes = notesMap.map(n => n || '');
+    return { ideas, notes, count: ideas.length };
+}
+
 export async function GET() {
     let redis: Redis | null = null;
     try {
         redis = getRedisClient();
-        const ideas = await redis.lrange(QUEUE_KEY, 0, -1);
-        const count = ideas.length;
-        return NextResponse.json({ ok: true, ideas, count });
+        const payload = await readQueueWithNotes(redis);
+        return NextResponse.json({ ok: true, ...payload });
     } catch (err) {
         return NextResponse.json({ ok: false, error: String(err) }, { status: 500 });
     } finally {
@@ -36,14 +43,29 @@ export async function POST(request: Request) {
                 if (!idea || typeof idea !== 'string') {
                     return NextResponse.json({ ok: false, error: 'Idea is required' }, { status: 400 });
                 }
-                const { position } = body;
+                const { position, creatorNotes } = body;
                 if (position === 'top' || position === 'first') {
                     await redis.lpush(QUEUE_KEY, idea);
                 } else {
                     await redis.rpush(QUEUE_KEY, idea);
                 }
-                const ideas = await redis.lrange(QUEUE_KEY, 0, -1);
-                return NextResponse.json({ ok: true, ideas, count: ideas.length });
+                if (typeof creatorNotes === 'string' && creatorNotes.trim()) {
+                    await redis.hset(NOTES_KEY, idea.trim(), creatorNotes.trim().slice(0, 1500));
+                }
+                return NextResponse.json({ ok: true, ...(await readQueueWithNotes(redis)) });
+            }
+
+            case 'set-notes': {
+                const { creatorNotes } = body;
+                if (typeof idea !== 'string' || !idea.trim()) {
+                    return NextResponse.json({ ok: false, error: 'Idea is required' }, { status: 400 });
+                }
+                if (typeof creatorNotes === 'string' && creatorNotes.trim()) {
+                    await redis.hset(NOTES_KEY, idea.trim(), creatorNotes.trim().slice(0, 1500));
+                } else {
+                    await redis.hdel(NOTES_KEY, idea.trim());
+                }
+                return NextResponse.json({ ok: true, ...(await readQueueWithNotes(redis)) });
             }
 
             case 'remove': {
@@ -113,7 +135,8 @@ export async function POST(request: Request) {
 
             case 'clear': {
                 await redis.del(QUEUE_KEY);
-                return NextResponse.json({ ok: true, ideas: [], count: 0 });
+                await redis.del(NOTES_KEY);
+                return NextResponse.json({ ok: true, ideas: [], notes: [], count: 0 });
             }
 
             default:

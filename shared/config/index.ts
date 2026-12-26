@@ -27,6 +27,10 @@ export const config = {
             referenceAudioPath: process.env.F5_REFERENCE_AUDIO_PATH || '',
             referenceText: process.env.F5_REFERENCE_TEXT || '',
             pythonBin: process.env.F5_PYTHON_BIN || process.env.PYTHON_BIN || '',
+            model: process.env.F5_MODEL || '',
+            ckptFile: process.env.F5_CKPT_FILE || '',
+            vocabFile: process.env.F5_VOCAB_FILE || '',
+            nfeStep: Number(process.env.F5_NFE_STEP || 32) || 32,
         },
     },
     redis: {
@@ -58,6 +62,12 @@ export const config = {
     thumbnail: {
         enabled: process.env.ENABLE_THUMBNAIL_GENERATION === 'true',
     },
+    branding: {
+        // Default off: leading 8s intro hurts early retention; opt back in via env.
+        enableIntroOutro: process.env.ENABLE_BRANDING_INTRO_OUTRO === 'true',
+        introDurationSec: Number(process.env.BRANDING_INTRO_DURATION_SEC || 8),
+        outroDurationSec: Number(process.env.BRANDING_OUTRO_DURATION_SEC || 8),
+    },
     commentReply: {
         enabled: process.env.ENABLE_AUTO_COMMENT_REPLY !== 'false',
         dryRun: process.env.AUTO_COMMENT_DRY_RUN === 'true',
@@ -69,12 +79,17 @@ export const config = {
 // Validate required configuration
 export function validateConfig(required: string[] = []): void {
     const errors: string[] = [];
+    const isDryRun = process.env.PIPELINE_DRY_RUN === '1';
 
     // Common validations
     if (required.includes('cloudinary')) {
-        if (!config.cloudinary.cloudName) errors.push('CLOUDINARY_CLOUD_NAME is required');
-        if (!config.cloudinary.apiKey) errors.push('CLOUDINARY_API_KEY is required');
-        if (!config.cloudinary.apiSecret) errors.push('CLOUDINARY_API_SECRET is required');
+        if (isDryRun) {
+            console.error('🧪 [DRY RUN] Skipping Cloudinary credential check (writing locally to ./out)');
+        } else {
+            if (!config.cloudinary.cloudName) errors.push('CLOUDINARY_CLOUD_NAME is required');
+            if (!config.cloudinary.apiKey) errors.push('CLOUDINARY_API_KEY is required');
+            if (!config.cloudinary.apiSecret) errors.push('CLOUDINARY_API_SECRET is required');
+        }
     }
 
     if (required.includes('gemini')) {
@@ -107,13 +122,21 @@ export function validateConfig(required: string[] = []): void {
     }
 
     if (required.includes('redis')) {
-        if (!config.redis.url) errors.push('REDIS_URL is required');
+        if (isDryRun) {
+            console.error('🧪 [DRY RUN] Skipping Redis check');
+        } else if (!config.redis.url) {
+            errors.push('REDIS_URL is required');
+        }
     }
 
     if (required.includes('youtube')) {
-        if (!config.youtube.clientId) errors.push('YT_CLIENT_ID is required');
-        if (!config.youtube.clientSecret) errors.push('YT_CLIENT_SECRET is required');
-        if (!config.youtube.refreshToken) errors.push('YT_REFRESH_TOKEN is required');
+        if (isDryRun) {
+            console.error('🧪 [DRY RUN] Skipping YouTube credential check (uploads disabled)');
+        } else {
+            if (!config.youtube.clientId) errors.push('YT_CLIENT_ID is required');
+            if (!config.youtube.clientSecret) errors.push('YT_CLIENT_SECRET is required');
+            if (!config.youtube.refreshToken) errors.push('YT_REFRESH_TOKEN is required');
+        }
     }
 
     if (required.includes('website')) {

@@ -6,6 +6,7 @@
 import { renderScenes, SceneRenderProgressEvent } from '../../workers/video-scene-renderer/src/index';
 import { validateConfig } from '../../shared/config';
 import { classifyPipelineError } from '../../shared/progress/error-classifier';
+import { loadSceneTimings } from '../../shared/services/scene-timings-store';
 import type { UnitProgress } from '../../shared/progress/types';
 import {
     closeProgressTracker,
@@ -338,10 +339,18 @@ async function renderVideoScenes(videoId: string, scriptData: string) {
             units,
         }, { force: true });
 
+        const timingRecords = await Promise.all(
+            scenes.map(s => loadSceneTimings(videoId, s.id).catch(() => null))
+        );
+        const measuredDurations = timingRecords.map(r => r?.durationSec ?? null);
+        const timedCount = measuredDurations.filter((d): d is number => typeof d === 'number' && d > 0).length;
+        console.error(`⏱️ Loaded measured voiceover timings for ${timedCount}/${total} scenes`);
+
         const result = await renderScenes({
             scenes,
             isShort: false,
             videoId,
+            measuredDurations,
             onProgress: handleProgress,
         });
 

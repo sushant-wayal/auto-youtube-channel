@@ -22,6 +22,7 @@ import Redis from 'ioredis';
 interface ScriptData {
     script: {
         scenes: Array<{
+            id?: string;
             narration: string;
         }>;
     };
@@ -46,11 +47,12 @@ async function syncLegacyVoiceoverList(urlsByIndex: Map<number, string>): Promis
 
 async function generateNarration(videoId: string, scriptData: string) {
     validateConfig(['cloudinary', 'voiceover']);
-    const initialProvider = (process.env.VOICEOVER_PROVIDER || 'gemini').toLowerCase() === 'f5' ? 'f5' : 'gemini';
-    console.error(`🎛️ Voiceover setting received: ${initialProvider}`);
+    const initialProvider = 'f5';
+    console.error(`🎛️ Voiceover provider locked to: ${initialProvider}`);
 
     const data: ScriptData = JSON.parse(scriptData);
     const narrations = data.script.scenes.map(s => s.narration);
+    const sceneIds = data.script.scenes.map((s, idx) => s.id || `scene-${idx + 1}`);
     const total = narrations.length;
     console.error(`🎤 Generating ${total} voice-overs for video ${videoId}`);
 
@@ -385,6 +387,7 @@ async function generateNarration(videoId: string, scriptData: string) {
 
         const result = await generateVoiceOvers({
             perSceneNarration: narrations,
+            sceneIds,
             videoId,
             voice: 'Puck',
             checkpoints,
@@ -415,6 +418,58 @@ async function generateNarration(videoId: string, scriptData: string) {
     }
 }
 
+async function runSingleSceneVoiceover(videoId: string, scriptData: string, sceneIndex: number): Promise<void> {
+    validateConfig(['cloudinary', 'voiceover']);
+    const data: ScriptData = JSON.parse(scriptData);
+    const scene = data.script.scenes[sceneIndex];
+    if (!scene) throw new Error(`SCENE_INDEX ${sceneIndex} out of range (0..${data.script.scenes.length - 1})`);
+    const sceneId = scene.id || `scene-${sceneIndex + 1}`;
+    console.error(`🎤 [Matrix] Generating voiceover scene ${sceneIndex + 1}/${data.script.scenes.length} (${sceneId}, nfe_step=${process.env.F5_NFE_STEP || 32})`);
+
+    const result = await generateVoiceOvers({
+        perSceneNarration: [scene.narration],
+        sceneIds: [sceneId],
+        videoId,
+        voice: 'Puck',
+        onProgress: async () => {},
+    });
+
+    const url = result.urls[0];
+    if (!url) throw new Error(`No URL returned for scene ${sceneIndex}`);
+    if (process.env.REDIS_URL) {
+        const redis = new Redis(process.env.REDIS_URL);
+        try {
+            await redis.set(`pipeline:vo:${videoId}:scene:${sceneIndex}`, url, 'EX', 60 * 60 * 24 * 7);
+        } finally {
+            await redis.quit();
+        }
+    }
+    console.error(`✅ [Matrix] Scene ${sceneIndex} uploaded and recorded: ${url}`);
+}
+
+async function collectMatrixVoiceovers(videoId: string, scriptData: string): Promise<string[]> {
+    const data: ScriptData = JSON.parse(scriptData);
+    const total = data.script.scenes.length;
+    if (!process.env.REDIS_URL) throw new Error('REDIS_URL required to collect matrix voiceovers');
+    const redis = new Redis(process.env.REDIS_URL);
+    try {
+        const keys = Array.from({ length: total }, (_, i) => `pipeline:vo:${videoId}:scene:${i}`);
+        const vals = total > 0 ? await redis.mget(...keys) : [];
+        const urls: string[] = [];
+        const urlsByIndex = new Map<number, string>();
+        for (let i = 0; i < total; i++) {
+            const u = vals[i];
+            if (!u) throw new Error(`Missing voiceover URL in Redis for scene ${i} (${keys[i]})`);
+            urls.push(u);
+            urlsByIndex.set(i, u);
+        }
+        await syncLegacyVoiceoverList(urlsByIndex);
+        return urls;
+    } finally {
+        await redis.quit();
+    }
+}
+
 // Main execution
 (async () => {
     const tracker = getProgressTracker();
@@ -424,6 +479,34 @@ async function generateNarration(videoId: string, scriptData: string) {
 
         if (!videoId || !scriptData) {
             throw new Error('Missing required: videoId (arg) or SCRIPT_DATA (env)');
+        }
+
+        if (process.env.SCENE_INDEX !== undefined && process.env.SCENE_INDEX !== '') {
+            const idx = parseInt(process.env.SCENE_INDEX, 10);
+            if (isNaN(idx) || idx < 0) throw new Error(`Invalid SCENE_INDEX: "${process.env.SCENE_INDEX}"`);
+            await setJobStatus('generateVoiceover', 'running');
+            await runSingleSceneVoiceover(videoId, scriptData, idx);
+            await closeProgressTracker();
+            process.exit(0);
+        }
+
+        if (process.env.COLLECT_ONLY === '1') {
+            const urls = await collectMatrixVoiceovers(videoId, scriptData);
+            await setJobStatus('generateVoiceover', 'success');
+            await tracker?.updateStage('generateVoiceover', {
+                status: 'success',
+                measurability: 'partial',
+                verifiedPct: 100,
+                completedUnits: urls.length,
+                totalUnits: urls.length,
+                currentPhase: 'complete',
+                currentActivity: `Completed ${urls.length} voiceover tracks (parallel F5 matrix)`,
+                provider: 'f5',
+                fallbackUsed: false,
+            }, { force: true });
+            await closeProgressTracker();
+            console.log(`voiceover_data=${Buffer.from(JSON.stringify(urls)).toString('hex')}`);
+            process.exit(0);
         }
 
         await setJobStatus('generateVoiceover', 'running');
