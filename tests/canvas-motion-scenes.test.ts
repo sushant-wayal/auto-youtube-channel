@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import vm from "node:vm";
 import { CANVAS_CORE_JS } from "../website/lib/scene-html/canvas-core";
 import { CANVAS_FONTS_CSS } from "../website/lib/scene-html/fonts";
-import { sanitizeGeneratedHtml } from "../website/lib/scene-html/scene-html-generation";
+import { parseCritiqueNeedsFix, sanitizeGeneratedHtml } from "../website/lib/scene-html/scene-html-generation";
 
 // 1. Offline font CSS contains embedded Inter + JetBrains Mono (no external CDN URLs).
 assert.ok(CANVAS_FONTS_CSS.includes('font-family:"Inter"'), "Inter font missing");
@@ -71,5 +71,12 @@ assert.ok(once.includes("__RENDER_ERRORS"), "render error collection hook must e
 const twice = sanitizeGeneratedHtml(once, { isShort: false, duration: 12 }, [{ t: 1.5, type: "pop", intensity: 0.5 }]);
 assert.equal(twice.match(/id="mk-fonts"/g)?.length, 1, "fonts must not be duplicated on re-sanitize");
 assert.equal(twice.match(/id="mk-canvas-core"/g)?.length, 1, "canvas-core must not be duplicated on re-sanitize");
+
+// 4. Quota-preserving critique gate only triggers Flash rewrite when warranted.
+assert.equal(parseCritiqueNeedsFix("MIN_SCORE: 8\nNEEDS_FIX: no", 0), false);
+assert.equal(parseCritiqueNeedsFix("MIN_SCORE: 5\nNEEDS_FIX: yes", 0), true);
+assert.equal(parseCritiqueNeedsFix("MIN_SCORE: 9\nNEEDS_FIX: no", 1), true, "runtime error must force fix");
+assert.equal(parseCritiqueNeedsFix("MIN_SCORE: 4", 0), true);
+assert.equal(parseCritiqueNeedsFix("unstructured ok text", 0), false);
 
 console.log("OK: canvas-motion-scenes tests passed");

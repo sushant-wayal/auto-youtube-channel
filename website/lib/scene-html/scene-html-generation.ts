@@ -181,7 +181,10 @@ Evaluate this rendered 4x3 contact sheet (12 frames evenly spaced across the sce
 4. **Edge clipping, overlaps, micro-text & factual check (CHECK ALL 4 BORDERS!)** — Call out ANY label clipped near left/right/top/bottom edges, colliding text/graphics, unreadable micro-text, empty frame 0, captions > 5 words, or factually wrong claims/stamps. Name exact frame numbers (0–11)!
 5. **Payoff punch** — Clear, balanced, razor-sharp ending?
 
-Score each 1–10 and list concrete, high-leverage fixes (under 400 words).`;
+Score each 1–10 and list concrete, high-leverage fixes (under 350 words).
+End with EXACTLY these two lines:
+MIN_SCORE: <lowest score 1-10>
+NEEDS_FIX: <yes if runtime error, border clipping, overlap, empty frame 0, unreadable text, factual error, or MIN_SCORE <= 6; otherwise no>`;
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
@@ -423,6 +426,15 @@ function normalizeStoryboard(raw: unknown, input: SceneHtmlGenerationInput): Sce
   };
 }
 
+export function parseCritiqueNeedsFix(critique: string, runtimeErrorCount = 0): boolean {
+  if (runtimeErrorCount > 0) return true;
+  const flag = critique.match(/NEEDS_FIX:\s*(yes|no)/i);
+  if (flag) return flag[1].toLowerCase() === "yes";
+  const score = critique.match(/MIN_SCORE:\s*(\d{1,2})/i);
+  if (score) return Number(score[1]) <= 6;
+  return false;
+}
+
 export class SceneHtmlGenerationService {
   async generateSceneHtml(input: SceneHtmlGenerationInput): Promise<string> {
     const result = await this.generateScene(input);
@@ -436,9 +448,14 @@ export class SceneHtmlGenerationService {
     const deadlineAt = Date.now() + SCENE_GENERATION_BUDGET_MS;
     let storyboard: SceneStoryboard;
 
+    const directionModels = Array.from(new Set(
+      [process.env.GEMINI_DIRECTION_MODEL || "gemini-3.6-flash", "gemini-3.6-flash", "gemini-3.8-flash"]
+        .filter((m): m is string => Boolean(m?.trim())),
+    ));
     try {
       const rawStoryboard = await this.createDirectionGemini().generateText(this.buildStoryboardPrompt(sceneInput), {
-        model: process.env.GEMINI_DIRECTION_MODEL || "gemini-3.6-flash",
+        model: directionModels[0],
+        allowedModels: directionModels,
         feature: "scene_storyboard",
         temperature: 0.4,
         topP: 0.9,
@@ -532,7 +549,8 @@ export class SceneHtmlGenerationService {
     contactSheetBase64: string;
     runtimeErrors?: string[];
     soundEvents?: SoundEvent[];
-  }): Promise<{ html: string; critique: string }> {
+    allowFix?: boolean;
+  }): Promise<{ html: string; critique: string; fixed: boolean; needsFix: boolean }> {
     const duration = Math.min(Math.max(input.duration ?? 30, 1), 120);
     const width = input.isShort ? 1080 : 1920;
     const height = input.isShort ? 1920 : 1080;
@@ -554,6 +572,12 @@ export class SceneHtmlGenerationService {
         image,
       },
     );
+
+    const needsFix = parseCritiqueNeedsFix(critique, input.runtimeErrors?.length ?? 0);
+    // Preserve scarce Flash RPD: only run a rewrite when critique/errors warrant it and budget allows.
+    if (!needsFix || input.allowFix === false) {
+      return { html: input.html, critique, fixed: false, needsFix };
+    }
 
     const htmlModels = Array.from(new Set(
       [process.env.GEMINI_HTML_MODEL || process.env.GEMINI_MODEL, "gemini-3.8-flash", "gemini-3.6-flash"]
@@ -588,6 +612,8 @@ TASK: Fix EVERY runtime error, edge clip (keep ALL text strictly inside x: 90..$
     return {
       html: sanitizeGeneratedHtml(rawFixed, { ...input, duration }, input.soundEvents),
       critique,
+      fixed: true,
+      needsFix,
     };
   }
 

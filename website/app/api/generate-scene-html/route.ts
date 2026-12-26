@@ -36,6 +36,7 @@ export async function POST(request: NextRequest) {
         sceneId,
         sceneTitle: typeof body.sceneTitle === "string" ? body.sceneTitle : undefined,
         duration: typeof body.duration === "number" ? body.duration : undefined,
+        allowFix: body.allowFix !== false,
       });
       console.log(`[SceneHTML] Scene ${sceneId || "unknown"} visual critique + fix completed.`);
       return NextResponse.json(fixed);

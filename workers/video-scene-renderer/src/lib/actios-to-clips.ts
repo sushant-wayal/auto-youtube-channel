@@ -389,6 +389,8 @@ export class ClipsRenderService {
     };
   }
 
+  private visualFixesUsed = 0;
+
   private async runVisualCritiqueFix(
     scene: SceneIR,
     duration: number,
@@ -397,6 +399,10 @@ export class ClipsRenderService {
   ): Promise<string> {
     const width = this.isShort ? 1080 : 1920;
     const height = this.isShort ? 1920 : 1080;
+    const parsedMax = Number(process.env.SCENE_MAX_VISUAL_FIXES);
+    const maxFixes = Number.isFinite(parsedMax) && parsedMax >= 0 ? Math.floor(parsedMax) : 2;
+    const allowFix = this.visualFixesUsed < maxFixes;
+    if (!allowFix) return initialHtml;
     try {
       const sheet = await this.videoRenderer.captureContactSheet({
         html: initialHtml,
@@ -422,6 +428,7 @@ export class ClipsRenderService {
             contactSheetBase64: sheet.base64Png,
             runtimeErrors: sheet.runtimeErrors,
             soundEvents,
+            allowFix,
           }),
           signal: AbortSignal.timeout(270_000),
         });
@@ -432,8 +439,12 @@ export class ClipsRenderService {
         console.warn(`[SceneRender] Visual critique/fix skipped for ${scene.id} (HTTP ${response.status}); using initial HTML.`);
         return initialHtml;
       }
-      const fixed = await response.json() as { html?: string };
-      if (!fixed.html) return initialHtml;
+      const fixed = await response.json() as { html?: string; fixed?: boolean; needsFix?: boolean };
+      if (!fixed.fixed || !fixed.html) {
+        console.error(`ℹ️ Visual critique for scene ${scene.id}: ${fixed.needsFix ? `fix skipped (cap ${this.visualFixesUsed}/${maxFixes})` : "passed, no Flash fix spent"}.`);
+        return initialHtml;
+      }
+      this.visualFixesUsed++;
 
       // Keep the original HTML if the rewrite introduces runtime JS errors.
       const check = await this.videoRenderer.captureContactSheet({
