@@ -11,6 +11,7 @@ import { Readable } from 'stream';
 import { pipeline } from 'stream/promises';
 import { ReadableStream } from 'stream/web'; // ADD THIS
 import { applySfxToScene, SoundEvent } from '../assests/sfx-mixer';
+import config from '../../../../../shared/config';
 
 export interface VideoAssemblyProgressEvent {
     phase: 'scene_prep' | 'concat' | 'bgm_mix' | 'branding' | 'finalize' | 'compress' | 'upload' | 'complete';
@@ -38,7 +39,8 @@ export interface VideoAssemblyInput {
         outro?: string;
     };
     isShort?: boolean;           // If true, output vertical 9:16 format for YouTube Shorts
-    voiceoverProvider?: string;  // Voiceover provider (gemini or f5)
+    voiceoverProvider?: string;  // Voiceover provider (f5)
+    enableIntroOutro?: boolean;  // Override ENABLE_BRANDING_INTRO_OUTRO (default false)
     onProgress?: (event: VideoAssemblyProgressEvent) => void | Promise<void>;
 }
 
@@ -175,8 +177,11 @@ export class VideoAssemblyService {
             const isEmptyNarration = !sceneNarration || sceneNarration.trim() === '';
 
             if (hasNarrationAudio && !isEmptyNarration) {
-                // Normal case: download narration audio
-                await this.downloadFile(input.narrationAudios[i], sceneAudio);
+                // Trim dead air BEFORE computing scene duration so timing and chapters match speech.
+                const rawAudio = path.join(outputDir, `scene_audio_raw_${i}.wav`);
+                await this.downloadFile(input.narrationAudios[i], rawAudio);
+                await this.trimDeadAir(rawAudio, sceneAudio);
+                await fsPromises.unlink(rawAudio).catch(() => {});
                 sceneAudioDuration = await getVideoDuration(sceneAudio);
             } else {
                 // Empty narration: create silence matching clip duration
@@ -407,7 +412,8 @@ export class VideoAssemblyService {
 
         let finalVideo = combinedWithMusic;
 
-        if (!input.isShort && (input.branding?.intro || input.branding?.outro)) {
+        const enableIntroOutro = input.enableIntroOutro ?? config.branding.enableIntroOutro;
+        if (enableIntroOutro && !input.isShort && (input.branding?.intro || input.branding?.outro)) {
             console.error(`  🎞️  Adding intro/outro branding with seamless re-encode...`);
             const introDur = input.branding?.intro ? await getVideoDuration(input.branding.intro).catch(() => 8) : 0;
             const outroDur = input.branding?.outro ? await getVideoDuration(input.branding.outro).catch(() => 8) : 0;
@@ -780,6 +786,28 @@ export class VideoAssemblyService {
      * Narration is primary, music is lowered to background level
      * Music loops throughout entire video with different volume for outro
      */
+    async trimDeadAir(inputPath: string, outputPath: string): Promise<void> {
+        try {
+            await runFFmpeg({
+                inputs: [inputPath],
+                output: outputPath,
+                args: [
+                    '-threads', '1',
+                    '-af', 'silenceremove=start_periods=1:start_threshold=-45dB:start_silence=0.1:stop_periods=-1:stop_threshold=-45dB:stop_silence=0.35',
+                    '-c:a', 'pcm_s16le',
+                    '-ar', '48000',
+                ],
+            });
+            const trimmedDur = await getVideoDuration(outputPath).catch(() => 0);
+            if (trimmedDur < 0.05) {
+                await fsPromises.copyFile(inputPath, outputPath);
+            }
+        } catch (err) {
+            console.warn('  ⚠️ silenceremove failed, keeping raw scene audio:', err);
+            await fsPromises.copyFile(inputPath, outputPath);
+        }
+    }
+
     async mixNarrationWithMusic(
         narrationPath: string,
         musicPath: string,
@@ -788,45 +816,24 @@ export class VideoAssemblyService {
         voiceoverProvider?: string,
         onProgress?: (outTimeMs: number) => void
     ): Promise<string> {
-        const outputPath = path.join(outputDir, 'final_audio.mp3');
+        const outputPath = path.join(outputDir, 'final_audio.wav');
+        void voiceoverProvider;
 
-        console.error(`  Mixing narration with background music...`);
+        console.error(`  Mixing narration with sidechain-ducked background music + loudnorm (-14 LUFS)...`);
         console.error(`  Narration: ${narrationPath}`);
         console.error(`  Music: ${musicPath}`);
 
-        // Get narration duration
         const narrationDuration = await getVideoDuration(narrationPath);
         console.error(`  Narration duration: ${narrationDuration.toFixed(2)}s`);
         console.error(`  Total video duration: ${videoDuration.toFixed(2)}s`);
-        // Calculate outro duration (time after narration ends)
-        const outroDuration = Math.max(0, videoDuration - narrationDuration);
-        console.error(`  Outro duration: ${outroDuration.toFixed(2)}s`);
 
-        // Locked audio balance: narration boosted to 1.5, background music at 0.05 during speech and 0.15 during outro
-        const musicNarrationVolume = '0.05';
-        const musicOutroVolume = '0.15';
-
-        const narrationFilter = `[0:a]volume=1.5[narration_boosted];`;
-        const narrationInput = `[narration_boosted]`;
-
-        // Create filter complex for proper audio mixing:
-        // 1. Loop music throughout entire video
-        // 2. BGM at different volume during narration and outro
-        const filterComplex = outroDuration > 0
-            ? narrationFilter +
-            `[1:a]aloop=loop=-1:size=2e+09,atrim=0:${videoDuration}[music];` +
-            `anullsrc=r=48000:cl=stereo,atrim=0:${outroDuration}[silence];` +
-            `${narrationInput}[silence]concat=n=2:v=0:a=1[narration_padded];` +
-            `[music]asplit=2[music1][music2];` +
-            `[music1]volume=${musicNarrationVolume},atrim=0:${narrationDuration}[bgm_narration];` +
-            `[music2]volume=${musicOutroVolume},atrim=${narrationDuration}:${videoDuration},asetpts=PTS-STARTPTS[bgm_outro];` +
-            `[narration_padded][bgm_narration]amix=inputs=2:duration=first[main];` +
-            `[main][bgm_outro]concat=n=2:v=0:a=1[out]`
-            : narrationFilter +
-            `[1:a]aloop=loop=-1:size=2e+09,atrim=0:${videoDuration},volume=${musicNarrationVolume}[music];` +
-            `anullsrc=r=48000:cl=stereo,atrim=0:${videoDuration}[silence];` +
-            `${narrationInput}[silence]concat=n=2:v=0:a=1,atrim=0:${videoDuration}[narration_padded];` +
-            `[narration_padded][music]amix=inputs=2:duration=first:dropout_transition=0[out]`;
+        // Sidechain-duck looped BGM under speech, then normalize to YouTube's -14 LUFS target.
+        // TP=-2.0 leaves headroom so the subsequent AAC mux stays <= -1.5 dBTP.
+        const filterComplex =
+            `[0:a]aresample=48000,aformat=channel_layouts=stereo,asplit=2[voice_main][voice_sc];` +
+            `[1:a]aloop=loop=-1:size=2e+09,atrim=0:${videoDuration},aresample=48000,aformat=channel_layouts=stereo,volume=0.22[music_raw];` +
+            `[music_raw][voice_sc]sidechaincompress=threshold=0.03:ratio=6:attack=25:release=350[music_ducked];` +
+            `[voice_main][music_ducked]amix=inputs=2:duration=first:dropout_transition=0,volume=2,loudnorm=I=-14:TP=-2.0:LRA=11[out]`;
 
         await runFFmpeg({
             inputs: [narrationPath, musicPath],
@@ -836,13 +843,13 @@ export class VideoAssemblyService {
                 '-threads', '1',
                 '-filter_complex', filterComplex,
                 '-map', '[out]',
-                '-c:a', 'libmp3lame',
-                '-b:a', '192k',
+                '-c:a', 'pcm_s16le',
                 '-ar', '48000',
+                '-ac', '2',
             ],
         });
 
-        console.error(`  ✓ Audio mixing complete (BGM loops throughout, louder at outro)`);
+        console.error(`  ✓ Audio mastering complete (sidechain ducking + -14 LUFS loudnorm)`);
         return outputPath;
     }
 

@@ -61,6 +61,12 @@ export const config = {
     thumbnail: {
         enabled: process.env.ENABLE_THUMBNAIL_GENERATION === 'true',
     },
+    branding: {
+        // Default off: leading 8s intro hurts early retention; opt back in via env.
+        enableIntroOutro: process.env.ENABLE_BRANDING_INTRO_OUTRO === 'true',
+        introDurationSec: Number(process.env.BRANDING_INTRO_DURATION_SEC || 8),
+        outroDurationSec: Number(process.env.BRANDING_OUTRO_DURATION_SEC || 8),
+    },
     commentReply: {
         enabled: process.env.ENABLE_AUTO_COMMENT_REPLY !== 'false',
         dryRun: process.env.AUTO_COMMENT_DRY_RUN === 'true',

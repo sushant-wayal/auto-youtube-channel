@@ -8,7 +8,7 @@ import {
     uploadToYouTube,
     YouTubeUploadProgressEvent,
 } from '../../workers/youtube-upload/src/index';
-import { validateConfig } from '../../shared/config';
+import { config, validateConfig } from '../../shared/config';
 import { getLongFormPublishTime } from '../../shared/services/shorts-publish-time-service';
 import { classifyPipelineError } from '../../shared/progress/error-classifier';
 import type { SubstepProgress } from '../../shared/progress/types';
@@ -128,9 +128,11 @@ async function uploadVideo(videoUrl: string, scriptData: string, thumbnailUrl?: 
                     : firstSentence;
             });
 
+            const hasIntro = config.branding.enableIntroOutro;
+            const hasOutro = config.branding.enableIntroOutro;
             if (sceneTitles && sceneDurations) {
                 console.error(`📊 Scene metadata: ${sceneTitles.length} titles, ${sceneDurations.length} durations`);
-                console.error(`📊 Video includes intro (8s) and outro (8s)`);
+                console.error(`📊 Branding intro/outro: ${hasIntro ? `enabled (${config.branding.introDurationSec}s/${config.branding.outroDurationSec}s)` : 'disabled'}`);
             }
         } catch (error) {
             console.error(`⚠️ Failed to parse scene durations:`, error);
@@ -165,6 +167,8 @@ async function uploadVideo(videoUrl: string, scriptData: string, thumbnailUrl?: 
             substeps: buildUploadSubsteps('init', existingCp?.youtubeId ? 85 : 0, hasThumb),
         }, { force: true });
 
+        const hasIntro = config.branding.enableIntroOutro;
+        const hasOutro = config.branding.enableIntroOutro;
         const result = await uploadToYouTube({
             videoUrl,
             isShort: false,
@@ -176,11 +180,11 @@ async function uploadVideo(videoUrl: string, scriptData: string, thumbnailUrl?: 
             scheduledPublishTime,
             sceneTitles,
             sceneDurations,
-            hasIntro: true,
-            introDuration: 8,
+            hasIntro,
+            introDuration: hasIntro ? config.branding.introDurationSec : 0,
             introTitle: 'Intro',
-            hasOutro: true,
-            outroDuration: 8,
+            hasOutro,
+            outroDuration: hasOutro ? config.branding.outroDurationSec : 0,
             outroTitle: 'Outro',
             seriesTitle: data.seriesContext?.seriesTitle,
             existingYoutubeId: existingCp?.youtubeId,

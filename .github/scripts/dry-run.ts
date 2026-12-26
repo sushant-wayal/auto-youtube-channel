@@ -217,7 +217,7 @@ async function runFixture(params: {
         animationStopTimes: scenes.map(() => -1),
         perSceneNarration: scenes.map(s => s.narration),
         narrationAudios: audioPaths,
-        music: pickBackgroundTrack(),
+        music: pickBackgroundTrack(fixture.videoId),
         branding: getBrandingAssets(),
         isShort: params.isShort,
         voiceoverProvider: 'f5',

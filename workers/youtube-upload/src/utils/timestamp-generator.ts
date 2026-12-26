@@ -53,41 +53,52 @@ export function generateTimestamps(
         sceneDurations = sceneDurations.slice(0, minLength);
     }
 
-    // YouTube requires at least 3 timestamps
-    const hasIntro = options?.introTitle && options?.introDuration;
-    const hasOutro = options?.outroTitle && options?.outroDuration;
-    const totalChapters = sceneTitles.length + (hasIntro ? 1 : 0) + (hasOutro ? 1 : 0);
+    const hasIntro = Boolean(options?.introTitle && options?.introDuration && options.introDuration > 0);
+    const hasOutro = Boolean(options?.outroTitle && options?.outroDuration && options.outroDuration > 0);
+    const minLen = Math.min(sceneTitles.length, sceneDurations.length);
 
-    if (totalChapters < 3) {
-        console.warn('Need at least 3 chapters for YouTube timestamps');
+    // Build raw chapters, then enforce YouTube rules: starts at 0:00, >= 10s each, >= 3 total.
+    const raw: Array<{ start: number; duration: number; title: string }> = [];
+    let cursor = 0;
+
+    if (hasIntro) {
+        const dur = options!.introDuration!;
+        raw.push({ start: cursor, duration: dur, title: options!.introTitle! });
+        cursor += dur;
+    }
+
+    for (let i = 0; i < minLen; i++) {
+        const dur = Math.max(0, Number(sceneDurations[i]) || 0);
+        raw.push({ start: cursor, duration: dur, title: sceneTitles[i] });
+        cursor += dur;
+    }
+
+    if (hasOutro) {
+        raw.push({ start: cursor, duration: options!.outroDuration!, title: options!.outroTitle! });
+    }
+
+    // Merge chapters shorter than 10s into the preceding chapter (or next if index 0).
+    const chapters: Array<{ start: number; duration: number; title: string }> = [];
+    for (const ch of raw) {
+        if (ch.duration < 10 && chapters.length > 0) {
+            chapters[chapters.length - 1].duration += ch.duration;
+        } else {
+            chapters.push({ ...ch });
+        }
+    }
+    if (chapters.length > 1 && chapters[0].duration < 10) {
+        chapters[1].start = 0;
+        chapters[1].duration += chapters[0].duration;
+        chapters.shift();
+    }
+
+    if (chapters.length < 3) {
+        console.warn('Need at least 3 chapters (>= 10s each) for YouTube timestamps');
         return '';
     }
 
-    const timestamps: string[] = [];
-    const introDuration = options?.introDuration || 8;
-    const outroDuration = options?.outroDuration || 8;
-    let currentTime = 0;
-
-    // Add intro chapter if it exists
-    if (hasIntro) {
-        timestamps.push(`0:00 - ${options.introTitle}`);
-        currentTime = introDuration;
-    }
-
-    // Add scene chapters (offset by intro duration if intro exists)
-    for (let i = 0; i < sceneTitles.length; i++) {
-        const timestamp = formatTimestamp(currentTime);
-        timestamps.push(`${timestamp} - ${sceneTitles[i]}`);
-        currentTime += sceneDurations[i];
-    }
-
-    // Add outro chapter if it exists
-    if (hasOutro) {
-        const timestamp = formatTimestamp(currentTime);
-        timestamps.push(`${timestamp} - ${options.outroTitle}`);
-    }
-
-    return timestamps.join('\n');
+    chapters[0].start = 0;
+    return chapters.map(ch => `${formatTimestamp(ch.start)} - ${ch.title}`).join('\n');
 }
 
 /**

@@ -22,8 +22,8 @@ export async function assembleVideo(input: VideoAssemblyInput): Promise<{
     const assemblyService = new VideoAssemblyService();
     const cloudinaryService = CloudinaryService.getInstance();
 
-    // Pick music and branding if not provided
-    const music = input.music || pickBackgroundTrack();
+    // Pick music deterministically by videoId and branding assets if not provided
+    const music = input.music || pickBackgroundTrack(input.videoId);
     const branding = input.branding || getBrandingAssets();
 
     const assembledVideo = await assemblyService.assembleVideo({
