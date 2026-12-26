@@ -97,6 +97,7 @@ type PipelineStatus = {
 
 type IdeasQueue = {
     ideas: string[];
+    notes?: string[];
     count: number;
 };
 
@@ -1261,6 +1262,7 @@ function PipelineSection() {
 export default function DashboardClient() {
     const [ideasQueue, setIdeasQueue] = useState<IdeasQueue | null>(null);
     const [newIdea, setNewIdea] = useState('');
+    const [newIdeaNotes, setNewIdeaNotes] = useState('');
     const [editingIndex, setEditingIndex] = useState<number | null>(null);
     const [editingText, setEditingText] = useState('');
     const [ideasLoading, setIdeasLoading] = useState(false);
@@ -1327,7 +1329,7 @@ export default function DashboardClient() {
             const res = await fetch('/api/ideas-queue');
             const data = await res.json();
             if (data.ok) {
-                setIdeasQueue({ ideas: data.ideas, count: data.count });
+                setIdeasQueue({ ideas: data.ideas, notes: data.notes, count: data.count });
             } else {
                 setIdeasError(data.error);
             }
@@ -1411,12 +1413,17 @@ export default function DashboardClient() {
             const res = await fetch('/api/ideas-queue', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ action: 'add', idea: newIdea.trim() }),
+                body: JSON.stringify({
+                    action: 'add',
+                    idea: newIdea.trim(),
+                    ...(newIdeaNotes.trim() ? { creatorNotes: newIdeaNotes.trim() } : {}),
+                }),
             });
             const data = await res.json();
             if (!data.ok) throw new Error(data.error);
-            setIdeasQueue({ ideas: data.ideas, count: data.count });
+            setIdeasQueue({ ideas: data.ideas, notes: data.notes, count: data.count });
             setNewIdea('');
+            setNewIdeaNotes('');
         } catch (err: any) {
             setIdeasError(String(err));
         } finally {
@@ -1717,6 +1724,12 @@ export default function DashboardClient() {
                                 Add
                             </Button>
                         </div>
+                        <Input
+                            placeholder="Creator notes (optional): your opinion, war story, or trade-off to build the script on"
+                            value={newIdeaNotes}
+                            onChange={e => setNewIdeaNotes(e.target.value)}
+                            className="text-xs"
+                        />
                         <p className="text-xs text-muted-foreground">Press Ctrl+Enter to add</p>
                     </div>
 

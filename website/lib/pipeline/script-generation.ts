@@ -2,6 +2,7 @@ import { GeminiService } from "@/lib/ai";
 import { ScriptCritiqueSummary, ShortHookStyle, VideoScript } from "./types";
 import { SeriesContext, buildSeriesContextPrompt } from "./series-context";
 import { formatYouTubeTitle } from "@/lib/title-formatter";
+import { validateBenchmarkProposal, type BenchmarkProposal } from "../../../shared/services/proof-engine";
 import Redis from "ioredis";
 
 export const SHORT_HOOK_STYLES: readonly ShortHookStyle[] = [
@@ -74,7 +75,8 @@ class ScriptGenerationService {
     videoIdea: string,
     duration: number = 7,
     sceneRenderMethod?: "code" | "ai",
-    seriesContext?: SeriesContext
+    seriesContext?: SeriesContext,
+    extra?: { creatorNotes?: string; retentionFeedback?: string }
   ): Promise<VideoScript> {
     const renderMethod = sceneRenderMethod ?? this.getSceneRenderMethod();
 
@@ -109,7 +111,8 @@ class ScriptGenerationService {
       seriesContext,
       channelGenre,
       channelGenrePrompt,
-      hookStyles
+      hookStyles,
+      extra
     );
 
     try {
@@ -200,18 +203,26 @@ ${JSON.stringify({ title: draft.title, description: draft.description, tags: dra
     seriesContext?: SeriesContext,
     channelGenre?: string,
     channelGenrePrompt?: string,
-    hookStyles: ShortHookStyle[] = pickShortHookStyles(0, 2)
+    hookStyles: ShortHookStyle[] = pickShortHookStyles(0, 2),
+    extra?: { creatorNotes?: string; retentionFeedback?: string }
   ): string {
     const storytellerPersona = getStorytellerPersona(channelGenre, channelGenrePrompt);
 
     if (renderMethod === "ai") {
+      const creatorNotesBlock = extra?.creatorNotes?.trim()
+        ? `\n========================\nCREATOR NOTES (BUILD THE SCRIPT AROUND THIS FIRST-HAND PERSPECTIVE)\n========================\n${extra.creatorNotes.trim().slice(0, 1500)}\nWeave this opinion/experience directly into the cold open, trade-offs, and closing rule of thumb. Do NOT invent extra personal stories beyond what is written here.\n`
+        : "";
+      const retentionBlock = extra?.retentionFeedback?.trim()
+        ? `\n========================\nRECENT RETENTION FEEDBACK (FIX WHAT LOST VIEWERS)\n========================\n${extra.retentionFeedback.trim().slice(0, 600)}\n`
+        : "";
+
       return `${storytellerPersona}
 
 Write a retention-engineered YouTube script about:
 "${videoIdea}"
 
 Visuals are generated separately as custom AI HTML from each scene's narration. Do NOT output canvas "actions" arrays or drawing instructions. Return ONLY valid JSON matching the schema below.
-${buildSeriesContextPrompt(seriesContext)}
+${creatorNotesBlock}${retentionBlock}${buildSeriesContextPrompt(seriesContext)}
 
 ========================
 LONG-FORM STRUCTURE (6-9 MINUTES, STORY DRIVES LENGTH)
@@ -245,6 +256,7 @@ REQUIRED JSON SCHEMA
   "title": "High-CTR YouTube title (<= 100 chars, ideal 50-70 chars)",
   "description": "2-3 sentence YouTube description",
   "tags": ["tag1", "tag2", "tag3"],
+  "benchmarkProposal": null, // OPTIONAL: only for topics suited to a pure offline Node.js micro-benchmark (no network/DB). Shape: { "language": "node", "title": "...", "method": "...", "code": "prints JSON array [{name,value,unit}]" }
   "scenes": [
     {
       "id": "scene-1",
@@ -837,6 +849,9 @@ If the format is violated, the output will be rejected.
         description: parsed.description || "",
         tags: Array.isArray(parsed.tags) ? parsed.tags : [],
         narration: this.preprocessNarration(narration),
+        ...(validateBenchmarkProposal(parsed.benchmarkProposal)
+          ? { benchmarkProposal: validateBenchmarkProposal(parsed.benchmarkProposal) as BenchmarkProposal }
+          : {}),
         scenes: Array.isArray(parsed.scenes)
           ? parsed.scenes.map((scene: any, idx: number) => {
               const narrationText = scene.narration || "";

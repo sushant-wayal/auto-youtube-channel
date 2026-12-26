@@ -6,6 +6,8 @@
 import { classifyPipelineError } from '../../shared/progress/error-classifier';
 import { validateConfig } from '../../shared/config';
 import { estimateRunQuota } from '../../shared/config/llm-models';
+import { validateBenchmarkProposal } from '../../shared/services/proof-engine';
+import fs from 'fs';
 import Redis from 'ioredis';
 import {
     closeProgressTracker,
@@ -63,6 +65,9 @@ async function generateScript(customIdea?: string): Promise<{ videoId: string; s
     let videoIdea: string;
     let seriesContext: any = undefined;
     let poppedIdeaRaw: string | undefined = undefined;
+    let creatorNotes: string | undefined = undefined;
+    let retentionFeedback: string | undefined = undefined;
+    let requireCreatorNotes = false;
 
     if (customIdea) {
         // Use custom idea from workflow input
@@ -75,9 +80,14 @@ async function generateScript(customIdea?: string): Promise<{ videoId: string; s
             
             const queueKey = 'video:ideas'; // TEST queue - separate from production
 
-            const ideaRaw = await redis.lpop(queueKey);
+            const [ideaRaw, reqNotesRaw, retentionRaw] = await Promise.all([
+                redis.lpop(queueKey),
+                redis.get('settings:require_creator_notes'),
+                redis.get('analytics:retention_feedback_summary'),
+            ]);
+            requireCreatorNotes = reqNotesRaw === 'true';
+            retentionFeedback = retentionRaw || undefined;
             poppedIdeaRaw = ideaRaw || undefined;
-            await redis.quit();
 
             if (ideaRaw) {
                 try {
@@ -85,6 +95,9 @@ async function generateScript(customIdea?: string): Promise<{ videoId: string; s
                     if (parsedIdea && typeof parsedIdea === 'object' && parsedIdea.topic) {
                         // It's a semantic learning queue item from series-manager
                         videoIdea = parsedIdea.topic;
+                        if (typeof parsedIdea.creatorNotes === 'string' && parsedIdea.creatorNotes.trim()) {
+                            creatorNotes = parsedIdea.creatorNotes.trim();
+                        }
                         
                         if (parsedIdea.seriesContext) {
                             seriesContext = parsedIdea.seriesContext;
@@ -96,6 +109,9 @@ async function generateScript(customIdea?: string): Promise<{ videoId: string; s
                         // Support legacy structured format
                         videoIdea = parsedIdea.idea;
                         seriesContext = parsedIdea.seriesContext;
+                        if (typeof parsedIdea.creatorNotes === 'string' && parsedIdea.creatorNotes.trim()) {
+                            creatorNotes = parsedIdea.creatorNotes.trim();
+                        }
                         console.error(`📥 Structured video idea from Redis queue: "${videoIdea}"`);
                     } else {
                         // It's a JSON string but not our format, just use as string
@@ -107,16 +123,36 @@ async function generateScript(customIdea?: string): Promise<{ videoId: string; s
                     videoIdea = ideaRaw;
                     console.error(`📥 Plain video idea from Redis queue: "${videoIdea}"`);
                 }
+
+                if (!creatorNotes) {
+                    const noteFromHash = await redis.hget('video:ideas:notes', videoIdea.trim()).catch(() => null);
+                    if (noteFromHash && noteFromHash.trim()) creatorNotes = noteFromHash.trim();
+                }
             } else {
                 // Fallback to random idea from pool
                 videoIdea = VIDEO_IDEAS[Math.floor(Math.random() * VIDEO_IDEAS.length)];
                 console.error(`🎲 Random video idea (queue empty): "${videoIdea}"`);
             }
+            await redis.quit();
         } catch (error) {
             console.warn('⚠️ Redis not available, using random idea:', error);
             videoIdea = VIDEO_IDEAS[Math.floor(Math.random() * VIDEO_IDEAS.length)];
             console.error(`💡 Video idea: "${videoIdea}"`);
         }
+    }
+
+    if (!creatorNotes) {
+        if (requireCreatorNotes) {
+            if (poppedIdeaRaw && !customIdea && process.env.REDIS_URL) {
+                try {
+                    const rb = new Redis(process.env.REDIS_URL);
+                    await rb.lpush('video:ideas', poppedIdeaRaw);
+                    await rb.quit();
+                } catch {}
+            }
+            throw new Error(`settings:require_creator_notes is enabled, but "${videoIdea}" has no creator notes.`);
+        }
+        console.warn(`⚠️ No creator notes attached for "${videoIdea}" (warn-only mode). Add notes in dashboard/API for stronger originality.`);
     }
 
     try {
@@ -147,7 +183,13 @@ async function generateScript(customIdea?: string): Promise<{ videoId: string; s
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             // Carry the Redis-resolved setting into the separately deployed website API.
-            body: JSON.stringify({ videoIdea, sceneRenderMethod, seriesContext }),
+            body: JSON.stringify({
+                videoIdea,
+                sceneRenderMethod,
+                seriesContext,
+                ...(creatorNotes ? { creatorNotes } : {}),
+                ...(retentionFeedback ? { retentionFeedback } : {}),
+            }),
         });
 
         if (!response.ok) {
@@ -171,6 +213,12 @@ async function generateScript(customIdea?: string): Promise<{ videoId: string; s
             hook: s.hook,
             hookStyle: s.hookStyle || 'unknown',
         }));
+        const validProposal = validateBenchmarkProposal((data.script as any).benchmarkProposal);
+        if (validProposal) {
+            fs.writeFileSync('benchmark-proposal.json', JSON.stringify(validProposal), 'utf8');
+            console.error(`🧪 Saved validated benchmark proposal to benchmark-proposal.json ("${validProposal.title}")`);
+        }
+
         const est = estimateRunQuota({ longFormScenes: expectedScenes, shortCount: expectedShorts });
         console.error(`✅ Generated ${sceneRenderMethod}-render script: "${data.script.title}" (${expectedScenes} scenes, ${expectedShorts} shorts)`);
         console.error(`🧮 Pre-flight quota estimate: 3.8-flash=${est.flash38Calls}/15, 3.6-flash=${est.flash36Calls}/20, flash-lite=${est.flashLiteCalls}/500`);

@@ -8,7 +8,7 @@ export const maxDuration = 300; // Allow up to 5 minutes for deep script generat
 
 export async function POST(request: NextRequest) {
     try {
-        const { videoIdea, sceneRenderMethod, seriesContext } = await request.json();
+        const { videoIdea, sceneRenderMethod, seriesContext, creatorNotes, retentionFeedback } = await request.json();
 
         if (!videoIdea || typeof videoIdea !== "string") {
             return NextResponse.json(
@@ -50,7 +50,10 @@ export async function POST(request: NextRequest) {
         // Real AI generation
         console.log("🤖 Using Gemini AI for script generation");
         const pipeline = new VideoGenerationPipeline();
-        const script = await pipeline.generateScriptOnly(videoIdea, sceneRenderMethod, seriesContext);
+        const script = await pipeline.generateScriptOnly(videoIdea, sceneRenderMethod, seriesContext, {
+            creatorNotes: typeof creatorNotes === "string" ? creatorNotes : undefined,
+            retentionFeedback: typeof retentionFeedback === "string" ? retentionFeedback : undefined,
+        });
 
         return NextResponse.json({ script });
     } catch (error) {

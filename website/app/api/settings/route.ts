@@ -11,6 +11,7 @@ const THUMBNAIL_ACTIVE_ARCHETYPES_KEY = 'settings:thumbnail_active_archetypes';
 const THUMBNAIL_CUSTOM_ARCHETYPES_KEY = 'settings:thumbnail_custom_archetypes';
 const CHANNEL_GENRE_KEY = 'settings:channel_genre';
 const CHANNEL_GENRE_PROMPT_KEY = 'settings:channel_genre_prompt';
+const REQUIRE_CREATOR_NOTES_KEY = 'settings:require_creator_notes';
 
 const DEFAULT_VOICEOVER_PROVIDER = 'f5';
 const DEFAULT_SCENE_RENDER_METHOD = 'ai';
@@ -34,6 +35,7 @@ export async function GET() {
             thumbnailCustomArchetypesRaw,
             channelGenreRaw,
             channelGenrePromptRaw,
+            requireCreatorNotesRaw,
         ] = await Promise.all([
             redis.get(VOICEOVER_PROVIDER_KEY),
             redis.get(SCENE_RENDER_METHOD_KEY),
@@ -43,6 +45,7 @@ export async function GET() {
             redis.get(THUMBNAIL_CUSTOM_ARCHETYPES_KEY),
             redis.get(CHANNEL_GENRE_KEY),
             redis.get(CHANNEL_GENRE_PROMPT_KEY),
+            redis.get(REQUIRE_CREATOR_NOTES_KEY),
         ]);
 
         if (!voiceoverProvider) {
@@ -98,6 +101,7 @@ export async function GET() {
             thumbnailCustomArchetypes,
             channelGenre: channelGenreRaw || DEFAULT_CHANNEL_GENRE,
             channelGenrePrompt: channelGenrePromptRaw || '',
+            requireCreatorNotes: requireCreatorNotesRaw === 'true',
         });
     } catch (error: any) {
         return NextResponse.json({
@@ -123,6 +127,7 @@ export async function POST(req: NextRequest) {
             thumbnailCustomArchetypes,
             channelGenre,
             channelGenrePrompt,
+            requireCreatorNotes,
         } = body;
 
         if (voiceoverProvider) {
@@ -173,6 +178,10 @@ export async function POST(req: NextRequest) {
             await redis.set(CHANNEL_GENRE_PROMPT_KEY, channelGenrePrompt.trim());
         }
 
+        if (requireCreatorNotes !== undefined) {
+            await redis.set(REQUIRE_CREATOR_NOTES_KEY, requireCreatorNotes ? 'true' : 'false');
+        }
+
         const [
             updatedVoiceoverProvider,
             updatedSceneRenderMethod,
@@ -182,6 +191,7 @@ export async function POST(req: NextRequest) {
             updatedCustomRaw,
             updatedChannelGenreRaw,
             updatedChannelGenrePromptRaw,
+            updatedRequireNotesRaw,
         ] = await Promise.all([
             redis.get(VOICEOVER_PROVIDER_KEY),
             redis.get(SCENE_RENDER_METHOD_KEY),
@@ -191,6 +201,7 @@ export async function POST(req: NextRequest) {
             redis.get(THUMBNAIL_CUSTOM_ARCHETYPES_KEY),
             redis.get(CHANNEL_GENRE_KEY),
             redis.get(CHANNEL_GENRE_PROMPT_KEY),
+            redis.get(REQUIRE_CREATOR_NOTES_KEY),
         ]);
 
         return NextResponse.json({
@@ -203,6 +214,7 @@ export async function POST(req: NextRequest) {
             thumbnailCustomArchetypes: updatedCustomRaw ? JSON.parse(updatedCustomRaw) : [],
             channelGenre: updatedChannelGenreRaw || DEFAULT_CHANNEL_GENRE,
             channelGenrePrompt: updatedChannelGenrePromptRaw || '',
+            requireCreatorNotes: updatedRequireNotesRaw === 'true',
         });
     } catch (error: any) {
         return NextResponse.json({
