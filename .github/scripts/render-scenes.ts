@@ -343,6 +343,7 @@ async function renderVideoScenes(videoId: string, scriptData: string) {
             scenes.map(s => loadSceneTimings(videoId, s.id).catch(() => null))
         );
         const measuredDurations = timingRecords.map(r => r?.durationSec ?? null);
+        const wordTimingsByScene = timingRecords.map(r => r?.wordTimings);
         const timedCount = measuredDurations.filter((d): d is number => typeof d === 'number' && d > 0).length;
         console.error(`⏱️ Loaded measured voiceover timings for ${timedCount}/${total} scenes`);
 
@@ -351,6 +352,7 @@ async function renderVideoScenes(videoId: string, scriptData: string) {
             isShort: false,
             videoId,
             measuredDurations,
+            wordTimingsByScene,
             onProgress: handleProgress,
         });
 

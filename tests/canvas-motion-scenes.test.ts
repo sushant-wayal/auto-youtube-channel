@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import vm from "node:vm";
 import { CANVAS_CORE_JS } from "../website/lib/scene-html/canvas-core";
 import { CANVAS_FONTS_CSS } from "../website/lib/scene-html/fonts";
-import { parseCritiqueNeedsFix, sanitizeGeneratedHtml } from "../website/lib/scene-html/scene-html-generation";
+import SceneHtmlGenerationService, { formatTimedTranscript, parseCritiqueNeedsFix, sanitizeGeneratedHtml } from "../website/lib/scene-html/scene-html-generation";
 
 // 1. Offline font CSS contains embedded Inter + JetBrains Mono (no external CDN URLs).
 assert.ok(CANVAS_FONTS_CSS.includes('font-family:"Inter"'), "Inter font missing");
@@ -78,5 +78,26 @@ assert.equal(parseCritiqueNeedsFix("MIN_SCORE: 5\nNEEDS_FIX: yes", 0), true);
 assert.equal(parseCritiqueNeedsFix("MIN_SCORE: 9\nNEEDS_FIX: no", 1), true, "runtime error must force fix");
 assert.equal(parseCritiqueNeedsFix("MIN_SCORE: 4", 0), true);
 assert.equal(parseCritiqueNeedsFix("unstructured ok text", 0), false);
+
+// 5. Phrase-grouped voiceover timings format cleanly and enter storyboard/HTML/direct prompts.
+assert.equal(formatTimedTranscript(undefined), "");
+assert.equal(formatTimedTranscript([{ word: "bad", start: 2, end: 1 }]), "");
+const timings = [
+  { word: "Cache", start: 0.0, end: 0.3 },
+  { word: "breaks.", start: 0.32, end: 0.7 },
+  { word: "Queries", start: 0.85, end: 1.2 },
+  { word: "spike", start: 1.8, end: 2.1 }, // >=0.35s pause splits phrase
+  { word: "fast", start: 2.15, end: 2.5 },
+];
+assert.equal(
+  formatTimedTranscript(timings),
+  "[0.00–0.70s] Cache breaks.\n[0.85–1.20s] Queries\n[1.80–2.50s] spike fast",
+);
+const svc = Object.create(SceneHtmlGenerationService.prototype) as any;
+const timedInput = { narration: "Cache breaks. Queries spike fast", duration: 3, wordTimings: timings };
+assert.ok(svc.buildStoryboardPrompt(timedInput).includes("MEASURED VOICEOVER TIMELINE"));
+assert.ok(svc.buildHtmlPrompt(timedInput, { visualPremise: "x", recurringSubject: "y", visualStyle: "z", palette: [], beats: [], soundEvents: [] }).includes("[0.00–0.70s] Cache breaks."));
+assert.ok(svc.buildDirectHtmlPrompt(timedInput).includes("[1.80–2.50s] spike fast"));
+assert.ok(!svc.buildStoryboardPrompt({ narration: "No timings", duration: 3 }).includes("MEASURED VOICEOVER TIMELINE"));
 
 console.log("OK: canvas-motion-scenes tests passed");

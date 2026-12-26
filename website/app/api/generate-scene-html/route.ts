@@ -42,12 +42,36 @@ export async function POST(request: NextRequest) {
       return NextResponse.json(fixed);
     }
 
+    const wordTimings = Array.isArray(body.wordTimings)
+      ? body.wordTimings
+          .filter(
+            (w: unknown): w is { word: string; start: number; end: number } =>
+              Boolean(w) &&
+              typeof w === "object" &&
+              typeof (w as any).word === "string" &&
+              (w as any).word.trim().length > 0 &&
+              typeof (w as any).start === "number" &&
+              typeof (w as any).end === "number" &&
+              Number.isFinite((w as any).start) &&
+              Number.isFinite((w as any).end) &&
+              (w as any).start >= 0 &&
+              (w as any).end >= (w as any).start,
+          )
+          .slice(0, 600)
+          .map((w: { word: string; start: number; end: number }) => ({
+            word: w.word.trim(),
+            start: w.start,
+            end: w.end,
+          }))
+      : undefined;
+
     const generatedScene = await service.generateScene({
       narration,
       isShort: body.isShort === true,
       sceneId,
       sceneTitle: typeof body.sceneTitle === "string" ? body.sceneTitle : undefined,
       duration: typeof body.duration === "number" ? body.duration : undefined,
+      wordTimings: wordTimings?.length ? wordTimings : undefined,
     });
 
     console.log(`[SceneHTML] Scene ${sceneId || "unknown"} completed via ${generatedScene.generationMode}.`);

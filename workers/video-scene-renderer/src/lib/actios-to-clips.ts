@@ -7,6 +7,7 @@ import { HtmlToVideoService } from "./scene-rendring/htmlToVideoService";
 import { acquireSceneHtmlTicket } from "./scene-html-ticket-queue";
 import { ActionIR, SceneIR } from "../types";
 import CloudinaryService from '../../../../shared/services/cloudinary-service';
+import type { WordTiming } from '../../../../shared/services/scene-timings-store';
 import type { SoundEvent } from '../../../../workers/video-assembler/src/lib/assests/sfx-mixer';
 
 export const SCENE_AUDIO_PAD_SECONDS = 0.05;
@@ -48,6 +49,7 @@ export class ClipsRenderService {
   private isShort: boolean;
   private websiteDomain: string;
   private measuredDurations?: Array<number | null | undefined>;
+  private wordTimingsByScene?: Array<WordTiming[] | undefined>;
   private onProgress?: (event: SceneRenderProgressEvent) => void | Promise<void>;
 
   constructor(
@@ -58,6 +60,7 @@ export class ClipsRenderService {
       isShort?: boolean;
       websiteDomain?: string;
       measuredDurations?: Array<number | null | undefined>;
+      wordTimingsByScene?: Array<WordTiming[] | undefined>;
       onProgress?: (event: SceneRenderProgressEvent) => void | Promise<void>;
     }
   ) {
@@ -67,6 +70,7 @@ export class ClipsRenderService {
     this.isShort = options?.isShort === true;
     this.websiteDomain = options?.websiteDomain || "http://localhost:3000";
     this.measuredDurations = options?.measuredDurations;
+    this.wordTimingsByScene = options?.wordTimingsByScene;
     this.onProgress = options?.onProgress;
     this.cloudinaryService = CloudinaryService.getInstance();
     this.htmlRenderer = new SceneHtmlRenderer();
@@ -355,6 +359,7 @@ export class ClipsRenderService {
           sceneTitle: scene.sceneTitle,
           narration: scene.narration || "",
           duration,
+          wordTimings: this.wordTimingsByScene?.[sceneIndex],
           isShort: this.isShort,
           allowEmptyNarration: true,
         }),

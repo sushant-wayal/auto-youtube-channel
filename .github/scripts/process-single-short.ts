@@ -293,6 +293,7 @@ async function processSingleShort(videoId: string, shortIndex: number, scriptDat
             sceneIds.map(id => loadSceneTimings(shortId, id).catch(() => null))
         );
         const measuredDurations = timingRecords.map(r => r?.durationSec ?? null);
+        const wordTimingsByScene = timingRecords.map(r => r?.wordTimings);
 
         let clips: string[];
         let timings: number[];
@@ -316,6 +317,7 @@ async function processSingleShort(videoId: string, shortIndex: number, scriptDat
                 isShort: true,
                 videoId: shortId,
                 measuredDurations,
+                wordTimingsByScene,
                 onProgress: async (ev) => {
                     if (ev.type === 'scene_cached' || ev.type === 'scene_done') {
                         scenesDone++;

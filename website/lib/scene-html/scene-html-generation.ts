@@ -2,12 +2,54 @@ import { GeminiService } from "@/lib/ai";
 import { CANVAS_CORE_API_DOC, CANVAS_CORE_JS } from "./canvas-core";
 import { CANVAS_FONTS_CSS } from "./fonts";
 
+export interface WordTimingSpan {
+  word: string;
+  start: number;
+  end: number;
+}
+
 export interface SceneHtmlGenerationInput {
   narration: string;
   isShort?: boolean;
   sceneId?: string;
   sceneTitle?: string;
   duration?: number;
+  wordTimings?: WordTimingSpan[];
+}
+
+/** Group word timings into compact phrase lines so Gemini syncs beats & SFX without bloating prompts. */
+export function formatTimedTranscript(wordTimings?: WordTimingSpan[]): string {
+  if (!Array.isArray(wordTimings) || wordTimings.length === 0) return "";
+  const valid = wordTimings.filter(
+    (w) =>
+      w &&
+      typeof w.word === "string" &&
+      w.word.trim().length > 0 &&
+      Number.isFinite(w.start) &&
+      Number.isFinite(w.end) &&
+      w.start >= 0 &&
+      w.end >= w.start,
+  );
+  if (valid.length === 0) return "";
+
+  const lines: string[] = [];
+  let phrase: WordTimingSpan[] = [];
+  const flush = () => {
+    if (phrase.length === 0) return;
+    const text = phrase.map((w) => w.word.trim()).join(" ");
+    lines.push(`[${phrase[0].start.toFixed(2)}–${phrase[phrase.length - 1].end.toFixed(2)}s] ${text}`);
+    phrase = [];
+  };
+
+  for (let i = 0; i < valid.length; i++) {
+    const cur = valid[i];
+    phrase.push(cur);
+    const next = valid[i + 1];
+    const endsClause = /[.!?;:]["')\]]*$/.test(cur.word.trim());
+    const longPause = next ? next.start - cur.end >= 0.35 : false;
+    if (!next || endsClause || longPause || phrase.length >= 14) flush();
+  }
+  return lines.join("\n");
 }
 
 /** Sound types must match the filenames in workers/video-assembler/src/lib/assests/sfx/ */
@@ -648,6 +690,7 @@ TASK: Fix EVERY runtime error, edge clip (keep ALL text strictly inside x: 90..$
 
   private buildStoryboardPrompt(input: SceneHtmlGenerationInput): string {
     const duration = Math.min(Math.max(input.duration ?? 30, 1), 120);
+    const timedBlock = formatTimedTranscript(input.wordTimings);
     return `${STORYBOARD_SYSTEM_PROMPT}
 
 SCENE CONTEXT:
@@ -656,7 +699,7 @@ SCENE CONTEXT:
 - Format: ${input.isShort ? 'vertical 9:16 YouTube Short' : 'landscape 16:9 YouTube explainer'}
 - Treat the supplied narration as source material, not as text to copy onto the screen.
 
-${SFX_GUIDE}
+${SFX_GUIDE}${timedBlock ? `\n\nMEASURED VOICEOVER TIMELINE (align beat start/end and soundEvents.t to these exact spoken seconds):\n${timedBlock}` : ""}
 
 NARRATION (the beat anchors must quote this text accurately):
 ${input.narration || '(silent visual hook; create a visual question without inventing narration)'}`;
@@ -667,6 +710,7 @@ ${input.narration || '(silent visual hook; create a visual question without inve
     const height = input.isShort ? 1920 : 1080;
     const format = input.isShort ? "vertical YouTube Shorts" : "landscape long-form YouTube";
     const maxDuration = Math.min(Math.max(input.duration ?? 30, 1), 120);
+    const timedBlock = formatTimedTranscript(input.wordTimings);
 
     return `${HTML_SYSTEM_PROMPT}
 
@@ -708,7 +752,7 @@ TIMING:
 - Define window.renderFrame(seconds) even if you also use CSS keyframes.
 
 NARRATION SEGMENT:
-${input.narration || "(silent scene; create a visual-only motion hook)"}
+${input.narration || "(silent scene; create a visual-only motion hook)"}${timedBlock ? `\n\nMEASURED VOICEOVER TIMELINE (sync visual reveals and transitions directly to these spoken seconds):\n${timedBlock}` : ""}
 
 SOUND EVENTS:
 - Use the storyboard's soundEvents exactly in window.SOUND_EVENTS. Do not add, remove, or retime events.
@@ -721,6 +765,7 @@ SOUND EVENTS:
     const height = input.isShort ? 1920 : 1080;
     const format = input.isShort ? "vertical YouTube Shorts" : "landscape long-form YouTube";
     const duration = Math.min(Math.max(input.duration ?? 30, 1), 120);
+    const timedBlock = formatTimedTranscript(input.wordTimings);
 
     return `${DIRECT_HTML_SYSTEM_PROMPT}
 
@@ -737,7 +782,7 @@ SCREEN DIMENSIONS:
 ${SFX_GUIDE}
 
 NARRATION SEGMENT:
-${input.narration || "(silent visual hook; create a visual question without inventing narration)"}
+${input.narration || "(silent visual hook; create a visual question without inventing narration)"}${timedBlock ? `\n\nMEASURED VOICEOVER TIMELINE (align visual beats and soundEvents.t to these exact spoken seconds):\n${timedBlock}` : ""}
 
 The complete visual timeline should cover 0–${duration.toFixed(2)} seconds. Define window.renderFrame(seconds) for deterministic seeking. Output one complete HTML document only.`;
   }
