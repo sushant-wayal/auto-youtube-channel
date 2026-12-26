@@ -624,6 +624,7 @@ jobs:
     
     steps:
       - name: Output summary
+        id: summary
         run: |
           # Decode hex-encoded URLs
           VIDEO_URL=$(echo "${{ needs.assemble-video.outputs.video_url }}" | xxd -r -p)
@@ -652,6 +653,53 @@ jobs:
           echo "- Shorts Matrix Setup: ${{ needs['shorts-matrix-setup'].result }}" >> $GITHUB_STEP_SUMMARY
           echo "- Shorts Processing (parallel): ${{ needs['process-short'].result }}" >> $GITHUB_STEP_SUMMARY
           echo "- Shorts Linked to Long-form: ${{ needs['link-shorts-to-longform'].result }}" >> $GITHUB_STEP_SUMMARY
+
+          # Skip cleanup on failed/cancelled runs so GitHub releases the rerun lock immediately
+          SHOULD_CLEANUP="true"
+          for r in \
+            "${{ needs['pipeline-settings'].result }}" \
+            "${{ needs['populate-ideas'].result }}" \
+            "${{ needs['generate-script'].result }}" \
+            "${{ needs['render-scenes'].result }}" \
+            "${{ needs['generate-voiceover'].result }}" \
+            "${{ needs['assemble-video'].result }}" \
+            "${{ needs['generate-thumbnail'].result }}" \
+            "${{ needs['upload-youtube'].result }}" \
+            "${{ needs['shorts-matrix-setup'].result }}" \
+            "${{ needs['process-short'].result }}" \
+            "${{ needs['link-shorts-to-longform'].result }}"; do
+            if [[ "$r" == "failure" || "$r" == "cancelled" ]]; then
+              SHOULD_CLEANUP="false"
+              break
+            fi
+          done
+          echo "should_cleanup=$SHOULD_CLEANUP" >> $GITHUB_OUTPUT
+
+      - name: Checkout code
+        if: steps.summary.outputs.should_cleanup == 'true'
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        if: steps.summary.outputs.should_cleanup == 'true'
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: 'npm'
+
+      - name: Install dependencies
+        if: steps.summary.outputs.should_cleanup == 'true'
+        run: npm install
+
+      - name: Cleanup old Cloudinary assets
+        if: steps.summary.outputs.should_cleanup == 'true'
+        env:
+          CLOUDINARY_CLOUD_NAME: ${{ secrets.CLOUDINARY_CLOUD_NAME }}
+          CLOUDINARY_API_KEY: ${{ secrets.CLOUDINARY_API_KEY }}
+          CLOUDINARY_API_SECRET: ${{ secrets.CLOUDINARY_API_SECRET }}
+          REDIS_URL: ${{ secrets.REDIS_URL }}
+        run: |
+          npx tsx scripts/cleanup-cloudinary.ts --execute --keep-hours=48 --active-id="${{ needs.generate-script.outputs.video_id }}"
+
       - name: Send pipeline status to app
         if: always()
         env:
@@ -807,29 +855,4 @@ jobs:
           if [[ "$HTTP_STATUS" != "200" ]]; then
             echo "⚠️  Webhook call failed (non-fatal)"
           fi
-
-      - name: Checkout code
-        if: always()
-        uses: actions/checkout@v4
-
-      - name: Setup Node.js
-        if: always()
-        uses: actions/setup-node@v4
-        with:
-          node-version: 20
-          cache: 'npm'
-
-      - name: Install dependencies
-        if: always()
-        run: npm install
-
-      - name: Cleanup old Cloudinary assets
-        if: always()
-        env:
-          CLOUDINARY_CLOUD_NAME: ${{ secrets.CLOUDINARY_CLOUD_NAME }}
-          CLOUDINARY_API_KEY: ${{ secrets.CLOUDINARY_API_KEY }}
-          CLOUDINARY_API_SECRET: ${{ secrets.CLOUDINARY_API_SECRET }}
-          REDIS_URL: ${{ secrets.REDIS_URL }}
-        run: |
-          npx tsx scripts/cleanup-cloudinary.ts --execute --keep-hours=48 --active-id="${{ needs.generate-script.outputs.video_id }}"
 

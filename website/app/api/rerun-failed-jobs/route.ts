@@ -46,17 +46,19 @@ export async function POST(req: NextRequest) {
             }
         }
 
+        const githubHeaders = {
+            Authorization: `Bearer ${githubToken}`,
+            Accept: 'application/vnd.github+json',
+            'X-GitHub-Api-Version': '2022-11-28',
+        };
+
         // 2. If still no runId, fetch the latest workflow run from GitHub API
         if (!targetRunId) {
             console.log('[rerun-failed-jobs] Fetching latest workflow run from GitHub Actions...');
             const runsResponse = await fetch(
                 `https://api.github.com/repos/${owner}/${repo}/actions/workflows/main.yml/runs?per_page=1`,
                 {
-                    headers: {
-                        Authorization: `Bearer ${githubToken}`,
-                        Accept: 'application/vnd.github+json',
-                        'X-GitHub-Api-Version': '2022-11-28',
-                    },
+                    headers: githubHeaders,
                     cache: 'no-store',
                 }
             );
@@ -83,19 +85,62 @@ export async function POST(req: NextRequest) {
 
         console.log(`[rerun-failed-jobs] Triggering rerun for run #${targetRunId}...`);
 
-        // 3. Call GitHub API to rerun failed jobs
-        const rerunResponse = await fetch(
-            `https://api.github.com/repos/${owner}/${repo}/actions/runs/${targetRunId}/rerun-failed-jobs`,
-            {
+        const rerunUrl = `https://api.github.com/repos/${owner}/${repo}/actions/runs/${targetRunId}/rerun-failed-jobs`;
+        const runStatusUrl = `https://api.github.com/repos/${owner}/${repo}/actions/runs/${targetRunId}`;
+        const postRerun = () =>
+            fetch(rerunUrl, {
                 method: 'POST',
-                headers: {
-                    Authorization: `Bearer ${githubToken}`,
-                    Accept: 'application/vnd.github+json',
-                    'X-GitHub-Api-Version': '2022-11-28',
-                },
+                headers: githubHeaders,
                 body: JSON.stringify({ enable_debug_logging: false }),
+            });
+
+        // 3. Call GitHub API to rerun failed jobs; if GitHub returns 403 because the run
+        // is still wrapping up (e.g. pipeline-summary), wait briefly and retry once completed.
+        let rerunResponse = await postRerun();
+        if (rerunResponse.status === 403) {
+            const initialErr = await rerunResponse.json().catch(() => ({ message: rerunResponse.statusText }));
+            const pollDeadline = Date.now() + 10_000;
+            let lastRunStatus: string | null = null;
+            let sawInProgress = false;
+            let readyToRetry = false;
+
+            while (Date.now() <= pollDeadline) {
+                const statusRes = await fetch(runStatusUrl, { headers: githubHeaders, cache: 'no-store' });
+                if (!statusRes.ok) break;
+                const runData = await statusRes.json().catch(() => null);
+                lastRunStatus = typeof runData?.status === 'string' ? runData.status : null;
+                if (!lastRunStatus || lastRunStatus === 'completed') {
+                    readyToRetry = lastRunStatus === 'completed' && sawInProgress;
+                    break;
+                }
+                sawInProgress = true;
+                const remainingMs = pollDeadline - Date.now();
+                if (remainingMs <= 0) break;
+                await new Promise(resolve => setTimeout(resolve, Math.min(2_000, remainingMs)));
             }
-        );
+
+            if (readyToRetry) {
+                rerunResponse = await postRerun();
+            } else if (lastRunStatus && lastRunStatus !== 'completed') {
+                return NextResponse.json(
+                    {
+                        ok: false,
+                        retryable: true,
+                        error: `Workflow run #${targetRunId} is still finishing on GitHub Actions (${lastRunStatus}). Please wait a few seconds and try again.`,
+                    },
+                    { status: 409 }
+                );
+            } else {
+                console.error('[rerun-failed-jobs] GitHub API rerun failed:', initialErr);
+                return NextResponse.json(
+                    {
+                        ok: false,
+                        error: initialErr.message || `GitHub returned HTTP ${rerunResponse.status}`,
+                    },
+                    { status: rerunResponse.status }
+                );
+            }
+        }
 
         if (!rerunResponse.ok) {
             const errData = await rerunResponse.json().catch(() => ({ message: rerunResponse.statusText }));
