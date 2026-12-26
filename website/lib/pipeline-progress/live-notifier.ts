@@ -13,7 +13,7 @@ const EXPO_PUSH_API = 'https://exp.host/--/api/v2/push/send';
 const PUSH_TOKEN_KEY = 'push:token';
 
 export const LIVE_NOTIF_TTL_SECONDS = 86_400; // 24h auto-expiry; avoids extra DEL commands
-export const LIVE_NOTIF_MIN_PCT_DELTA = 2;
+export const LIVE_NOTIF_MIN_PCT_DELTA = 1;
 export const LIVE_NOTIF_MIN_INTERVAL_MS = 30_000;
 
 export type LiveNotificationStatus = 'running' | 'success' | 'failure' | 'partial_failure' | 'cancelled';

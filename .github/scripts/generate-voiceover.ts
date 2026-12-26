@@ -94,6 +94,12 @@ async function generateNarration(videoId: string, scriptData: string) {
     const sceneStartTimes = new Map<number, number>();
     const stopHeartbeat = tracker?.startStageHeartbeat('generateVoiceover', () => currentActivity);
 
+    const getProgressedUnits = () =>
+        Math.max(
+            completedCount,
+            units.filter(u => u.status === 'success' || u.phase === 'inferred' || u.phase === 'upload').length
+        );
+
     const handleProgress = async (ev: VoiceoverProgressEvent) => {
         if (!tracker) return;
         activeProvider = ev.provider;
@@ -198,7 +204,7 @@ async function generateNarration(videoId: string, scriptData: string) {
                 activeUnitSpanPct: perSceneShare * 0.75,
                 phaseStartedAt: new Date().toISOString(),
                 expectedPhaseDurationMs: expectedPerSceneMs,
-                completedUnits: completedCount,
+                completedUnits: getProgressedUnits(),
                 totalUnits: total,
                 currentPhase: 'synthesize',
                 currentActivity,
@@ -224,7 +230,7 @@ async function generateNarration(videoId: string, scriptData: string) {
                 activeUnitSpanPct: perSceneShare * 0.5,
                 phaseStartedAt: new Date().toISOString(),
                 expectedPhaseDurationMs: 12_000,
-                completedUnits: completedCount,
+                completedUnits: getProgressedUnits(),
                 totalUnits: total,
                 currentPhase: 'retrying',
                 currentActivity,
@@ -259,7 +265,7 @@ async function generateNarration(videoId: string, scriptData: string) {
                 activeUnitSpanPct: Math.max(0, Math.min(perSceneShare * 0.4, 95 - inferredPct)),
                 phaseStartedAt: new Date().toISOString(),
                 expectedPhaseDurationMs: expectedPerSceneMs,
-                completedUnits: completedCount,
+                completedUnits: inferredCount,
                 totalUnits: total,
                 currentPhase: 'f5_inference',
                 currentActivity,
@@ -287,7 +293,7 @@ async function generateNarration(videoId: string, scriptData: string) {
                 activeUnitSpanPct: Math.max(0, Math.min(perSceneShare * 0.2, 99 - uploadBasePct)),
                 phaseStartedAt: new Date().toISOString(),
                 expectedPhaseDurationMs: 8_000,
-                completedUnits: completedCount,
+                completedUnits: getProgressedUnits(),
                 totalUnits: total,
                 currentPhase: 'upload',
                 currentActivity,

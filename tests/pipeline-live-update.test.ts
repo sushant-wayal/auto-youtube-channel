@@ -100,10 +100,17 @@ async function run() {
         stageId: payload.stageId, stageLabel: payload.stageLabel, videoTitle: payload.videoTitle, sentAt: now,
     };
     assert.strictEqual(shouldSendLiveUpdate(prev, payload, now + 5000).reason, 'unchanged');
-    assert.strictEqual(
-        shouldSendLiveUpdate(prev, { ...payload, pct: payload.pct + LIVE_NOTIF_MIN_PCT_DELTA - 1 }, now + 60_000).reason,
-        'below_pct_threshold'
-    );
+    if (LIVE_NOTIF_MIN_PCT_DELTA > 1) {
+        assert.strictEqual(
+            shouldSendLiveUpdate(prev, { ...payload, pct: payload.pct + LIVE_NOTIF_MIN_PCT_DELTA - 1 }, now + 60_000).reason,
+            'below_pct_threshold'
+        );
+    } else {
+        assert.strictEqual(
+            shouldSendLiveUpdate(prev, { ...payload, pct: payload.pct }, now + 60_000).reason,
+            'unchanged'
+        );
+    }
     assert.strictEqual(
         shouldSendLiveUpdate(prev, { ...payload, pct: payload.pct + LIVE_NOTIF_MIN_PCT_DELTA }, now + 1000).reason,
         'cooldown'
