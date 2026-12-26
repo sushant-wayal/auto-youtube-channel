@@ -139,6 +139,58 @@ jobs:
             echo "SCRIPT_DATA_EOF"
           } >> "$GITHUB_OUTPUT"
 
+      - name: Upload optional benchmark proposal
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: benchmark-proposal-${{ github.run_id }}
+          path: benchmark-proposal.json
+          if-no-files-found: ignore
+          retention-days: 3
+
+  # Isolated sandbox job for untrusted script-proposed micro-benchmarks.
+  # Zero GitHub permissions, zero secrets, persist-credentials: false, --network none Docker.
+  run-benchmark:
+    name: Run Proof Benchmark (Isolated)
+    needs: [generate-script]
+    permissions: {}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Checkout code (no credentials)
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Download benchmark proposal
+        uses: actions/download-artifact@v4
+        continue-on-error: true
+        with:
+          name: benchmark-proposal-${{ github.run_id }}
+          path: .
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+
+      - name: Build local proof sandbox image and run benchmark
+        run: |
+          if [ -f benchmark-proposal.json ]; then
+            docker build -t proof-sandbox:local docker/proof-sandbox
+            npx --yes tsx .github/scripts/run-proof-benchmark.ts benchmark-proposal.json benchmark-result.json
+          else
+            echo "null" > benchmark-result.json
+          fi
+
+      - name: Upload verified benchmark result
+        uses: actions/upload-artifact@v4
+        with:
+          name: benchmark-result-${{ github.run_id }}
+          path: benchmark-result.json
+          if-no-files-found: ignore
+          retention-days: 7
+
   # Step 2: Generate voice-overs FIRST so measured audio lengths & word timings drive rendering
   generate-voiceover:
     name: Generate Voice-overs
