@@ -10,6 +10,57 @@ export interface F5TTSConfig {
     referenceAudioPath?: string;
     referenceText?: string;
     pythonBin?: string;
+    model?: string;
+    ckptFile?: string;
+    vocabFile?: string;
+}
+
+export interface F5InitKwargs {
+    model?: string;
+    ckpt_file?: string;
+    vocab_file?: string;
+}
+
+function resolveOptionalPath(raw?: string): string | undefined {
+    const trimmed = raw?.trim();
+    if (!trimmed) return undefined;
+    return path.isAbsolute(trimmed) ? trimmed : path.resolve(process.cwd(), trimmed);
+}
+
+/** Build constructor kwargs for F5TTS(**kwargs), omitting unset options. */
+export function buildF5InitKwargs(cfg: Pick<F5TTSConfig, 'model' | 'ckptFile' | 'vocabFile'>): F5InitKwargs {
+    const kwargs: F5InitKwargs = {};
+    const model = cfg.model?.trim();
+    const ckpt = resolveOptionalPath(cfg.ckptFile);
+    const vocab = resolveOptionalPath(cfg.vocabFile);
+    if (model) kwargs.model = model;
+    if (ckpt) kwargs.ckpt_file = ckpt;
+    if (vocab) kwargs.vocab_file = vocab;
+    return kwargs;
+}
+
+/** Report resolved checkpoint and licence warning so monetisation conflicts are explicit. */
+export function describeF5CheckpointLicense(cfg: Pick<F5TTSConfig, 'model' | 'ckptFile' | 'vocabFile'>): {
+    checkpoint: string;
+    licenseNote: string;
+    isDefaultNonCommercial: boolean;
+} {
+    const kwargs = buildF5InitKwargs(cfg);
+    if (!kwargs.ckpt_file) {
+        return {
+            checkpoint: kwargs.model ? `${kwargs.model} (default HF checkpoint)` : 'F5TTS_v1_Base (default SWivid HF checkpoint)',
+            licenseNote: 'WARNING: official SWivid F5-TTS checkpoints are CC-BY-NC-4.0 (non-commercial) — conflicts with a monetised channel. Set F5_MODEL/F5_CKPT_FILE/F5_VOCAB_FILE to a permissively licensed checkpoint.',
+            isDefaultNonCommercial: true,
+        };
+    }
+    const lower = kwargs.ckpt_file.toLowerCase();
+    return {
+        checkpoint: kwargs.ckpt_file,
+        licenseNote: lower.includes('openf5')
+            ? 'Custom OpenF5 checkpoint configured (verify model card licence, e.g. Apache-2.0 for mrfakename/OpenF5-TTS-Base).'
+            : 'Custom F5 checkpoint configured (verify checkpoint licence permits commercial/monetised use).',
+        isDefaultNonCommercial: false,
+    };
 }
 
 class F5TTSService {
@@ -17,6 +68,7 @@ class F5TTSService {
     private referenceAudioPath: string;
     private referenceText: string;
     private pythonBin: string;
+    private modelConfig: Pick<F5TTSConfig, 'model' | 'ckptFile' | 'vocabFile'>;
 
     constructor(config?: F5TTSConfig) {
         this.cloudinaryService = CloudinaryService.getInstance();
@@ -32,6 +84,13 @@ class F5TTSService {
             process.env.F5_PYTHON_BIN ||
             process.env.PYTHON_BIN ||
             'python3';
+        this.modelConfig = {
+            model: config?.model ?? process.env.F5_MODEL,
+            ckptFile: config?.ckptFile ?? process.env.F5_CKPT_FILE,
+            vocabFile: config?.vocabFile ?? process.env.F5_VOCAB_FILE,
+        };
+        const info = describeF5CheckpointLicense(this.modelConfig);
+        console.error(`[F5] Checkpoint: ${info.checkpoint} | ${info.licenseNote}`);
     }
 
     private resolveReferenceAudioPath(envPath?: string): string {
@@ -59,13 +118,16 @@ class F5TTSService {
             `f5_tts_${Date.now()}_${Math.random().toString(36).slice(2)}.py`
         );
 
+        const initKwargs = buildF5InitKwargs(this.modelConfig);
         const pythonCode = `import soundfile as sf\n` +
             `from f5_tts.api import F5TTS\n\n` +
             `REFERENCE_AUDIO = ${JSON.stringify(this.referenceAudioPath)}\n` +
             `REFERENCE_TEXT = ${JSON.stringify(this.referenceText)}\n` +
             `GENERATE_TEXT = ${JSON.stringify(text)}\n` +
-            `OUTPUT_FILE = ${JSON.stringify(outputPath)}\n\n` +
-            `tts = F5TTS()\n` +
+            `OUTPUT_FILE = ${JSON.stringify(outputPath)}\n` +
+            `INIT_KWARGS = ${JSON.stringify(initKwargs)}\n\n` +
+            `tts = F5TTS(**INIT_KWARGS)\n` +
+            `print(f"[F5] Resolved ckpt_file={getattr(tts, 'ckpt_file', 'default')} model={INIT_KWARGS.get('model', 'default')}", flush=True)\n` +
             `wav, sr, _ = tts.infer(\n` +
             `    ref_file=REFERENCE_AUDIO,\n` +
             `    ref_text=REFERENCE_TEXT,\n` +
@@ -107,6 +169,7 @@ class F5TTSService {
             `f5_tts_tasks_${Date.now()}_${Math.random().toString(36).slice(2)}.json`
         );
 
+        const initKwargs = buildF5InitKwargs(this.modelConfig);
         const pythonCode =
             `import json\n` +
             `import time\n` +
@@ -116,7 +179,8 @@ class F5TTSService {
 
             `REFERENCE_AUDIO = ${JSON.stringify(this.referenceAudioPath)}\n` +
             `REFERENCE_TEXT = ${JSON.stringify(this.referenceText)}\n` +
-            `TASKS_PATH = ${JSON.stringify(tasksPath)}\n\n` +
+            `TASKS_PATH = ${JSON.stringify(tasksPath)}\n` +
+            `INIT_KWARGS = ${JSON.stringify(initKwargs)}\n\n` +
 
             `print("[F5] Script started", flush=True)\n` +
 
@@ -135,7 +199,8 @@ class F5TTSService {
             `print("[F5] Starting model load...", flush=True)\n` +
             `model_load_start = time.time()\n` +
 
-            `tts = F5TTS()\n\n` +
+            `tts = F5TTS(**INIT_KWARGS)\n` +
+            `print(f"[F5] Resolved ckpt_file={getattr(tts, 'ckpt_file', 'default')} model={INIT_KWARGS.get('model', 'default')}", flush=True)\n\n` +
 
             `print(\n` +
             `    f"[F5] Model loaded in {time.time() - model_load_start:.2f}s",\n` +
