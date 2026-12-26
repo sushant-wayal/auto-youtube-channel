@@ -5,6 +5,7 @@
 
 import { classifyPipelineError } from '../../shared/progress/error-classifier';
 import { validateConfig } from '../../shared/config';
+import { estimateRunQuota } from '../../shared/config/llm-models';
 import Redis from 'ioredis';
 import {
     closeProgressTracker,
@@ -170,7 +171,10 @@ async function generateScript(customIdea?: string): Promise<{ videoId: string; s
             hook: s.hook,
             hookStyle: s.hookStyle || 'unknown',
         }));
+        const est = estimateRunQuota({ longFormScenes: expectedScenes, shortCount: expectedShorts });
         console.error(`✅ Generated ${sceneRenderMethod}-render script: "${data.script.title}" (${expectedScenes} scenes, ${expectedShorts} shorts)`);
+        console.error(`🧮 Pre-flight quota estimate: 3.8-flash=${est.flash38Calls}/15, 3.6-flash=${est.flash36Calls}/20, flash-lite=${est.flashLiteCalls}/500`);
+        if (!est.withinBudget) console.warn(`⚠️ ${est.warning}`);
 
         if (process.env.REDIS_URL && hookStyles.length > 0) {
             try {

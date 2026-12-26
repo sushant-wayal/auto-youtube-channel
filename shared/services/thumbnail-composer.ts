@@ -20,6 +20,14 @@
 import puppeteer from 'puppeteer';
 import { GoogleGenAI } from '@google/genai';
 import { recordLlmUsage } from './llm-usage-tracker';
+import { getModelsForTask } from '../config/llm-models';
+import {
+    DailyQuotaExceededError,
+    checkAndReserveDailyQuota,
+    isDailyQuotaError,
+    markDailyQuotaExhausted,
+    waitForGeminiProjectSlot,
+} from './gemini-rate-limiter';
 import fs from 'fs';
 import path from 'path';
 import config from '../config';
@@ -136,7 +144,45 @@ export class ThumbnailComposer {
      * Generate a studio-grade YouTube thumbnail and publish to Cloudinary
      */
     async compose(options: ThumbnailComposeOptions): Promise<ThumbnailComposeResult> {
-        const { videoId, title, description, narration, tags, scenes, generateVariations, onProgress } = options;
+        const { videoId, title, description, narration, tags, scenes, onProgress } = options;
+        let generateVariations = options.generateVariations;
+        let preferredPrimaryArchetype: DesignMetadata['archetype'] | undefined;
+        let activeArchetypes: Array<DesignMetadata['archetype']> = [
+            'split_comparison', 'code_terminal_bug', 'metric_showdown', 'cinematic_focal_hero'
+        ];
+
+        // Honor Redis thumbnail settings configured via dashboard/API.
+        if (process.env.REDIS_URL) {
+            try {
+                const redis = new Redis(process.env.REDIS_URL);
+                const [primaryRaw, varsEnabledRaw, activeRaw] = await Promise.all([
+                    redis.get('settings:thumbnail_primary_archetype'),
+                    redis.get('settings:thumbnail_variations_enabled'),
+                    redis.get('settings:thumbnail_active_archetypes'),
+                ]);
+                await redis.quit();
+                const allowed = new Set<DesignMetadata['archetype']>([
+                    'code_terminal_bug', 'split_comparison', 'metric_showdown', 'cinematic_focal_hero'
+                ]);
+                if (primaryRaw && allowed.has(primaryRaw as DesignMetadata['archetype'])) {
+                    preferredPrimaryArchetype = primaryRaw as DesignMetadata['archetype'];
+                }
+                if (generateVariations === undefined && varsEnabledRaw !== null) {
+                    generateVariations = varsEnabledRaw === 'true';
+                }
+                if (activeRaw) {
+                    const parsedActive = JSON.parse(activeRaw);
+                    if (Array.isArray(parsedActive)) {
+                        const filtered = parsedActive.filter((a: string): a is DesignMetadata['archetype'] =>
+                            allowed.has(a as DesignMetadata['archetype'])
+                        );
+                        if (filtered.length > 0) activeArchetypes = filtered;
+                    }
+                }
+            } catch (settingsErr) {
+                console.warn('⚠️ Could not read settings:thumbnail_* from Redis (using defaults):', settingsErr);
+            }
+        }
         console.error(`\n🎨 === YOUTUBE STUDIO "ASK STUDIO" THUMBNAIL COMPOSER ===`);
         console.error(`📹 Video ID: ${videoId}`);
         console.error(`📝 Title: ${title}`);
@@ -151,6 +197,9 @@ export class ThumbnailComposer {
         // 2. Synthesize Studio Design Metadata with Gemini
         await onProgress?.({ phase: 'gemini_design', verifiedPct: 10, spanPct: 20, activity: 'Synthesizing thumbnail layout with Gemini...' });
         const design = await this.analyzeWithGemini(title, description, narration, tags, scenes, channelContext);
+        if (preferredPrimaryArchetype && activeArchetypes.includes(preferredPrimaryArchetype)) {
+            design.archetype = preferredPrimaryArchetype;
+        }
         console.error(`🎯 Archetype: [${design.archetype.toUpperCase()}] | Hook: "${design.hook}"`);
         console.error(`🏷️  Badge: "${design.badge}" | Accent: "${design.accentText}"`);
         console.error(`🎨 Theme Color: ${design.themeColor}`);
@@ -194,9 +243,7 @@ export class ThumbnailComposer {
 
         // 6. Optional: Generate YouTube Studio "Test & Compare" variations
         if (generateVariations) {
-            const alternativeArchetypes: Array<'split_comparison' | 'code_terminal_bug' | 'metric_showdown' | 'cinematic_focal_hero'> = [
-                'split_comparison', 'code_terminal_bug', 'metric_showdown', 'cinematic_focal_hero'
-            ].filter(a => a !== design.archetype) as any;
+            const alternativeArchetypes = activeArchetypes.filter(a => a !== design.archetype);
 
             const varCount = Math.min(2, alternativeArchetypes.length);
             for (let i = 0; i < varCount; i++) {
@@ -415,14 +462,8 @@ Return STRICT JSON only matching this schema:
   "benchmark": { ... }
 }`;
 
-        const CANDIDATE_MODELS = [
-            process.env.GEMINI_MODEL,
-            'gemini-3.8-flash',
-            'gemini-3-flash-preview',
-            'gemini-3.5-flash-lite',
-            'gemini-3.1-flash-lite',
-            'gemini-2.5-flash',
-        ].filter((m): m is string => Boolean(m));
+        const CANDIDATE_MODELS = getModelsForTask('thumbnail_design');
+        const projectId = process.env.GEMINI_PROJECT_ID || 'shared-default';
 
         for (const apiKey of uniqueKeys) {
             try {
@@ -431,6 +472,8 @@ Return STRICT JSON only matching this schema:
 
                 for (const model of CANDIDATE_MODELS) {
                     try {
+                        await checkAndReserveDailyQuota(projectId, model);
+                        await waitForGeminiProjectSlot(projectId);
                         response = await ai.models.generateContent({
                             model,
                             contents: prompt,
@@ -448,6 +491,10 @@ Return STRICT JSON only matching this schema:
                             break;
                         }
                     } catch (err: any) {
+                        if (err instanceof DailyQuotaExceededError || isDailyQuotaError(err)) {
+                            await markDailyQuotaExhausted(projectId, model).catch(() => {});
+                            continue;
+                        }
                         console.warn(`⚠️ Thumbnail analysis failed on model ${model}:`, err?.message || err);
                     }
                 }

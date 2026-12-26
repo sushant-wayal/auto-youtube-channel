@@ -51,12 +51,12 @@ function getPublishTimeFromISTTime(timeIST: string, dayOffset: number = 0): stri
     const istOffset = 5.5 * 60 * 60 * 1000;
     const istNow = new Date(now.getTime() + istOffset);
 
-    // Set to target time IST
+    // Set to target time IST (use UTC setters so shifted-epoch math is host-TZ independent)
     const targetIST = new Date(istNow);
-    targetIST.setHours(hours, minutes, 0, 0);
+    targetIST.setUTCHours(hours, minutes, 0, 0);
 
     // Add day offset
-    targetIST.setDate(targetIST.getDate() + dayOffset);
+    targetIST.setUTCDate(targetIST.getUTCDate() + dayOffset);
 
     // Convert back to UTC for YouTube API
     const utcPublishTime = new Date(targetIST.getTime() - istOffset);

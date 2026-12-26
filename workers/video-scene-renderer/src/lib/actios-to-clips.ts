@@ -11,6 +11,7 @@ import CloudinaryService from '../../../../shared/services/cloudinary-service';
 import type { SoundEvent } from '../../../../workers/video-assembler/src/lib/assests/sfx-mixer';
 import type { WordTiming } from '../../../../shared/services/scene-timings-store';
 import { loadVideoStoryboard, saveVideoStoryboard, type StoredVideoStoryboard } from '../../../../shared/services/storyboard-store';
+import { estimateRunQuota } from '../../../../shared/config/llm-models';
 
 export const SCENE_AUDIO_PAD_SECONDS = 0.05;
 
@@ -100,6 +101,11 @@ export class ClipsRenderService {
 
       let videoStoryboard: StoredVideoStoryboard | null = null;
       if (this.renderMethod === "ai") {
+        if (!this.isShort) {
+          const est = estimateRunQuota({ longFormScenes: this.scenes.length });
+          console.error(`🧮 Pre-flight quota estimate: 3.8-flash=${est.flash38Calls}/15, 3.6-flash=${est.flash36Calls}/20, flash-lite=${est.flashLiteCalls}/500`);
+          if (!est.withinBudget) console.warn(`⚠️ ${est.warning}`);
+        }
         videoStoryboard = await this.ensureVideoStoryboard();
       }
 
@@ -312,7 +318,7 @@ export class ClipsRenderService {
             animationStopTime: animationStopTime,
             soundEvents: JSON.stringify(soundEvents),
           });
-          await redis.expire(cacheKey, 86400); // 1 day expiration for safety
+          await redis.expire(cacheKey, 259200); // 72h retention for quota-pause reruns
           await this.recordSceneUrl(redis, scene.id, result.secureUrl);
 
           await this.onProgress?.({
