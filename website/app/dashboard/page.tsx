@@ -1,5 +1,6 @@
 import { auth, signOut } from "@/auth"
 import { redirect } from "next/navigation"
+import Link from "next/link"
 import { Button } from "@/components/ui/button"
 import DashboardClient from "./DashboardClient"
 import ForkSyncNotice from "./ForkSyncNotice"
@@ -30,18 +31,23 @@ export default async function DashboardPage() {
               </p>
             </div>
           </div>
-          {session?.user && (
-            <form
-              action={async () => {
-                "use server"
-                await signOut({ redirectTo: "/auth/signin" })
-              }}
-            >
-              <Button type="submit" variant="outline" size="sm">
-                Sign Out
-              </Button>
-            </form>
-          )}
+          <div className="flex items-center gap-2">
+            <Button asChild variant="outline" size="sm">
+              <Link href="/dashboard/llm-usage">LLM Usage</Link>
+            </Button>
+            {session?.user && (
+              <form
+                action={async () => {
+                  "use server"
+                  await signOut({ redirectTo: "/auth/signin" })
+                }}
+              >
+                <Button type="submit" variant="outline" size="sm">
+                  Sign Out
+                </Button>
+              </form>
+            )}
+          </div>
         </div>
       </div>
       <ForkSyncNotice />

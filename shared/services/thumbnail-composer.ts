@@ -19,6 +19,7 @@
 
 import puppeteer from 'puppeteer';
 import { GoogleGenAI } from '@google/genai';
+import { recordLlmUsage } from './llm-usage-tracker';
 import fs from 'fs';
 import path from 'path';
 import config from '../config';
@@ -438,7 +439,14 @@ Return STRICT JSON only matching this schema:
                                 responseMimeType: 'application/json'
                             }
                         });
-                        if (response?.text) break;
+                        if (response?.text) {
+                            await recordLlmUsage({
+                                feature: 'thumbnail_design',
+                                model,
+                                usageMetadata: response.usageMetadata,
+                            });
+                            break;
+                        }
                     } catch (err: any) {
                         console.warn(`⚠️ Thumbnail analysis failed on model ${model}:`, err?.message || err);
                     }

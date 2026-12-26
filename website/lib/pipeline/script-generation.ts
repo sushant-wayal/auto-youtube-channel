@@ -87,6 +87,7 @@ class ScriptGenerationService {
     try {
       const response = await this.gemini.generateText(prompt, {
         model: process.env.GEMINI_MODEL || "gemini-3.8-flash",
+        feature: "script_generation",
         temperature: 0.8,
         topP: 0.95,
       });
@@ -868,6 +869,7 @@ Return only the improved narration text, no additional formatting.`;
 
     try {
       const response = await this.gemini.generateText(prompt, {
+        feature: "script_refine",
         temperature: 0.7,
         maxOutputTokens: 2048,
       });

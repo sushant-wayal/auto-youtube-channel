@@ -1,4 +1,5 @@
 import GeminiClient from './gemini-client';
+import { recordLlmUsage } from '../../../../shared/services/llm-usage-tracker';
 import { YouTubeAnalytics } from './youtube-data-service';
 import { TrendingSignals, formatTrendingSignalsForPrompt } from './trend-detector';
 
@@ -176,6 +177,12 @@ Be specific and data-driven. Focus on actionable insights.`;
 
                 const text = result.text || '';
 
+                await recordLlmUsage({
+                    feature: 'idea_channel_analysis',
+                    model,
+                    usageMetadata: result.usageMetadata,
+                });
+
                 console.error('✅ Channel analysis complete');
                 return text;
 
@@ -307,6 +314,12 @@ RESPOND ONLY WITH VALID JSON ARRAY. NO MARKDOWN, NO EXPLANATIONS.`;
 
                 const text = result.text || '[]';
 
+                await recordLlmUsage({
+                    feature: 'idea_generation',
+                    model,
+                    usageMetadata: result.usageMetadata,
+                });
+
                 const ideas: TopicIdea[] = JSON.parse(text);
 
                 // Validate and sanitize
@@ -424,6 +437,12 @@ RESPOND ONLY WITH VALID JSON. NO MARKDOWN.`;
                 });
 
                 const text = result.text || '{"selectedIndex": 0, "justification": "Default selection"}';
+
+                await recordLlmUsage({
+                    feature: 'idea_selection',
+                    model,
+                    usageMetadata: result.usageMetadata,
+                });
 
                 const selection: { selectedIndex: number; justification: string } = JSON.parse(text);
 

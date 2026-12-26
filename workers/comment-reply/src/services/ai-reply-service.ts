@@ -1,5 +1,6 @@
 import { GoogleGenAI } from '@google/genai';
 import { AIReplyDecision, CommentReplySettings, VideoMetadata } from '../types';
+import { recordLlmUsage } from '../../../../shared/services/llm-usage-tracker';
 
 export class AIReplyService {
     private genAI1: GoogleGenAI;
@@ -105,6 +106,12 @@ Return ONLY a valid JSON object with this exact structure:
 
                 const text = response.text;
                 if (!text) throw new Error('Empty response from Gemini');
+
+                await recordLlmUsage({
+                    feature: 'comment_reply',
+                    model: modelName,
+                    usageMetadata: response.usageMetadata,
+                });
 
                 const parsed = JSON.parse(text) as AIReplyDecision;
                 return parsed;

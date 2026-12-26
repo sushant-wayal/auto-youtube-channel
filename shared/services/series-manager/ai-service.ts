@@ -1,6 +1,7 @@
 import { GoogleGenAI } from '@google/genai';
 import crypto from 'crypto';
 import { SeriesState, LearningQueueItem } from './types';
+import { recordLlmUsage } from '../llm-usage-tracker';
 
 export class SeriesAIService {
     private ai: GoogleGenAI;
@@ -64,6 +65,12 @@ Return ONLY a valid JSON array of objects with this exact structure:
                 const text = response.text;
                 if (!text) throw new Error("Empty response from AI");
                 
+                await recordLlmUsage({
+                    feature: 'series_episodes',
+                    model,
+                    usageMetadata: response.usageMetadata,
+                });
+
                 const parsed = JSON.parse(text);
                 return parsed.map((item: any) => ({
                     ...item,
@@ -163,6 +170,12 @@ Return ONLY a valid JSON object with this exact structure:
                 const text = response.text;
                 if (!text) throw new Error("Empty response from AI");
                 
+                await recordLlmUsage({
+                    feature: 'series_decision',
+                    model,
+                    usageMetadata: response.usageMetadata,
+                });
+
                 return JSON.parse(text);
             } catch (error: any) {
                 lastError = error;

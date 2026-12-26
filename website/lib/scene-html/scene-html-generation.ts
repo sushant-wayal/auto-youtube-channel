@@ -436,6 +436,7 @@ export class SceneHtmlGenerationService {
     try {
       const rawStoryboard = await this.createDirectionGemini().generateText(this.buildStoryboardPrompt(sceneInput), {
         model: process.env.GEMINI_DIRECTION_MODEL || "gemini-3.6-flash",
+        feature: "scene_storyboard",
         temperature: 0.4,
         topP: 0.9,
         maxOutputTokens: 7000,
@@ -459,6 +460,7 @@ export class SceneHtmlGenerationService {
     try {
       rawHtml = await this.createHtmlGemini().generateText(this.buildHtmlPrompt(sceneInput, storyboard), {
         model: process.env.GEMINI_HTML_MODEL || process.env.GEMINI_MODEL || "gemini-3.8-flash",
+        feature: "scene_html",
         temperature: 0.7,
         topP: 0.92,
         maxAttempts: 2,
@@ -495,6 +497,7 @@ export class SceneHtmlGenerationService {
     try {
       const rawHtml = await this.createHtmlGemini().generateText(this.buildDirectHtmlPrompt(input), {
         model: process.env.GEMINI_HTML_MODEL || process.env.GEMINI_MODEL || "gemini-3.8-flash",
+        feature: "scene_html_fallback",
         temperature: 0.7,
         topP: 0.92,
         maxAttempts: 2,

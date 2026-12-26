@@ -1,10 +1,13 @@
 import GeminiClient from "./gemini-client";
 import { waitForGeminiProjectSlot } from "./gemini-rate-limiter";
+import { recordLlmUsage } from "./llm-usage-tracker";
 import type { GoogleGenAI, GenerateContentResponse, Chat } from "@google/genai";
 import { GoogleGenAI as GoogleGenAIClient } from "@google/genai";
 
 export interface GeminiConfig {
     model?: string;
+    /** Logical caller label for token usage tracking (e.g. "script_generation"). */
+    feature?: string;
     temperature?: number;
     maxOutputTokens?: number;
     topP?: number;
@@ -121,6 +124,12 @@ class GeminiService {
                         topK: config?.topK,
                         httpOptions: config?.timeoutMs ? { timeout: config.timeoutMs } : undefined,
                     },
+                });
+
+                await recordLlmUsage({
+                    feature: config?.feature || "unspecified",
+                    model: modelName,
+                    usageMetadata: result.usageMetadata,
                 });
 
                 return result.text || "";
@@ -314,6 +323,11 @@ class GeminiService {
                         topP: config?.topP,
                         topK: config?.topK,
                     },
+                });
+                await recordLlmUsage({
+                    feature: config?.feature || "multimodal",
+                    model: modelName,
+                    usageMetadata: result.usageMetadata,
                 });
                 return result.text || "";
             } catch (error: any) {
