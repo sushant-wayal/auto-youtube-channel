@@ -21,7 +21,7 @@ export interface MotionKitOptions {
 export const MOTION_KIT_API_DOC = `MOTION KIT RUNTIME (window.MK — already inlined; do NOT redefine or fetch fonts/CDNs):
 CSS tokens: --mk-bg, --mk-surface, --mk-ink, --mk-muted, --mk-accent, --mk-ok, --mk-warn, --mk-bad, --mk-font-sans ("Inter"), --mk-font-mono ("JetBrains Mono"), --mk-h1, --mk-h2, --mk-body, --mk-code, --mk-min-font.
 Safe-area constants: MK.SAFE = { left, right, top, bottom, width, height, centerStageTop, centerStageBottom, endScreenX }.
-Min font sizes at output res: 32px (16:9 long-form), 48px (9:16 Shorts). Keep all important text inside MK.SAFE.
+Min font sizes at output res: 32px (16:9 long-form), 48px (9:16 Shorts) — applies to EVERY badge, subtitle, SVG text, and telemetry label with zero exceptions. Never use 12–28px text. Keep all important text inside MK.SAFE.
 Captions are rendered automatically by the kit from narration timings — do NOT draw subtitle/caption bars yourself.
 
 Helpers (all deterministic, pure functions of t seconds):
@@ -180,20 +180,23 @@ export function buildMotionKitHeadHtml(opts: MotionKitOptions): string {
       return typeof fallback === "number" ? fallback : 0;
     }
     var targetParts = target.split(" ").filter(Boolean);
-    var normWords = words.map(function(w) { return norm(w.word).replace(/\\s+/g, ""); });
-    for (var i = 0; i <= normWords.length - targetParts.length; i++) {
+    var expandedWords = [];
+    words.forEach(function(w) {
+      var parts = norm(w.word).split(" ").filter(Boolean);
+      parts.forEach(function(pt) { expandedWords.push({ tok: pt, start: w.start }); });
+    });
+    for (var i = 0; i <= expandedWords.length - targetParts.length; i++) {
       var okMatch = true;
       for (var j = 0; j < targetParts.length; j++) {
-        if (normWords[i + j] !== targetParts[j]) { okMatch = false; break; }
+        if (expandedWords[i + j].tok !== targetParts[j]) { okMatch = false; break; }
       }
-      if (okMatch) return Number(words[i].start) || 0;
+      if (okMatch) return Number(expandedWords[i].start) || 0;
     }
-    // Single-token fallback only if substring matches joined phrase cleanly
-    var joined = normWords.join(" ");
+    var joined = expandedWords.map(function(e) { return e.tok; }).join(" ");
     var pos = joined.indexOf(target);
     if (pos !== -1) {
       var wordIdx = joined.slice(0, pos).trim() ? joined.slice(0, pos).trim().split(" ").length : 0;
-      if (words[wordIdx]) return Number(words[wordIdx].start) || 0;
+      if (expandedWords[wordIdx]) return Number(expandedWords[wordIdx].start) || 0;
     }
     if (window.__MOTION_KIT_MISSING_CUES.indexOf(phrase) === -1) window.__MOTION_KIT_MISSING_CUES.push(phrase);
     return typeof fallback === "number" ? fallback : 0;
