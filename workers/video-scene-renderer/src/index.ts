@@ -2,6 +2,7 @@ import { ClipsRenderService, SceneRenderProgressEvent } from './lib/actios-to-cl
 import { SceneIR } from './types';
 import { config, validateConfig } from '../../../shared/config';
 import type { SoundEvent } from '../../video-assembler/src/lib/assests/sfx-mixer';
+import type { WordTiming } from '../../../shared/services/scene-timings-store';
 import path from 'path';
 
 export type { SceneRenderProgressEvent };
@@ -17,11 +18,15 @@ export async function renderScenes({
     scenes,
     isShort = false,
     videoId,
+    measuredDurations,
+    wordTimingsByScene,
     onProgress,
 }: {
     scenes: SceneIR[];
     isShort?: boolean;
     videoId: string;
+    measuredDurations?: Array<number | null | undefined>;
+    wordTimingsByScene?: Array<WordTiming[] | undefined>;
     onProgress?: (event: SceneRenderProgressEvent) => void | Promise<void>;
 }): Promise<{ urls: string[]; timings: number[]; animationStopTimes: number[]; perSceneSoundEvents: SoundEvent[][] }> {
     const renderMethod = config.sceneRendering.method === 'ai' ? 'ai' : 'code';
@@ -33,6 +38,8 @@ export async function renderScenes({
         renderMethod,
         isShort,
         websiteDomain: config.website.domain,
+        measuredDurations,
+        wordTimingsByScene,
         onProgress,
     });
     return service.renderScenes(width, height, fps, outputDir);

@@ -141,6 +141,7 @@ async function runFixture(params: {
     if (params.audioMode === 'f5') {
         const res = await generateVoiceOvers({
             perSceneNarration: scenes.map(s => s.narration),
+            sceneIds: scenes.map(s => s.id),
             videoId: fixture.videoId,
             isShort: params.isShort,
             onProgress: async () => {},

@@ -191,16 +191,20 @@ export class VideoAssemblyService {
             }
 
             const animationStop = input.animationStopTimes?.[i];
-
-            // Negative animation stop means "ignore visual length"; used by AI
-            // scenes so final timing follows narration audio plus the buffer.
-            const validAnimationStop = (typeof animationStop === 'number' && !isNaN(animationStop) && animationStop >= 0) ? animationStop : sceneAudioDuration;
-            const targetDuration = Math.max(validAnimationStop + 0.5, sceneAudioDuration);
+            // Voice-first sync: clip is already rendered to audioDuration + 0.05s pad.
+            const targetDuration = sceneAudioDuration + 0.05;
+            const driftMs = Math.round((clipDuration - sceneAudioDuration) * 1000);
+            if (Math.abs(driftMs) > 100) {
+                const msg = `Scene ${i + 1} audio/video drift is ${driftMs}ms (clip=${clipDuration.toFixed(3)}s, audio=${sceneAudioDuration.toFixed(3)}s)`;
+                if (process.env.STRICT_SYNC_CHECK === '1') throw new Error(msg);
+                console.warn(`  ⚠️ ${msg}`);
+            }
+            void animationStop;
 
             // Store actual scene duration for timestamps
-            sceneDurations.push(targetDuration);
+            sceneDurations.push(sceneAudioDuration);
 
-            console.error(`  🎞️  Normalizing scene ${i + 1} to ${targetDuration.toFixed(2)}s...`);
+            console.error(`  🎞️  Normalizing scene ${i + 1} (clip=${clipDuration.toFixed(2)}s, audio=${sceneAudioDuration.toFixed(2)}s, drift=${driftMs}ms)...`);
             // Normalize clip to target duration
             await this.normalizeClipWithDuration(
                 clipPath,
@@ -586,32 +590,9 @@ export class VideoAssemblyService {
         isShort: boolean = false,
         onProgress?: (outTimeMs: number) => void
     ): Promise<void> {
-        const videoFilter = this.getVideoFilter(isShort);
-
-        let originalDuration: number;
-        try {
-            originalDuration = await getVideoDuration(inputPath);
-        } catch {
-            originalDuration = targetDuration;
-        }
-
-        let vf = videoFilter;
-        if (originalDuration < targetDuration) {
-            const scaleFactor = targetDuration / originalDuration;
-            // Smoothly stretch video timing with setpts so visuals continue playing
-            // throughout narration instead of freezing on the last frame.
-            if (scaleFactor <= 1.5) {
-                vf = `${videoFilter},setpts=${scaleFactor.toFixed(5)}*PTS`;
-            } else {
-                const scaledDuration = originalDuration * 1.4;
-                const extra = Math.max(0, targetDuration - scaledDuration);
-                vf = `${videoFilter},setpts=1.4*PTS,tpad=stop_mode=clone:stop_duration=${extra.toFixed(3)}`;
-            }
-        } else if (originalDuration > targetDuration && (targetDuration / originalDuration) >= 0.85) {
-            // Slight speedup (at most 15%) to fit the entire visual progression into narration
-            const scaleFactor = targetDuration / originalDuration;
-            vf = `${videoFilter},setpts=${scaleFactor.toFixed(5)}*PTS`;
-        }
+        // Voice-first: normalize resolution/fps cleanly with NO setpts stretching, NO tpad freeze, and NO -t truncation.
+        const vf = this.getVideoFilter(isShort);
+        void targetDuration;
 
         await runFFmpeg({
             inputs: [inputPath],
@@ -619,13 +600,12 @@ export class VideoAssemblyService {
             onProgress,
             args: [
                 '-threads', '1',
-                '-t', targetDuration.toString(),
                 '-vf', vf,
                 '-c:v', 'libx264',
                 '-x264-params', 'threads=1',
                 '-preset', 'medium',
                 '-crf', '18',
-                '-an', // no audio for stock clips
+                '-an',
                 '-movflags', '+faststart',
             ],
         });
@@ -793,7 +773,8 @@ export class VideoAssemblyService {
                 output: outputPath,
                 args: [
                     '-threads', '1',
-                    '-af', 'silenceremove=start_periods=1:start_threshold=-45dB:start_silence=0.1:stop_periods=-1:stop_threshold=-45dB:stop_silence=0.35',
+                    // Edge-only trim preserves internal paragraph pauses aligned by Whisper in Phase 2.
+                    '-af', 'silenceremove=start_periods=1:start_threshold=-45dB:start_silence=0.1,areverse,silenceremove=start_periods=1:start_threshold=-45dB:start_silence=0.1,areverse',
                     '-c:a', 'pcm_s16le',
                     '-ar', '48000',
                 ],
@@ -983,65 +964,27 @@ export class VideoAssemblyService {
         outputPath: string,
         onProgress?: (outTimeMs: number, totalMs: number) => void
     ): Promise<void> {
-        // Get durations of both inputs
+        // Voice-first: mux video + audio cleanly with NO tpad freezing and NO -t video truncation.
         const videoDuration = await getVideoDuration(videoPath);
         const audioDuration = await getVideoDuration(audioPath);
         const maxDuration = Math.max(videoDuration, audioDuration);
         const maxDurationMs = Math.max(1000, maxDuration * 1000);
 
-        console.error(`    Video: ${videoDuration.toFixed(2)}s, Audio: ${audioDuration.toFixed(2)}s, Output: ${maxDuration.toFixed(2)}s`);
+        console.error(`    Video: ${videoDuration.toFixed(3)}s, Audio: ${audioDuration.toFixed(3)}s, Diff: ${Math.round((videoDuration - audioDuration) * 1000)}ms`);
 
-        // Extend video if needed, then add audio
-        if (audioDuration > videoDuration) {
-            // Need to extend video first
-            const extendedVideo = outputPath.replace('.mp4', '_extended.mp4');
-            await runFFmpeg({
-                inputs: [videoPath],
-                output: extendedVideo,
-                onProgress: onProgress ? (outTimeMs) => onProgress(outTimeMs * 0.85, maxDurationMs) : undefined,
-                args: [
-                    "-threads", "1",
-                    "-filter:v", `tpad=stop_mode=clone:stop_duration=${audioDuration - videoDuration}`,
-                    "-c:v", "libx264",
-                    "-preset", "medium",
-                    "-crf", "18",
-                ],
-            });
-
-            // Now add audio to extended video
-            await runFFmpeg({
-                inputs: [extendedVideo, audioPath],
-                output: outputPath,
-                onProgress: onProgress ? (outTimeMs) => onProgress(maxDurationMs * 0.85 + outTimeMs * 0.15, maxDurationMs) : undefined,
-                args: [
-                    "-threads", "1",
-                    "-c:v", "copy",
-                    "-c:a", "aac",
-                    "-b:a", "192k",
-                    "-ar", "48000",  // Force 48kHz sample rate for consistent concat
-                    "-ac", "2",      // Force stereo for consistent concat
-                    "-shortest",
-                ],
-            });
-
-            // Cleanup extended video
-            await fsPromises.unlink(extendedVideo).catch(() => { });
-        } else {
-            // Video is longer or equal, just add audio
-            await runFFmpeg({
-                inputs: [videoPath, audioPath],
-                output: outputPath,
-                args: [
-                    "-threads", "1",
-                    "-c:v", "copy",
-                    "-c:a", "aac",
-                    "-b:a", "192k",
-                    "-ar", "48000",  // Force 48kHz sample rate for consistent concat
-                    "-ac", "2",      // Force stereo for consistent concat
-                    "-t", videoDuration.toString(),
-                ],
-            });
-        }
+        await runFFmpeg({
+            inputs: [videoPath, audioPath],
+            output: outputPath,
+            onProgress: onProgress ? (outTimeMs) => onProgress(outTimeMs, maxDurationMs) : undefined,
+            args: [
+                "-threads", "1",
+                "-c:v", "copy",
+                "-c:a", "aac",
+                "-b:a", "192k",
+                "-ar", "48000",
+                "-ac", "2",
+            ],
+        });
     }
 
     async overlayLogo(

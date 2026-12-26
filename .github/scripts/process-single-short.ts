@@ -13,6 +13,7 @@ import { getShortsPublishTimeByRank } from '../../shared/services/shorts-publish
 import CloudinaryService from '../../shared/services/cloudinary-service';
 import { classifyPipelineError } from '../../shared/progress/error-classifier';
 import type { SubstepProgress } from '../../shared/progress/types';
+import { loadSceneTimings } from '../../shared/services/scene-timings-store';
 import { closeProgressTracker, getProgressTracker } from './utils/status-updater';
 
 function getPublishTimeFromISTTime(timeIST: string, dayOffset: number = 0): string {
@@ -126,8 +127,8 @@ function buildShortSubsteps(
         verifiedPct: Math.max(0, Math.min(100, Math.round(pct))),
     });
     return [
-        make('render', 'Scenes', renderPct),
         make('voiceover', 'Voiceover', voPct),
+        make('render', 'Scenes', renderPct),
         make('assemble', 'Assemble', assemblePct),
         make('upload', 'YouTube', uploadPct),
     ];
@@ -172,13 +173,13 @@ async function processSingleShort(videoId: string, shortIndex: number, scriptDat
     const cpScope = `short-${shortIndex}`;
     const stopHeartbeat = tracker?.startShortHeartbeat(shortIndex);
 
-    // Weights inside a single short: Render 35%, Voiceover 25%, Assemble 25%, Upload 15%
+    // Voice-first weights inside a single short: Voiceover 25%, Render 35%, Assemble 25%, Upload 15%
     let renderPct = 0;
     let voPct = 0;
     let assemblePct = 0;
     let uploadPct = 0;
-    let currentPhase = 'render';
-    let currentActivity = `Rendering ${short.scenes.length} scenes...`;
+    let currentPhase = 'voiceover';
+    let currentActivity = `Generating voiceover for ${short.scenes.length} scene(s)...`;
     let activeProvider = initialProvider;
     let fallbackUsed = false;
 
@@ -198,8 +199,8 @@ async function processSingleShort(videoId: string, shortIndex: number, scriptDat
     }) => {
         if (!tracker) return;
         const verifiedPct =
-            renderPct * 0.35 +
             voPct * 0.25 +
+            renderPct * 0.35 +
             assemblePct * 0.25 +
             uploadPct * 0.15;
         await tracker.updateShort({
@@ -230,7 +231,69 @@ async function processSingleShort(videoId: string, shortIndex: number, scriptDat
     try {
         await flushShort({ force: true });
 
-        // ── 1. Render scenes (0% -> 35%) ──────────────────────────────────────
+        // ── 1. Generate voice-overs FIRST (0% -> 25%) ─────────────────────────
+        currentPhase = 'voiceover';
+        const allNarrations = short.scenes.map(scene => scene.narration);
+        const sceneIds = short.scenes.map((scene, idx) => scene.id || `scene-${idx + 1}`);
+        const voCheckpoints: VoiceoverCheckpointMap = {};
+        if (tracker) {
+            const stored = await tracker.getAllCheckpoints(`${cpScope}:vo`);
+            for (const [k, cp] of Object.entries(stored)) {
+                const idx = parseInt(k.replace('vo-', ''), 10);
+                if (!isNaN(idx) && cp.url && cp.textHash) {
+                    voCheckpoints[idx] = { url: cp.url, provider: cp.provider || initialProvider, textHash: cp.textHash };
+                }
+            }
+        }
+
+        let voDone = 0;
+        const totalVo = allNarrations.length;
+        const { urls: voiceovers, providerUsed, fallbackUsed: voFallback } = await generateVoiceOvers({
+            perSceneNarration: allNarrations,
+            sceneIds,
+            videoId: shortId,
+            voice: 'Puck',
+            isShort: true,
+            checkpoints: voCheckpoints,
+            onProgress: async (ev) => {
+                activeProvider = ev.provider;
+                if (ev.type === 'scene_done' || ev.type === 'scene_cached') {
+                    voDone++;
+                    voPct = (voDone / Math.max(1, totalVo)) * 100;
+                    if (ev.url && ev.textHash && ev.type === 'scene_done') {
+                        await tracker?.saveCheckpoint(`${cpScope}:vo`, `vo-${ev.index}`, {
+                            url: ev.url,
+                            provider: ev.provider,
+                            textHash: ev.textHash,
+                        });
+                    }
+                    currentActivity = `Voiceover ${voDone}/${totalVo} tracks (${ev.provider.toUpperCase()})`;
+                    await flushShort({ force: true });
+                } else if (ev.type === 'scene_start') {
+                    const base = (voDone / Math.max(1, totalVo)) * 25;
+                    currentActivity = `Synthesizing track ${ev.index + 1}/${totalVo} (${ev.provider.toUpperCase()})...`;
+                    await flushShort({
+                        activeUnitBasePct: base,
+                        activeUnitSpanPct: (0.75 / Math.max(1, totalVo)) * 25,
+                        phaseStartedAt: new Date().toISOString(),
+                        expectedPhaseDurationMs: 25_000,
+                    });
+                }
+            },
+        });
+        activeProvider = providerUsed;
+        fallbackUsed = voFallback;
+        voPct = 100;
+        await flushShort({ force: true });
+
+        // ── 2. Render scenes using measured voiceover timings (25% -> 60%) ───
+        currentPhase = 'render';
+        const timingRecords = await Promise.all(
+            sceneIds.map(id => loadSceneTimings(shortId, id).catch(() => null))
+        );
+        const measuredDurations = timingRecords.map(r => r?.durationSec ?? null);
+        const wordTimingsByScene = timingRecords.map(r => r?.wordTimings);
+
         let clips: string[];
         let timings: number[];
         let animationStopTimes: number[];
@@ -252,6 +315,8 @@ async function processSingleShort(videoId: string, shortIndex: number, scriptDat
                 scenes: short.scenes,
                 isShort: true,
                 videoId: shortId,
+                measuredDurations,
+                wordTimingsByScene,
                 onProgress: async (ev) => {
                     if (ev.type === 'scene_cached' || ev.type === 'scene_done') {
                         scenesDone++;
@@ -260,7 +325,7 @@ async function processSingleShort(videoId: string, shortIndex: number, scriptDat
                         await flushShort({ force: true });
                     } else if (ev.type === 'render_prep') {
                         const sub = isAiRender ? 0.28 : 0.03;
-                        const base = ((scenesDone + sub) / Math.max(1, totalScenes)) * 35;
+                        const base = 25 + ((scenesDone + sub) / Math.max(1, totalScenes)) * 35;
                         renderPct = ((scenesDone + sub) / Math.max(1, totalScenes)) * 100;
                         currentActivity = `Scene ${ev.sceneIndex + 1}/${totalScenes}: launching renderer...`;
                         await flushShort({
@@ -271,7 +336,7 @@ async function processSingleShort(videoId: string, shortIndex: number, scriptDat
                             expectedPhaseDurationMs: 8_000,
                         });
                     } else if (ev.type === 'upload' && (ev.uploadRatio ?? 0) === 0) {
-                        const base = ((scenesDone + 0.9) / Math.max(1, totalScenes)) * 35;
+                        const base = 25 + ((scenesDone + 0.9) / Math.max(1, totalScenes)) * 35;
                         currentActivity = `Scene ${ev.sceneIndex + 1}/${totalScenes}: uploading clip...`;
                         await flushShort({
                             activeUnitBasePct: base,
@@ -297,7 +362,7 @@ async function processSingleShort(videoId: string, shortIndex: number, scriptDat
                         currentActivity = `Scene ${ev.sceneIndex + 1}/${totalScenes}: uploading (${Math.round((ev.uploadRatio ?? 0) * 100)}%)`;
                         await flushShort();
                     } else if (ev.type === 'ai_html') {
-                        const base = ((scenesDone + 0.05) / Math.max(1, totalScenes)) * 35;
+                        const base = 25 + ((scenesDone + 0.05) / Math.max(1, totalScenes)) * 35;
                         currentActivity = `Scene ${ev.sceneIndex + 1}/${totalScenes}: generating AI graphics...`;
                         await flushShort({
                             force: true,
@@ -319,64 +384,6 @@ async function processSingleShort(videoId: string, shortIndex: number, scriptDat
             });
             await flushShort({ force: true });
         }
-
-        // ── 2. Generate voice-overs (35% -> 60%) ──────────────────────────────
-        currentPhase = 'voiceover';
-        const allNarrations = short.scenes.map(scene => scene.narration);
-        const voCheckpoints: VoiceoverCheckpointMap = {};
-        if (tracker) {
-            const stored = await tracker.getAllCheckpoints(`${cpScope}:vo`);
-            for (const [k, cp] of Object.entries(stored)) {
-                const idx = parseInt(k.replace('vo-', ''), 10);
-                if (!isNaN(idx) && cp.url && cp.textHash) {
-                    voCheckpoints[idx] = { url: cp.url, provider: cp.provider || initialProvider, textHash: cp.textHash };
-                }
-            }
-        }
-
-        let voDone = 0;
-        const totalVo = allNarrations.length;
-        const { urls: voiceovers, providerUsed, fallbackUsed: voFallback } = await generateVoiceOvers({
-            perSceneNarration: allNarrations,
-            videoId: shortId,
-            voice: 'Puck',
-            isShort: true,
-            checkpoints: voCheckpoints,
-            onProgress: async (ev) => {
-                activeProvider = ev.provider;
-                if (ev.type === 'provider_fallback') {
-                    fallbackUsed = true;
-                    voDone = 0;
-                    currentActivity = `Switching voiceover to ${ev.fallbackTo?.toUpperCase()} fallback`;
-                    await flushShort({ force: true, status: 'retrying' });
-                } else if (ev.type === 'scene_done' || ev.type === 'scene_cached') {
-                    voDone++;
-                    voPct = (voDone / Math.max(1, totalVo)) * 100;
-                    if (ev.url && ev.textHash && ev.type === 'scene_done') {
-                        await tracker?.saveCheckpoint(`${cpScope}:vo`, `vo-${ev.index}`, {
-                            url: ev.url,
-                            provider: ev.provider,
-                            textHash: ev.textHash,
-                        });
-                    }
-                    currentActivity = `Voiceover ${voDone}/${totalVo} tracks (${ev.provider.toUpperCase()})`;
-                    await flushShort({ force: true });
-                } else if (ev.type === 'scene_start') {
-                    const base = 35 + (voDone / Math.max(1, totalVo)) * 25;
-                    currentActivity = `Synthesizing track ${ev.index + 1}/${totalVo} (${ev.provider.toUpperCase()})...`;
-                    await flushShort({
-                        activeUnitBasePct: base,
-                        activeUnitSpanPct: (0.75 / Math.max(1, totalVo)) * 25,
-                        phaseStartedAt: new Date().toISOString(),
-                        expectedPhaseDurationMs: ev.provider === 'f5' ? 25_000 : 10_000,
-                    });
-                }
-            },
-        });
-        activeProvider = providerUsed;
-        fallbackUsed = voFallback;
-        voPct = 100;
-        await flushShort({ force: true });
 
         // ── 3. Assemble (60% -> 85%) ──────────────────────────────────────────
         currentPhase = 'assemble';

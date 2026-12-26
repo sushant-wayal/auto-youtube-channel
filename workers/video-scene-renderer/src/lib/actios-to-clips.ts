@@ -8,6 +8,9 @@ import { acquireSceneHtmlTicket } from "./scene-html-ticket-queue";
 import { ActionIR, SceneIR } from "../types";
 import CloudinaryService from '../../../../shared/services/cloudinary-service';
 import type { SoundEvent } from '../../../../workers/video-assembler/src/lib/assests/sfx-mixer';
+import type { WordTiming } from '../../../../shared/services/scene-timings-store';
+
+export const SCENE_AUDIO_PAD_SECONDS = 0.05;
 
 export interface SceneRenderProgressEvent {
   type:
@@ -45,6 +48,8 @@ export class ClipsRenderService {
   private renderMethod: "code" | "ai";
   private isShort: boolean;
   private websiteDomain: string;
+  private measuredDurations?: Array<number | null | undefined>;
+  private wordTimingsByScene?: Array<WordTiming[] | undefined>;
   private onProgress?: (event: SceneRenderProgressEvent) => void | Promise<void>;
 
   constructor(
@@ -54,6 +59,8 @@ export class ClipsRenderService {
       renderMethod?: "code" | "ai";
       isShort?: boolean;
       websiteDomain?: string;
+      measuredDurations?: Array<number | null | undefined>;
+      wordTimingsByScene?: Array<WordTiming[] | undefined>;
       onProgress?: (event: SceneRenderProgressEvent) => void | Promise<void>;
     }
   ) {
@@ -62,6 +69,8 @@ export class ClipsRenderService {
     this.renderMethod = options?.renderMethod || "code";
     this.isShort = options?.isShort === true;
     this.websiteDomain = options?.websiteDomain || "http://localhost:3000";
+    this.measuredDurations = options?.measuredDurations;
+    this.wordTimingsByScene = options?.wordTimingsByScene;
     this.onProgress = options?.onProgress;
     this.cloudinaryService = CloudinaryService.getInstance();
     this.htmlRenderer = new SceneHtmlRenderer();
@@ -137,14 +146,17 @@ export class ClipsRenderService {
             ? scene.sceneTheme
             : (i % 2 === 0 ? "light" : "dark");
 
-          const sceneDuration = scene.baseDuration + (scene.holdDuration ?? 0);
+          const measuredAudio = this.measuredDurations?.[i];
+          const sceneDuration = (typeof measuredAudio === "number" && Number.isFinite(measuredAudio) && measuredAudio > 0)
+            ? measuredAudio + SCENE_AUDIO_PAD_SECONDS
+            : scene.baseDuration + (scene.holdDuration ?? 0);
           let duration = this.renderMethod === "ai" ? Math.min(sceneDuration, 120) : sceneDuration;
           let html: string;
           let animationStopTime: number;
           let plannedSoundEvents: SoundEvent[] | undefined;
 
           if (this.renderMethod === "ai") {
-            const generated = await this.generateAiSceneHtml(scene, duration, i);
+            const generated = await this.generateAiSceneHtml(scene, duration, i, this.wordTimingsByScene?.[i]);
             html = generated.html;
             animationStopTime = generated.animationStopTime;
             plannedSoundEvents = generated.soundEvents;
@@ -319,7 +331,8 @@ export class ClipsRenderService {
   private async generateAiSceneHtml(
     scene: SceneIR,
     duration: number,
-    sceneIndex: number
+    sceneIndex: number,
+    wordTimings?: WordTiming[]
   ): Promise<{ html: string; animationStopTime: number; soundEvents?: SoundEvent[] }> {
     // Keep the FIFO wait in the long-running renderer worker, not inside a
     // five-minute Vercel request. The website's project limiter still reserves
@@ -349,6 +362,7 @@ export class ClipsRenderService {
           duration,
           isShort: this.isShort,
           allowEmptyNarration: true,
+          ...(wordTimings && wordTimings.length > 0 ? { wordTimings } : {}),
         }),
         signal: AbortSignal.timeout(270_000),
       });
