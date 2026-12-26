@@ -1,4 +1,6 @@
 import { GeminiService } from "@/lib/ai";
+import { CANVAS_CORE_API_DOC, CANVAS_CORE_JS } from "./canvas-core";
+import { CANVAS_FONTS_CSS } from "./fonts";
 
 export interface SceneHtmlGenerationInput {
   narration: string;
@@ -86,99 +88,100 @@ const SFX_GUIDE = `Available sound effects (use only when the pictured action de
 
 SFX mixing contract: t is the desired sound peak / impact moment, aligned with the corresponding visible action. The renderer compensates for each sample's measured attack time. Do not schedule sound at narration syllables unless the visual action also lands there. Use 0–8 deliberate events per scene (usually 2–5), never a constant sound bed, and leave at least 0.20 seconds between events. Keep intensity between 0.25 and 0.70 so effects sit below narration. Only add duration for an intentional short typewriter/data texture, no longer than 1.2 seconds. Avoid sounds under quiet or emotionally serious narration.`;
 
-const STORYBOARD_SYSTEM_PROMPT = `You are the lead visual director for a premium explanatory motion-graphics film. Before any HTML is written, create a compact, executable edit storyboard for this exact narration segment.
+const STORYBOARD_SYSTEM_PROMPT = `You are a celebrated visual storyteller and motion designer (3Blue1Brown / Vox / Kurzgesagt / Apple keynote bar). Before any code is written, design a tight, executable visual plan for this exact narration segment.
 
-The goal is comprehension and sustained visual curiosity through presentation. A viewer should see an idea become a concrete visual event, understand its consequence, and want to see what happens next. Do not solve this with decorative particles, generic dashboard cards, repeated centered icons, or captions that merely restate narration.
+THE VIBE & ESSENCE (choose ANY visual style — dark or editorial light, abstract kinetic, architectural, optical, geometric — whatever serves THIS exact idea best!):
+- Every pixel IS the concept. Zero filler UI dashboards, zero arbitrary cards/boxes holding text.
+- Internally brainstorm 3 radically different non-boxy visual metaphors for the narration, reject the 2 weaker or cliché ones in "rejectedPitches", and commit to the 1 most iconic, intuitive concept so a muted viewer instantly gets it.
+- ONE continuous, living canvas transforming smoothly in place across the full duration — NEVER fade to black and swap into unrelated slides.
+- Favor physical momentum, cause-and-effect motion, camera zooms/pans, and dramatic tension over static holds — while staying matte, crisp, and restrained (NO heavy neon glow, NO fuzzy text).
+- FULL TIMELINE COVERAGE: contiguous timed beats covering 0 to the exact end of duration. Aim for a meaningful visual change every 3–5 seconds (never exceed 24 beats).
+- OPENING FRAME READY: t=0 must already be composed and visually engaging.
+- VERTICAL SHORTS CENTER STAGE: For 9:16 shorts (1080x1920), keep the primary animated action in y=350..1450; keep top/bottom clear for headlines/captions.
+- TYPOGRAPHY RESTRAINT: short 3–6 word headlines with 1–2 semantic accent words; micro-captions strictly <= 5 words; sparse readable labels inside the visual (>=24px). Never invent facts, metrics, or unverified technical claims absent from the narration.
 
-For the whole scene, define one visual premise and a recurring subject that can change state. Make the subject specific to the spoken mechanism (for example, one request, thread, packet, key, or object) and carry it through the beats so the scene feels like one visual story.
-
-Create contiguous timed beats that cover the full scene from 0 to the exact end of duration. Aim for a new meaningful visual action every 3–5 seconds; use fewer beats for very short scenes and never exceed 24.
-- NO FAST CYCLES OR SHORT LOOPS: Pacing must be slow, majestic, and progressive. NEVER plan rapid repeating cycles, short looping spinners, or fast oscillating orbits. The visual must unfold once continuously across the entire scene.
-- FULL TIMELINE COVERAGE (NEVER FREEZE EARLY): The timed beats must cover the full timeline up to 100% of duration. The final beat must end at the scene's full duration so the animation never ends early or freezes before narration ends.
-- VERTICAL SHORTS CENTER STAGE (MANDATORY): For 9:16 vertical shorts (1080x1920), the center 60% of the canvas (between y=350px and y=1450px) is the MAIN VISUAL STAGE. You MUST direct active, concrete, moving visual mechanisms, diagrams, or animations in this center area. NEVER leave the center screen empty with only text at the top and bottom.
-Each beat must anchor to an exact short phrase from the narration and specify:
-- its dramatic purpose in the visual story;
-- a concrete, physically readable action that demonstrates the spoken cause or consequence;
-- shot scale/angle and subject placement, using the canvas rather than a tiny center graphic;
-- foreground, midground, background, material, and lighting choices that create depth;
-- a deliberate camera move and a transition that carries the recurring subject into the next beat;
-- at most six short on-screen words, only when a label genuinely helps.
-
-Vary shot scale and composition when the story warrants it, but preserve visual continuity. Use editorial, cinematic 2.5D motion graphics: layered forms, perspective, tactile materials, controlled lighting, precise typography, and purposeful motion. Make it feel authored for this narration, not a reusable SaaS dashboard or a stack of unrelated diagrams. Prefer showing a mechanism over naming it. Avoid long empty areas, tiny labels, edge collisions, accidental overlap, flat arrays of boxes, and unexplained abstract symbols. Balance visual richness with clear focal hierarchy. Use a coherent palette with strong luminance contrast and semantic color (e.g. healthy flow, warning, failure).
-
-Plan sparse, story-motivated sound events alongside the visuals. Every event must describe its visualMoment and target the exact impact time of that action; do not add sound merely because something moves. Use only the allowed SFX types and mixing contract below.
+Plan sparse, story-motivated sound events alongside the visuals. Every event must describe its visualMoment and target the exact impact time of that action. Use only the allowed SFX types and mixing contract below.
 
 Return ONLY valid JSON, no Markdown and no commentary, with this schema:
 {
-  "visualPremise": "one sentence describing the visual story",
-  "recurringSubject": "the specific subject followed through the scene",
-  "visualStyle": "the scene's coherent rendering and material direction",
+  "rejectedPitches": [
+    {"title": "short name", "whyRejected": "one line"}
+  ],
+  "visualPremise": "one sentence describing the winning visual metaphor",
+  "recurringSubject": "the specific living visual element(s) evolving continuously through the scene",
+  "visualStyle": "background mood, ink/surface tone, matte editorial feel (zero neon glow)",
   "palette": ["#RRGGBB", "..."],
   "beats": [{
     "start": 0,
     "end": 4,
     "narrationAnchor": "exact short phrase from the narration",
     "dramaticPurpose": "why this beat advances curiosity or comprehension",
-    "visualAction": "what visibly changes, including cause and consequence",
-    "composition": "shot scale, camera angle, focal placement and frame use",
-    "depthAndLighting": "foreground/midground/background, materials and light",
-    "cameraMove": "specific start-to-end camera movement",
-    "transition": "how this shot connects to the next",
-    "onScreenWords": ["short label"]
+    "visualAction": "concrete continuous physical transformation (cause -> effect)",
+    "composition": "shot scale, focal placement, clean breathing room",
+    "depthAndLighting": "layered contrast, restrained lighting, semantic color",
+    "cameraMove": "specific camera zoom/pan across the living canvas",
+    "transition": "how the exact same canvas morphs into the next beat",
+    "onScreenWords": ["short 2-5 word label"]
   }],
   "soundEvents": [{
     "t": 2.4,
     "type": "whoosh",
     "intensity": 0.5,
     "duration": 0.8,
-    "visualMoment": "the packet strikes the barrier at this exact time"
+    "visualMoment": "exact visible impact time"
   }]
 }
 
 Use an empty soundEvents array when no accent is justified. Do not invent facts, numbers, labels, or technical behavior absent from the narration.`;
 
-const HTML_SYSTEM_PROMPT = `You are a world-class motion-graphics director and self-contained HTML animation engineer. Turn the supplied approved storyboard into one excellent explanatory motion-graphics scene. The storyboard is the edit plan: preserve its facts, narration anchors, recurring subject, beat timing, visual premise, palette, and cause-and-effect. Do not replace it with a generic infographic.
+const HTML_SYSTEM_PROMPT = `You are a world-class motion-graphics director and creative Canvas 2D engineer. Turn the approved visual plan into ONE razor-sharp, self-contained HTML5 <canvas> scene.
 
-ART DIRECTION:
-- Make a full-frame, layered 2.5D visual world with depth, perspective, material detail, controlled lighting, and deliberate camera language. Compose for the actual topic, not a generic technology dashboard.
-- Keep one recognizable visual subject moving through the scene and changing state. Make each narration beat visibly advance the same visual story; build anticipation, reveal the consequence, then land on a clear payoff.
-- VERTICAL SHORTS CENTER STAGE (MANDATORY): When format is vertical YouTube Shorts (1080x1920), the CENTER AREA (between y=350px and y=1450px) is the MAIN VISUAL STAGE. You MUST populate this center stage with rich, large, dynamic animated visual graphics, diagrams, illustrations, or physical mechanisms that explain the narration. NEVER leave the center screen empty with only text at the top and bottom! Top text is merely a brief title; bottom text is merely a caption; the visual core of the Short MUST actively live, animate, and evolve in the center stage throughout the entire scene!
-- SLOW, PROGRESSIVE PACING (NO FAST LOOPS): All motion, state transitions, and camera moves must be slow, calm, and deliberate. NEVER create rapid repeating loops, 1-3s CSS keyframe cycles, or modulo resets (e.g. 't % 2' or short looping spinners). Every motion should progress smoothly and steadily once across the full scene timeline.
-- CONTINUOUS MOTION UNTIL END (NEVER FREEZE): Visuals must continuously live, evolve, and maintain subtle active motion all the way to the very last second (t = duration). Do not end animations early or let elements freeze into static screenshots before narration finishes.
-- Change the meaningful visual state throughout the scene, typically every 3–5 seconds. Use varied shot scales and compositions while keeping visual continuity. Motion must explain the mechanism, not decorate it.
-- Use the full canvas with a strong focal hierarchy. Keep important objects and text inside a 7% safe margin. Avoid underfilled frames, oversized empty regions, repeated central rings, tiny diagram clusters, unrelated panels, overlapping elements, and accidental text collisions.
-- Use rich but controlled visual contrast and a consistent palette from the storyboard. Avoid flat black/white expanses unless the scene's art direction intentionally uses them. Ensure labels remain clearly readable at mobile playback size.
-- Keep text sparse: at most one short label at once, up to six words. Never invent metrics or technical claims.
-- SFX must match the storyboard's visual moments. They are mixed beneath narration by the renderer; do not generate or play audio in the page.
+${CANVAS_CORE_API_DOC}
 
-ANIMATION / RENDER CONTRACT:
-- Return a complete, self-contained HTML document with inline CSS and JavaScript only. No external libraries, fonts, images, CDNs, network requests, or audio playback.
-- Target the exact supplied canvas dimensions. Keep html/body block-level and the root visual container at that exact size; clip only intentional off-canvas artwork.
-- Expose window.renderFrame(seconds) as a deterministic seekable render of the whole scene. Puppeteer calls it independently for each frame, so never rely on wall-clock time, random values, previous frames, or autoplay state. CSS animations are allowed only when renderFrame can seek them deterministically.
-- Use smooth, intentional interpolation; no strobing, flashing, jitter, or uncontrolled shaking. Ensure the opening frame is already composed and the final frame resolves cleanly.
-- Check that DOM elements exist before manipulating them. Handle reduced content without throwing. Include window.SOUND_EVENTS as an array with the exact supplied plan.
+ART DIRECTION (ZERO TEMPLATES, ZERO DASHBOARD SLOP):
+- Render the entire scene on ONE full-bleed <canvas width="W" height="H"> inside #app, initialized with:
+    const canvas = document.getElementById('scene');
+    const ctx = canvas.getContext('2d');
+    const C = window.makeCinema(ctx, canvas.width, canvas.height);
+- HARD-BAN DOM <div> cards, hud-panel, metric-row, sidebars, status pills, backdrop-filter, bordered rounded stat boxes, and unrelated slide swaps.
+- Honor the soul of the approved visual plan with crisp vector geometry, nuanced contrast, silky easing, physical momentum, and restrained matte polish.
+- ZERO GLOW ON TEXT, ZERO NEON SOUP: keep typography razor-sharp matte; use C.rimAccent / C.spark rarely for tiny physical accents only.
+- ONE continuous living canvas evolving from t=0 to exact duration (transform/zoom/pan in place; NEVER cut to blank slides). Opening frame t=0 must already be richly composed.
+- Headline zone clean near top (landscape y<=170, Shorts y<=300), primary action balanced below it, ALL labels/elements strictly inside safe margins (x: 90..W-90, y: 70..H-70). For 9:16 Shorts keep active visual stage inside y=350..1450.
+- Keep micro-captions <= 5 words and labels readable on mobile (>=24px). Measure every text string with ctx.measureText before sizing surrounding shapes or positioning near edges. Never overlap text or clip at canvas borders.
+- Never invent unverified metrics or contradict an equation with the wrong TRUE/FALSE stamp.
+- Include window.SOUND_EVENTS with the exact supplied plan. Never play audio in the page.
+
+RENDER CONTRACT:
+- Return a complete, self-contained HTML document with inline CSS and JS only. No external libraries, fonts, images, CDNs, or network requests. (Inter & JetBrains Mono and window.makeCinema are auto-inlined by the host!)
+- Define window.renderFrame = function(t) { ... } as a 100% pure deterministic function of t in [0, duration] (NO Math.random, NO Date.now, NO performance.now, NO frame-to-frame state). Call C.finish(t) last. Call window.renderFrame(0) once after defining it. Avoid ctx.filter inside loops.
 - Output ONLY the HTML document; no Markdown fences or commentary.`;
 
-const DIRECT_HTML_SYSTEM_PROMPT = `You are a world-class motion-graphics director and self-contained HTML animation engineer. Create one excellent explanatory motion-graphics scene directly from the supplied narration. Invent a coherent visual story that explains the narration through visible cause and effect; do not merely decorate subtitles or assemble a generic infographic.
+const DIRECT_HTML_SYSTEM_PROMPT = `You are a world-class motion-graphics director and creative Canvas 2D engineer. Create ONE razor-sharp, self-contained HTML5 <canvas> scene directly from the supplied narration.
+
+${CANVAS_CORE_API_DOC}
 
 ART DIRECTION:
-- Make a full-frame, layered 2.5D visual world with depth, perspective, tactile materials, controlled lighting, and deliberate camera language.
-- Choose one recognizable subject or visual metaphor specific to the narration. Carry it through the scene as it changes state, builds anticipation, reveals a consequence, and lands on a clear payoff.
-- VERTICAL SHORTS CENTER STAGE (MANDATORY): When format is vertical YouTube Shorts (1080x1920), the CENTER AREA (between y=350px and y=1450px) is the MAIN VISUAL STAGE. You MUST populate this center stage with rich, large, dynamic animated visual graphics, diagrams, illustrations, or physical mechanisms that explain the narration. NEVER leave the center screen empty with only text at the top and bottom! Top text is merely a brief title; bottom text is merely a caption; the visual core of the Short MUST actively live, animate, and evolve in the center stage throughout the entire scene!
-- SLOW, PROGRESSIVE PACING (NO FAST LOOPS): All motion, state transitions, and camera moves must be slow, calm, and deliberate. NEVER create rapid repeating loops, 1-3s CSS keyframe cycles, or modulo resets (e.g. 't % 2' or short looping spinners). Every motion should progress smoothly and steadily once across the full scene timeline.
-- CONTINUOUS MOTION UNTIL END (NEVER FREEZE): Visuals must continuously live, evolve, and maintain subtle active motion all the way to the very last second (t = duration). Do not end animations early or let elements freeze into static screenshots before narration finishes.
-- Advance the visual story in meaningful stages, usually every 3–5 seconds. Motion must explain the mechanism or emotional turn, not decorate it.
-- Use varied shot scales and compositions. Fill the canvas with a strong focal hierarchy, keeping important objects and text inside a 7% safe margin. Avoid underfilled frames, oversized empty regions, repeated central rings, tiny diagram clusters, unrelated panels, overlapping elements, and accidental text collisions.
-- Use rich but controlled contrast, a coherent topic-specific palette, and readable mobile-sized labels. Keep text sparse: at most one short label at once, up to six words. Never invent metrics or technical claims.
-- Plan only a few story-motivated SFX cues. Set window.SOUND_EVENTS to an array of {t,type,intensity,duration?} using only the available sound types in the guide. t is the visual impact/peak time. Never play audio in the page.
+- Invent the single most iconic, non-boxy visual metaphor for the narration — zero filler dashboards, zero DOM <div> cards, zero hud-panel/metric-row/backdrop-filter, zero arbitrary containers holding text.
+- Render everything on ONE full-bleed <canvas width="W" height="H"> inside #app using C = window.makeCinema(ctx, canvas.width, canvas.height).
+- Matte editorial polish, razor-sharp text (zero text glow, zero neon haze), short 3–6 word headlines with 1–2 accent words, <=5-word micro-captions, readable labels (>=24px), continuous camera movement and physical cause-and-effect motion across the whole timeline (no slide resets, no dead holds).
+- Opening frame t=0 must already be composed. Measure text with ctx.measureText before sizing/placing near edges (safe margins x: 90..W-90, y: 70..H-70; for 9:16 Shorts active stage y=350..1450).
+- Set window.SOUND_EVENTS to a sparse array of {t,type,intensity,duration?} (never play audio in the page).
 
-ANIMATION / RENDER CONTRACT:
-- Return a complete, self-contained HTML document with inline CSS and JavaScript only. No external libraries, fonts, images, CDNs, network requests, or audio playback.
-- Target the exact supplied canvas dimensions. Keep html/body block-level and the root visual container at that exact size; clip only intentional off-canvas artwork.
-- Expose window.renderFrame(seconds) as a deterministic seekable render of the whole scene. Puppeteer calls it independently for each frame, so never rely on wall-clock time, random values, previous frames, or autoplay state. CSS animations are allowed only when renderFrame can seek them deterministically.
-- Use smooth, intentional interpolation; no strobing, flashing, jitter, or uncontrolled shaking. Ensure the opening frame is already composed and the final frame resolves cleanly.
-- Check that DOM elements exist before manipulating them. Handle reduced content without throwing.
+RENDER CONTRACT:
+- Complete self-contained HTML document with inline CSS/JS only (no external scripts, fonts, CDNs, or network requests).
+- Expose deterministic window.renderFrame(t) (no Math.random, Date.now, or cross-frame state), call C.finish(t) last, call window.renderFrame(0) once at bottom, avoid ctx.filter in loops.
 - Output ONLY the HTML document; no Markdown fences or commentary.`;
+
+const VISUAL_CRITIQUE_PROMPT = `You are a ruthless motion-graphics Art Director (3Blue1Brown / Vox / Apple keynote bar).
+Evaluate this rendered 4x3 contact sheet (12 frames evenly spaced across the scene duration, left-to-right, top-to-bottom):
+1. **Originality & intuition** — Clear visual metaphor muted, or generic boxes/slides?
+2. **Matte taste & glow restraint** — Crisp matte polish, zero neon haze, zero text glow, balanced negative space?
+3. **Continuity & momentum** — One living visual canvas evolving smoothly, or disconnected resets/dead holds?
+4. **Edge clipping, overlaps, micro-text & factual check (CHECK ALL 4 BORDERS!)** — Call out ANY label clipped near left/right/top/bottom edges, colliding text/graphics, unreadable micro-text, empty frame 0, captions > 5 words, or factually wrong claims/stamps. Name exact frame numbers (0–11)!
+5. **Payoff punch** — Clear, balanced, razor-sharp ending?
+
+Score each 1–10 and list concrete, high-leverage fixes (under 400 words).`;
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
@@ -456,10 +459,15 @@ export class SceneHtmlGenerationService {
       return this.generateDirectHtml(sceneInput, deadlineAt);
     }
 
+    const htmlModels = Array.from(new Set(
+      [process.env.GEMINI_HTML_MODEL || process.env.GEMINI_MODEL, "gemini-3.8-flash", "gemini-3.6-flash"]
+        .filter((m): m is string => Boolean(m?.trim())),
+    ));
     let rawHtml: string;
     try {
       rawHtml = await this.createHtmlGemini().generateText(this.buildHtmlPrompt(sceneInput, storyboard), {
-        model: process.env.GEMINI_HTML_MODEL || process.env.GEMINI_MODEL || "gemini-3.8-flash",
+        model: htmlModels[0],
+        allowedModels: htmlModels,
         feature: "scene_html",
         temperature: 0.7,
         topP: 0.92,
@@ -494,9 +502,14 @@ export class SceneHtmlGenerationService {
     deadlineAt: number,
   ): Promise<SceneHtmlGenerationResult> {
     const sceneLabel = input.sceneId || "unknown scene";
+    const htmlModels = Array.from(new Set(
+      [process.env.GEMINI_HTML_MODEL || process.env.GEMINI_MODEL, "gemini-3.8-flash", "gemini-3.6-flash"]
+        .filter((m): m is string => Boolean(m?.trim())),
+    ));
     try {
       const rawHtml = await this.createHtmlGemini().generateText(this.buildDirectHtmlPrompt(input), {
-        model: process.env.GEMINI_HTML_MODEL || process.env.GEMINI_MODEL || "gemini-3.8-flash",
+        model: htmlModels[0],
+        allowedModels: htmlModels,
         feature: "scene_html_fallback",
         temperature: 0.7,
         topP: 0.92,
@@ -512,6 +525,70 @@ export class SceneHtmlGenerationService {
       console.error(`[SceneHTML] Direct HTML generation failed for ${sceneLabel}; AI scene rendering must stop.`, directHtmlError);
       throw new Error(`Storyboard and direct HTML generation failed for ${sceneLabel}: ${directHtmlError instanceof Error ? directHtmlError.message : String(directHtmlError)}`);
     }
+  }
+
+  async critiqueAndFixHtml(input: SceneHtmlGenerationInput & {
+    html: string;
+    contactSheetBase64: string;
+    runtimeErrors?: string[];
+    soundEvents?: SoundEvent[];
+  }): Promise<{ html: string; critique: string }> {
+    const duration = Math.min(Math.max(input.duration ?? 30, 1), 120);
+    const width = input.isShort ? 1080 : 1920;
+    const height = input.isShort ? 1920 : 1080;
+    const deadlineAt = Date.now() + SCENE_GENERATION_BUDGET_MS;
+    const image = { mimeType: "image/png", data: input.contactSheetBase64 };
+
+    const critique = await this.createHtmlGemini().generateText(
+      `${VISUAL_CRITIQUE_PROMPT}\n\nScene duration: ${duration.toFixed(2)}s (${width}x${height}).${
+        input.runtimeErrors?.length ? `\nRuntime JS errors detected:\n${input.runtimeErrors.join("\n")}` : ""
+      }`,
+      {
+        model: "gemini-3.5-flash-lite",
+        allowedModels: ["gemini-3.5-flash-lite", "gemini-3.1-flash-lite"],
+        feature: "scene_visual_critique",
+        temperature: 0.3,
+        maxOutputTokens: 1500,
+        maxAttempts: 2,
+        deadlineAt,
+        image,
+      },
+    );
+
+    const htmlModels = Array.from(new Set(
+      [process.env.GEMINI_HTML_MODEL || process.env.GEMINI_MODEL, "gemini-3.8-flash", "gemini-3.6-flash"]
+        .filter((m): m is string => Boolean(m?.trim())),
+    ));
+    const cleanCurrentHtml = input.html
+      .replace(/<style\s+id=["']mk-fonts["'][^>]*>[\s\S]*?<\/style>/gi, "")
+      .replace(/<script\s+id=["']mk-canvas-core["'][^>]*>[\s\S]*?<\/script>/gi, "");
+
+    const fixPrompt = `${HTML_SYSTEM_PROMPT}
+
+Attached is the rendered 4x3 contact sheet for this ${duration.toFixed(2)}s (${width}x${height}) scene, the Art Director's critique, and the current HTML.
+
+CRITIQUE:
+${critique}
+${input.runtimeErrors?.length ? `\nRUNTIME JS ERRORS TO FIX:\n${input.runtimeErrors.join("\n")}\n` : ""}
+CURRENT HTML:
+${cleanCurrentHtml}
+
+TASK: Fix EVERY runtime error, edge clip (keep ALL text strictly inside x: 90..${width - 90}, y: 70..${height - 70}), overlap, empty frame 0, tiny unreadable text, factual discrepancy, neon/glow excess, static stretch, or weak payoff visible in the frames or critique. Preserve the winning visual metaphor and window.SOUND_EVENTS. Output ONLY the complete raw HTML document.`;
+
+    const rawFixed = await this.createHtmlGemini().generateText(fixPrompt, {
+      model: htmlModels[0],
+      allowedModels: htmlModels,
+      feature: "scene_html_fix",
+      temperature: 0.55,
+      maxAttempts: 2,
+      deadlineAt,
+      image,
+    });
+    assertGeneratedHtml(rawFixed);
+    return {
+      html: sanitizeGeneratedHtml(rawFixed, { ...input, duration }, input.soundEvents),
+      critique,
+    };
   }
 
   private createDirectionGemini(): GeminiService {
@@ -710,8 +787,10 @@ function ensureSoundEventsHook(html: string, soundEvents: SoundEvent[]): string 
 function ensureHeadMetadata(html: string, input: Partial<SceneHtmlGenerationInput>): string {
   const width = input.isShort ? 1080 : 1920;
   const height = input.isShort ? 1920 : 1080;
-  // Reset body/html so flex-shrink never collapses the canvas before JS scaling runs.
-  const metadata = `<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><style>html,body{margin:0;padding:0;width:100vw;height:100vh;overflow:hidden;background:#090D16;display:block!important;flex-shrink:0!important;}body{min-width:${width}px;min-height:${height}px;position:relative;}#app{position:absolute;left:50%;top:50%;margin-left:-${width / 2}px;margin-top:-${height / 2}px;width:${width}px;height:${height}px;overflow:hidden;}</style>`;
+  // Reset body/html so flex-shrink never collapses the canvas before JS scaling runs, and inline offline fonts + matte Canvas 2D core.
+  const injectFonts = html.includes('id="mk-fonts"') ? '' : `<style id="mk-fonts">${CANVAS_FONTS_CSS}</style>`;
+  const injectCore = html.includes('id="mk-canvas-core"') ? '' : `<script id="mk-canvas-core">${CANVAS_CORE_JS}</script>`;
+  const metadata = `<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><style>html,body{margin:0;padding:0;width:100vw;height:100vh;overflow:hidden;background:#06080d;display:block!important;flex-shrink:0!important;}body{min-width:${width}px;min-height:${height}px;position:relative;}#app{position:absolute;left:50%;top:50%;margin-left:-${width / 2}px;margin-top:-${height / 2}px;width:${width}px;height:${height}px;overflow:hidden;}</style>${injectFonts}${injectCore}`;
 
   if (/<head[\s\S]*?>/i.test(html)) {
     return html.replace(/<head[\s\S]*?>/i, match => `${match}${metadata}`);
@@ -830,6 +909,8 @@ function ensureRenderFrameHook(html: string, duration?: number): string {
       try {
         originalRenderFrame(s);
       } catch (err) {
+        window.__RENDER_ERRORS = window.__RENDER_ERRORS || [];
+        window.__RENDER_ERRORS.push(err && err.message ? err.message : String(err));
         console.error("AI renderFrame error:", err);
       }
     }

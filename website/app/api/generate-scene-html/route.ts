@@ -18,6 +18,29 @@ export async function POST(request: NextRequest) {
     console.log(`[SceneHTML] Generating scene ${sceneId || "unknown"} through the project rate limiter.`);
 
     const service = new SceneHtmlGenerationService();
+    if (body.mode === "critique-and-fix") {
+      const html = typeof body.html === "string" ? body.html : "";
+      const contactSheetBase64 = typeof body.contactSheetBase64 === "string" ? body.contactSheetBase64 : "";
+      if (!html.trim() || !contactSheetBase64.trim() || contactSheetBase64.length > 6_000_000) {
+        return NextResponse.json({ error: "Valid html and contactSheetBase64 (<6MB) are required" }, { status: 400 });
+      }
+      const fixed = await service.critiqueAndFixHtml({
+        html,
+        contactSheetBase64,
+        runtimeErrors: Array.isArray(body.runtimeErrors)
+          ? body.runtimeErrors.filter((e: unknown): e is string => typeof e === "string").slice(0, 10)
+          : undefined,
+        soundEvents: Array.isArray(body.soundEvents) ? body.soundEvents : undefined,
+        narration,
+        isShort: body.isShort === true,
+        sceneId,
+        sceneTitle: typeof body.sceneTitle === "string" ? body.sceneTitle : undefined,
+        duration: typeof body.duration === "number" ? body.duration : undefined,
+      });
+      console.log(`[SceneHTML] Scene ${sceneId || "unknown"} visual critique + fix completed.`);
+      return NextResponse.json(fixed);
+    }
+
     const generatedScene = await service.generateScene({
       narration,
       isShort: body.isShort === true,

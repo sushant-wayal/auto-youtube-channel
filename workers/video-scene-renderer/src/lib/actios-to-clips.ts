@@ -375,13 +375,83 @@ export class ClipsRenderService {
       console.warn(`[SceneRender] Scene ${scene.id} used Gemini's direct HTML fallback after storyboard generation failed.`);
     }
 
+    let finalHtml = data.html;
+    if (process.env.SCENE_VISUAL_CRITIQUE !== "0") {
+      finalHtml = await this.runVisualCritiqueFix(scene, duration, data.html, data.soundEvents);
+    }
+
     return {
-      html: data.html,
+      html: finalHtml,
       soundEvents: data.soundEvents,
       // AI scenes often render a long looping/timeline visual. Let assembly
       // choose the final length from narration audio instead of visual length.
       animationStopTime: -1,
     };
+  }
+
+  private async runVisualCritiqueFix(
+    scene: SceneIR,
+    duration: number,
+    initialHtml: string,
+    soundEvents?: SoundEvent[],
+  ): Promise<string> {
+    const width = this.isShort ? 1080 : 1920;
+    const height = this.isShort ? 1920 : 1080;
+    try {
+      const sheet = await this.videoRenderer.captureContactSheet({
+        html: initialHtml,
+        width,
+        height,
+        duration,
+      });
+      const releaseTicket = await acquireSceneHtmlTicket(`${this.jobId}/${scene.id}/fix`);
+      let response: Response;
+      try {
+        response = await fetch(`${this.websiteDomain}/api/generate-scene-html`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            mode: "critique-and-fix",
+            sceneId: scene.id,
+            sceneTitle: scene.sceneTitle,
+            narration: scene.narration || "",
+            duration,
+            isShort: this.isShort,
+            allowEmptyNarration: true,
+            html: initialHtml,
+            contactSheetBase64: sheet.base64Png,
+            runtimeErrors: sheet.runtimeErrors,
+            soundEvents,
+          }),
+          signal: AbortSignal.timeout(270_000),
+        });
+      } finally {
+        await releaseTicket();
+      }
+      if (!response.ok) {
+        console.warn(`[SceneRender] Visual critique/fix skipped for ${scene.id} (HTTP ${response.status}); using initial HTML.`);
+        return initialHtml;
+      }
+      const fixed = await response.json() as { html?: string };
+      if (!fixed.html) return initialHtml;
+
+      // Keep the original HTML if the rewrite introduces runtime JS errors.
+      const check = await this.videoRenderer.captureContactSheet({
+        html: fixed.html,
+        width,
+        height,
+        duration,
+      });
+      if (check.runtimeErrors.length > 0 && sheet.runtimeErrors.length === 0) {
+        console.warn(`[SceneRender] Visual fix introduced JS error for ${scene.id} (${check.runtimeErrors[0]}); keeping initial HTML.`);
+        return initialHtml;
+      }
+      console.error(`✨ Visual critique + fix applied for scene ${scene.id}.`);
+      return fixed.html;
+    } catch (err) {
+      console.warn(`[SceneRender] Visual critique/fix failed for ${scene.id}; keeping initial HTML.`, err);
+      return initialHtml;
+    }
   }
 
   private getSceneActions(

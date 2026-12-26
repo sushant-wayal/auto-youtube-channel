@@ -63,6 +63,15 @@ function normalizeSoundEvents(raw: unknown, duration: number): SoundEvent[] {
   return accepted;
 }
 
+function minimalBrowserEnv(): Record<string, string> {
+  const keys = ["PATH", "HOME", "TMPDIR", "TEMP", "TMP", "SystemRoot", "USERPROFILE", "LOCALAPPDATA", "APPDATA"];
+  const env: Record<string, string> = {};
+  for (const k of keys) {
+    if (process.env[k]) env[k] = process.env[k] as string;
+  }
+  return env;
+}
+
 export class HtmlToVideoService {
   async render(opts: RenderOptions): Promise<{ soundEvents: SoundEvent[] }> {
     const { html, width, height, fps, duration, output, soundEvents: plannedSoundEvents } = opts;
@@ -75,87 +84,181 @@ export class HtmlToVideoService {
 
     const browser = await puppeteer.launch({
       headless: true,
-      args: ["--no-sandbox", "--disable-setuid-sandbox"]
+      args: ["--no-sandbox", "--disable-setuid-sandbox", "--disable-dev-shm-usage"],
+      env: minimalBrowserEnv(),
     });
 
-    const page = await browser.newPage();
-    await page.setViewport({ width, height });
+    const pageErrors: string[] = [];
+    try {
+      const page = await browser.newPage();
+      await page.setViewport({ width, height });
+      await page.setRequestInterception(true);
+      page.on("request", (req) => {
+        const u = req.url();
+        if (u.startsWith("data:") || u.startsWith("about:") || u.startsWith("blob:")) req.continue();
+        else req.abort();
+      });
+      // Attach before setContent so load-time errors are captured cleanly instead of throwing inside an event handler.
+      page.on("pageerror", (err: unknown) => {
+        const message = typeof err === "object" && err !== null && "message" in err
+          ? String((err as { message: unknown }).message)
+          : String(err);
+        pageErrors.push(message);
+      });
 
-    await page.setContent(html, { waitUntil: "load" });
-    await page.waitForFunction(
-      "typeof document === 'undefined' || !document.fonts || document.fonts.status === 'loaded'"
-    );
-
-    // Freeze CSS keyframes so they do not auto-play on wall-clock time
-    await page.addStyleTag({
-      content: `* { animation-play-state: paused !important; }`
-    });
-
-    await page.evaluate(() => {
-      // @ts-ignore
-      if (typeof window.renderFrame !== "function") {
-        // @ts-ignore
-        window.renderFrame = () => { };
-      }
-    });
-
-    // Extract sound events embedded in HTML by Gemini (window.SOUND_EVENTS)
-    const embeddedSoundEvents = await page.evaluate(() => {
-      // @ts-ignore
-      const raw = window.SOUND_EVENTS;
-      if (!Array.isArray(raw)) return [];
-      return raw;
-    }).catch(() => []);
-    const soundEvents = plannedSoundEvents !== undefined
-      ? normalizeSoundEvents(plannedSoundEvents, duration)
-      : normalizeSoundEvents(embeddedSoundEvents, duration);
-
-    // crash early if renderer JS errors
-    page.on("pageerror", (err: any) => {
-      const message = typeof err === "object" && err !== null && "message" in err
-        ? (err as { message: string }).message
-        : String(err);
-      throw new Error("Scene JS error: " + message);
-    });
-
-    console.error(`🎥 Starting frame rendering: ${totalFrames} frames at ${fps} fps (found ${soundEvents.length} SFX events)`);
-
-    for (let frame = 0; frame < totalFrames; frame++) {
-      const time = frame / fps;
-
-      await page.evaluate((t: number) => {
-        // @ts-ignore
-        window.renderFrame(t);
-
-        // Force Web Animations API seeking to exact millisecond t * 1000
-        // @ts-ignore
-        if (typeof document !== 'undefined' && document.getAnimations) {
-          // @ts-ignore
-          document.getAnimations().forEach((anim: any) => {
-            try {
-              anim.pause();
-              anim.currentTime = t * 1000;
-            } catch (e) {}
-          });
-        }
-      }, time);
-
-      const framePath = path.join(
-        framesDir,
-        `frame_${String(frame).padStart(5, "0")}.png`
+      await page.setContent(html, { waitUntil: "load" });
+      await page.waitForFunction(
+        "typeof document === 'undefined' || !document.fonts || document.fonts.status === 'loaded'"
       );
 
-      await page.screenshot({ path: framePath });
-      opts.onFrameProgress?.(frame + 1, totalFrames);
+      // Freeze CSS keyframes so they do not auto-play on wall-clock time
+      await page.addStyleTag({
+        content: `* { animation-play-state: paused !important; }`
+      });
+
+      await page.evaluate(() => {
+        // @ts-ignore
+        if (typeof window.renderFrame !== "function") {
+          // @ts-ignore
+          window.renderFrame = () => { };
+        }
+      });
+
+      // Extract sound events embedded in HTML by Gemini (window.SOUND_EVENTS)
+      const embeddedSoundEvents = await page.evaluate(() => {
+        // @ts-ignore
+        const raw = window.SOUND_EVENTS;
+        if (!Array.isArray(raw)) return [];
+        return raw;
+      }).catch(() => []);
+      const soundEvents = plannedSoundEvents !== undefined
+        ? normalizeSoundEvents(plannedSoundEvents, duration)
+        : normalizeSoundEvents(embeddedSoundEvents, duration);
+
+      console.error(`🎥 Starting frame rendering: ${totalFrames} frames at ${fps} fps (found ${soundEvents.length} SFX events)`);
+
+      for (let frame = 0; frame < totalFrames; frame++) {
+        const time = frame / fps;
+
+        await page.evaluate((t: number) => {
+          // @ts-ignore
+          window.renderFrame(t);
+
+          // Force Web Animations API seeking to exact millisecond t * 1000
+          // @ts-ignore
+          if (typeof document !== 'undefined' && document.getAnimations) {
+            // @ts-ignore
+            document.getAnimations().forEach((anim: any) => {
+              try {
+                anim.pause();
+                anim.currentTime = t * 1000;
+              } catch (e) {}
+            });
+          }
+        }, time);
+
+        if (pageErrors.length > 0) {
+          throw new Error("Scene JS error: " + pageErrors[0]);
+        }
+
+        const framePath = path.join(
+          framesDir,
+          `frame_${String(frame).padStart(5, "0")}.png`
+        );
+
+        await page.screenshot({ path: framePath });
+        opts.onFrameProgress?.(frame + 1, totalFrames);
+      }
+
+      const renderErrors = await page.evaluate(() => (window as any).__RENDER_ERRORS || []).catch(() => []);
+      if (pageErrors.length > 0 || (Array.isArray(renderErrors) && renderErrors.length > 0)) {
+        throw new Error("Scene JS error: " + [...pageErrors, ...renderErrors][0]);
+      }
+
+      await browser.close();
+      await this.encodeVideo(framesDir, fps, output, duration, opts.onEncodeProgress);
+      fs.rmSync(framesDir, { recursive: true, force: true });
+      return { soundEvents };
+    } catch (err) {
+      await browser.close().catch(() => {});
+      fs.rmSync(framesDir, { recursive: true, force: true });
+      throw err;
     }
+  }
 
-    await browser.close();
+  /** Sample 12 frames (4x3 PNG contact sheet) and collect JS/render errors without doing a full render. */
+  async captureContactSheet(opts: {
+    html: string;
+    width: number;
+    height: number;
+    duration: number;
+  }): Promise<{ base64Png: string; runtimeErrors: string[] }> {
+    const { html, width, height, duration } = opts;
+    const sheetDir = path.resolve(`.sheet_tmp_${Date.now()}`);
+    const outSheet = path.join(sheetDir, "sheet.png");
+    fs.mkdirSync(sheetDir, { recursive: true });
 
-    await this.encodeVideo(framesDir, fps, output, duration, opts.onEncodeProgress);
+    const browser = await puppeteer.launch({
+      headless: true,
+      args: ["--no-sandbox", "--disable-setuid-sandbox", "--disable-dev-shm-usage"],
+      env: minimalBrowserEnv(),
+    });
+    const runtimeErrors: string[] = [];
+    try {
+      const page = await browser.newPage();
+      await page.setViewport({ width, height });
+      await page.setRequestInterception(true);
+      page.on("request", (req) => {
+        const u = req.url();
+        if (u.startsWith("data:") || u.startsWith("about:") || u.startsWith("blob:")) req.continue();
+        else req.abort();
+      });
+      page.on("pageerror", (err: unknown) => {
+        const msg = typeof err === "object" && err !== null && "message" in err
+          ? String((err as { message: unknown }).message)
+          : String(err);
+        runtimeErrors.push(msg);
+      });
+      await page.setContent(html, { waitUntil: "load" });
+      await page.waitForFunction(
+        "typeof document === 'undefined' || !document.fonts || document.fonts.status === 'loaded'"
+      );
+      await page.addStyleTag({ content: `* { animation-play-state: paused !important; }` });
 
-    fs.rmSync(framesDir, { recursive: true, force: true });
+      const count = 12;
+      const cellW = height > width ? 270 : 480;
+      const cellH = height > width ? 480 : 270;
+      for (let i = 0; i < count; i++) {
+        const t = (i / (count - 1)) * Math.max(0.05, duration - 0.05);
+        await page.evaluate((sec: number) => {
+          // @ts-ignore
+          if (typeof window.renderFrame === "function") window.renderFrame(sec);
+        }, t);
+        await page.screenshot({ path: path.join(sheetDir, `s_${String(i).padStart(2, "0")}.png`), type: "png" });
+      }
+      const hookErrors = await page.evaluate(() => (window as any).__RENDER_ERRORS || []).catch(() => []);
+      if (Array.isArray(hookErrors)) runtimeErrors.push(...hookErrors.map(String));
 
-    return { soundEvents };
+      await new Promise<void>((resolve, reject) => {
+        const ff = spawn(ffmpegInstaller.path, [
+          "-hide_banner", "-y",
+          "-framerate", "1",
+          "-i", path.join(sheetDir, "s_%02d.png"),
+          "-vf", `scale=${cellW}:${cellH},tile=4x3`,
+          "-frames:v", "1",
+          outSheet,
+        ], { stdio: "ignore" });
+        ff.on("error", reject);
+        ff.on("close", code => code === 0 ? resolve() : reject(new Error(`contact sheet ffmpeg exit ${code}`)));
+      });
+      return {
+        base64Png: fs.readFileSync(outSheet).toString("base64"),
+        runtimeErrors,
+      };
+    } finally {
+      await browser.close().catch(() => {});
+      fs.rmSync(sheetDir, { recursive: true, force: true });
+    }
   }
 
   private encodeVideo(

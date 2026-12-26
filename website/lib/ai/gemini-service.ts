@@ -18,6 +18,10 @@ export interface GeminiConfig {
     timeoutMs?: number;
     /** Absolute deadline for a multi-call operation, used to bound queue and retry waits. */
     deadlineAt?: number;
+    /** Restrict fallback strictly to these models instead of appending DEFAULT_CANDIDATE_MODELS. */
+    allowedModels?: string[];
+    /** Optional inline image attachment for multimodal calls (e.g. visual critique PNG). */
+    image?: { mimeType: string; data: string };
 }
 
 export interface GeminiServiceOptions {
@@ -76,7 +80,10 @@ class GeminiService {
         const MAX_DELAY_MS = 20_000;
 
         const candidateModels = Array.from(new Set(
-            [config?.model, ...DEFAULT_CANDIDATE_MODELS]
+            (config?.allowedModels?.length
+                ? config.allowedModels
+                : [config?.model, ...DEFAULT_CANDIDATE_MODELS]
+            )
                 .map((model) => model?.trim())
                 .filter((model): model is string => Boolean(model)),
         ));
@@ -114,9 +121,13 @@ class GeminiService {
                     `🧠 Gemini text generation [${modelName}] (attempt ${attempt}/${maxAttempts})`
                 );
 
+                const contents = config?.image
+                    ? [{ text: prompt }, { inlineData: config.image }]
+                    : prompt;
+
                 const result = await this.genAI.models.generateContent({
                     model: modelName,
-                    contents: prompt,
+                    contents,
                     config: {
                         temperature: config?.temperature,
                         maxOutputTokens: config?.maxOutputTokens,
