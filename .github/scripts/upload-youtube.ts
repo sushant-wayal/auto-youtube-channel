@@ -19,6 +19,8 @@ import {
     setMetadata,
 } from './utils/status-updater';
 import { SeriesManager } from '../../shared/services/series-manager';
+import { validateBenchmarkResult } from '../../shared/services/proof-engine';
+import fs from 'fs';
 
 interface ScriptData {
     script: {
@@ -167,13 +169,23 @@ async function uploadVideo(videoUrl: string, scriptData: string, thumbnailUrl?: 
             substeps: buildUploadSubsteps('init', existingCp?.youtubeId ? 85 : 0, hasThumb),
         }, { force: true });
 
+        let description = data.script.description;
+        if (fs.existsSync('benchmark-result.json')) {
+            try {
+                const proof = validateBenchmarkResult(JSON.parse(fs.readFileSync('benchmark-result.json', 'utf8')));
+                if (proof) {
+                    const summary = proof.metrics.map(m => `${m.name}: ${m.value} ${m.unit}`).join(', ');
+                    description += `\n\nMeasured benchmark (${proof.title}): ${summary}\nMethod: ${proof.method} (${proof.environment.runtime}, ${proof.environment.cpus} CPU, ${proof.environment.memoryLimitMb} MB RAM).`;
+                }
+            } catch {}
+        }
         const hasIntro = config.branding.enableIntroOutro;
         const hasOutro = config.branding.enableIntroOutro;
         const result = await uploadToYouTube({
             videoUrl,
             isShort: false,
             title: videoTitle,
-            description: data.script.description,
+            description,
             tags: data.script.tags,
             thumbnailUrl: thumbnailUrl || undefined,
             privacyStatus: 'private',

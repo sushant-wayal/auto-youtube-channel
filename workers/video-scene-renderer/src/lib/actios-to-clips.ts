@@ -12,6 +12,7 @@ import type { SoundEvent } from '../../../../workers/video-assembler/src/lib/ass
 import type { WordTiming } from '../../../../shared/services/scene-timings-store';
 import { loadVideoStoryboard, saveVideoStoryboard, type StoredVideoStoryboard } from '../../../../shared/services/storyboard-store';
 import { estimateRunQuota } from '../../../../shared/config/llm-models';
+import type { BenchmarkResult } from '../../../../shared/services/proof-engine';
 
 export const SCENE_AUDIO_PAD_SECONDS = 0.05;
 
@@ -53,6 +54,7 @@ export class ClipsRenderService {
   private websiteDomain: string;
   private measuredDurations?: Array<number | null | undefined>;
   private wordTimingsByScene?: Array<WordTiming[] | undefined>;
+  private proofResult?: BenchmarkResult | null;
   private onProgress?: (event: SceneRenderProgressEvent) => void | Promise<void>;
 
   constructor(
@@ -64,6 +66,7 @@ export class ClipsRenderService {
       websiteDomain?: string;
       measuredDurations?: Array<number | null | undefined>;
       wordTimingsByScene?: Array<WordTiming[] | undefined>;
+      proofResult?: BenchmarkResult | null;
       onProgress?: (event: SceneRenderProgressEvent) => void | Promise<void>;
     }
   ) {
@@ -74,6 +77,7 @@ export class ClipsRenderService {
     this.websiteDomain = options?.websiteDomain || "http://localhost:3000";
     this.measuredDurations = options?.measuredDurations;
     this.wordTimingsByScene = options?.wordTimingsByScene;
+    this.proofResult = options?.proofResult;
     this.onProgress = options?.onProgress;
     this.cloudinaryService = CloudinaryService.getInstance();
     this.htmlRenderer = new SceneHtmlRenderer();
@@ -481,6 +485,7 @@ export class ClipsRenderService {
           isShort: this.isShort,
           isFinalScene: Boolean(isFinalScene),
           allowEmptyNarration: true,
+          ...(this.proofResult ? { proofResult: this.proofResult } : {}),
           ...(wordTimings && wordTimings.length > 0 ? { wordTimings } : {}),
           ...(sceneBoard ? { videoStoryboard: sceneBoard } : {}),
           ...(videoStoryboard ? {

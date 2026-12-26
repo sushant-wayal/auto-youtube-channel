@@ -3,6 +3,7 @@ import { SceneIR } from './types';
 import { config, validateConfig } from '../../../shared/config';
 import type { SoundEvent } from '../../video-assembler/src/lib/assests/sfx-mixer';
 import type { WordTiming } from '../../../shared/services/scene-timings-store';
+import type { BenchmarkResult } from '../../../shared/services/proof-engine';
 import path from 'path';
 
 export type { SceneRenderProgressEvent };
@@ -20,6 +21,7 @@ export async function renderScenes({
     videoId,
     measuredDurations,
     wordTimingsByScene,
+    proofResult,
     onProgress,
 }: {
     scenes: SceneIR[];
@@ -27,6 +29,7 @@ export async function renderScenes({
     videoId: string;
     measuredDurations?: Array<number | null | undefined>;
     wordTimingsByScene?: Array<WordTiming[] | undefined>;
+    proofResult?: BenchmarkResult | null;
     onProgress?: (event: SceneRenderProgressEvent) => void | Promise<void>;
 }): Promise<{ urls: string[]; timings: number[]; animationStopTimes: number[]; perSceneSoundEvents: SoundEvent[][] }> {
     const renderMethod = config.sceneRendering.method === 'ai' ? 'ai' : 'code';
@@ -40,6 +43,7 @@ export async function renderScenes({
         websiteDomain: config.website.domain,
         measuredDurations,
         wordTimingsByScene,
+        proofResult,
         onProgress,
     });
     return service.renderScenes(width, height, fps, outputDir);

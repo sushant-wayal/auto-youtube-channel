@@ -264,6 +264,7 @@ def run_batch(config_path: str) -> None:
     raw_init_kwargs = cfg.get("initKwargs") or {}
     init_kwargs = resolve_init_kwargs(raw_init_kwargs)
     speed = float(cfg.get("speed") or 1.0)
+    nfe_step = max(4, min(64, int(cfg.get("nfeStep") or 32)))
     verify_whisper = bool(cfg.get("verifyWhisper", True))
     whisper_model_name = cfg.get("whisperModel") or "base.en"
     tasks = cfg["tasks"]
@@ -319,6 +320,7 @@ def run_batch(config_path: str) -> None:
                     ref_text=ref_text,
                     gen_text=chunk_text,
                     speed=speed,
+                    nfe_step=nfe_step,
                     seed=seed,
                 )
                 wav_arr = np.asarray(wav, dtype=np.float32)

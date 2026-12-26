@@ -7,6 +7,8 @@ import { renderScenes, SceneRenderProgressEvent } from '../../workers/video-scen
 import { validateConfig } from '../../shared/config';
 import { classifyPipelineError } from '../../shared/progress/error-classifier';
 import { loadSceneTimings } from '../../shared/services/scene-timings-store';
+import { validateBenchmarkResult, type BenchmarkResult } from '../../shared/services/proof-engine';
+import fs from 'fs';
 import type { UnitProgress } from '../../shared/progress/types';
 import {
     closeProgressTracker,
@@ -347,12 +349,21 @@ async function renderVideoScenes(videoId: string, scriptData: string) {
         const timedCount = measuredDurations.filter((d): d is number => typeof d === 'number' && d > 0).length;
         console.error(`⏱️ Loaded measured voiceover timings for ${timedCount}/${total} scenes`);
 
+        let proofResult: BenchmarkResult | null = null;
+        if (fs.existsSync('benchmark-result.json')) {
+            try {
+                proofResult = validateBenchmarkResult(JSON.parse(fs.readFileSync('benchmark-result.json', 'utf8')));
+                if (proofResult) console.error(`🧪 Loaded verified benchmark proof: "${proofResult.title}" (${proofResult.metrics.length} metrics)`);
+            } catch {}
+        }
+
         const result = await renderScenes({
             scenes,
             isShort: false,
             videoId,
             measuredDurations,
             wordTimingsByScene,
+            proofResult,
             onProgress: handleProgress,
         });
 

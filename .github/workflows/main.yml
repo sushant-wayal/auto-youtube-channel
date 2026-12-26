@@ -9,14 +9,72 @@ on:
         description: 'Custom video idea (optional - will use random from list if not provided)'
         required: false
         type: string
+      dry_run:
+        description: 'Dry run using this branch website code locally (no queue pop, no YouTube upload, no prod Redis/Cloudinary; saves video artifact)'
+        required: false
+        default: false
+        type: boolean
   # schedule:
   #   - cron: '23 0 * * *'  # Run daily at 0:23 AM UTC, 05:53 AM IST - adjust as needed
 
 jobs:
+  # Offline dry-run job: zero queue pop, zero YouTube upload, zero prod Redis/Cloudinary writes.
+  # Uses this branch's website/ code directly (no Vercel preview URL, so prod data cannot leak).
+  dry-run:
+    name: Pipeline Dry Run (Local Branch Code)
+    if: github.event.inputs.dry_run == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions: {}
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: 'npm'
+
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ffmpeg \
+            libnss3 libatk1.0-0 libatk-bridge2.0-0 libcups2 \
+            libxkbcommon0 libxcomposite1 libxrandr2 libgbm1 \
+            libpangocairo-1.0-0 libasound2t64
+
+      - name: Install dependencies
+        run: npm install
+
+      - name: Run local dry-run pipeline (no prod secrets)
+        env:
+          PIPELINE_DRY_RUN: '1'
+          VOICEOVER_PROVIDER: f5
+          SCENE_RENDER_METHOD: ai
+          F5_NFE_STEP: ${{ vars.F5_NFE_STEP }}
+        run: |
+          npx tsx --tsconfig website/tsconfig.json .github/scripts/dry-run.ts --mode short --audio fixtures --clips html --fps 15
+
+      - name: Upload dry-run video & baseline artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: dry-run-video-${{ github.run_id }}
+          path: |
+            out/**/*.mp4
+            out/baseline.json
+            contact-sheets/**/*.png
+          if-no-files-found: ignore
+          retention-days: 7
+
   # Resolve dynamic pipeline settings once. Redis is authoritative; repository
   # variables are used only when Redis is unavailable or has no valid value.
   pipeline-settings:
     name: Resolve Pipeline Settings
+    if: github.event.inputs.dry_run != 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 5
     outputs:
@@ -252,6 +310,7 @@ jobs:
           F5_VOCAB_FILE: ${{ vars.F5_VOCAB_FILE }}
           F5_SPEED_LONGFORM: ${{ vars.F5_SPEED_LONGFORM }}
           F5_SPEED_SHORT: ${{ vars.F5_SPEED_SHORT }}
+          F5_NFE_STEP: ${{ vars.F5_NFE_STEP }}
           SCRIPT_DATA: ${{ needs.generate-script.outputs.script_data }}
           WEBSITE_DOMAIN: ${{ vars.WEBSITE_DOMAIN }}
           PIPELINE_WEBHOOK_SECRET: ${{ secrets.PIPELINE_WEBHOOK_SECRET }}
@@ -261,10 +320,11 @@ jobs:
         run: |
           npx tsx .github/scripts/generate-voiceover.ts "${{ needs.generate-script.outputs.video_id }}" >> $GITHUB_OUTPUT
 
-  # Step 3: Render scenes using measured voiceover durations & word timings from Redis
+  # Step 3: Render scenes using measured voiceover durations, word timings & verified proof results
   render-scenes:
     name: Render Video Scenes
-    needs: [generate-script, generate-voiceover, pipeline-settings]
+    needs: [generate-script, generate-voiceover, pipeline-settings, run-benchmark]
+    if: always() && needs.generate-script.result == 'success' && needs.generate-voiceover.result == 'success' && needs.pipeline-settings.result == 'success' && github.event.inputs.dry_run != 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 120
     outputs:
@@ -293,6 +353,13 @@ jobs:
 
       - name: Install dependencies
         run: npm install
+
+      - name: Download verified benchmark result
+        uses: actions/download-artifact@v4
+        continue-on-error: true
+        with:
+          name: benchmark-result-${{ github.run_id }}
+          path: .
 
       - name: Render scenes
         id: scenes
@@ -421,8 +488,8 @@ jobs:
   # Continue even if thumbnail generation fails; upload without thumbnail.
   upload-youtube:
     name: Upload to YouTube
-    needs: [generate-script, assemble-video, generate-thumbnail]
-    if: always() && needs.generate-script.result == 'success' && needs.assemble-video.result == 'success'
+    needs: [generate-script, assemble-video, generate-thumbnail, run-benchmark]
+    if: always() && needs.generate-script.result == 'success' && needs.assemble-video.result == 'success' && github.event.inputs.dry_run != 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 30
     outputs:
@@ -440,6 +507,13 @@ jobs:
 
       - name: Install dependencies
         run: npm install
+
+      - name: Download verified benchmark result
+        uses: actions/download-artifact@v4
+        continue-on-error: true
+        with:
+          name: benchmark-result-${{ github.run_id }}
+          path: .
 
       - name: Upload to YouTube
         id: upload
@@ -595,6 +669,7 @@ jobs:
           F5_VOCAB_FILE: ${{ vars.F5_VOCAB_FILE }}
           F5_SPEED_LONGFORM: ${{ vars.F5_SPEED_LONGFORM }}
           F5_SPEED_SHORT: ${{ vars.F5_SPEED_SHORT }}
+          F5_NFE_STEP: ${{ vars.F5_NFE_STEP }}
           WEBSITE_DOMAIN: ${{ vars.WEBSITE_DOMAIN }}
           PIPELINE_WEBHOOK_SECRET: ${{ secrets.PIPELINE_WEBHOOK_SECRET }}
           SCENE_RENDER_METHOD: ${{ needs.pipeline-settings.outputs.scene_render_method }}
@@ -618,7 +693,7 @@ jobs:
   shorts-status-update:
     name: Update Shorts Status
     needs: [generate-script, shorts-matrix-setup, process-short]
-    if: always() && needs.generate-script.result == 'success' && needs.shorts-matrix-setup.outputs.short_indices != '[]'
+    if: always() && github.event.inputs.dry_run != 'true' && needs.generate-script.result == 'success' && needs.shorts-matrix-setup.outputs.short_indices != '[]'
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
@@ -675,7 +750,7 @@ jobs:
   link-shorts-to-longform:
     name: Link Shorts to Long-form
     needs: [generate-script, upload-youtube, process-short]
-    if: always() && needs.generate-script.result == 'success' && needs.upload-youtube.result == 'success'
+    if: always() && github.event.inputs.dry_run != 'true' && needs.generate-script.result == 'success' && needs.upload-youtube.result == 'success'
     runs-on: ubuntu-latest
     timeout-minutes: 15
 
@@ -719,7 +794,7 @@ jobs:
     name: Pipeline Summary
     needs: [pipeline-settings, populate-ideas, generate-script, render-scenes, generate-voiceover, assemble-video, upload-youtube, shorts-matrix-setup, process-short, generate-thumbnail, link-shorts-to-longform]
     runs-on: ubuntu-latest
-    if: always()
+    if: always() && github.event.inputs.dry_run != 'true'
     
     steps:
       - name: Output summary

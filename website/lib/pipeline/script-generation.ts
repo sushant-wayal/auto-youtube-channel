@@ -256,7 +256,7 @@ REQUIRED JSON SCHEMA
   "title": "High-CTR YouTube title (<= 100 chars, ideal 50-70 chars)",
   "description": "2-3 sentence YouTube description",
   "tags": ["tag1", "tag2", "tag3"],
-  "benchmarkProposal": null, // OPTIONAL: only for topics suited to a pure offline Node.js micro-benchmark (no network/DB). Shape: { "language": "node", "title": "...", "method": "...", "code": "prints JSON array [{name,value,unit}]" }
+  "benchmarkProposal": null, // OPTIONAL: only for topics suited to a pure offline Node.js micro-benchmark (no network/DB). Do NOT speak invented benchmark numbers in narration — say "let's measure it" so visuals display the real CI numbers. Shape: { "language": "node", "title": "...", "method": "...", "code": "prints JSON array [{name,value,unit}]" }
   "scenes": [
     {
       "id": "scene-1",

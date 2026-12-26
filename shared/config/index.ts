@@ -30,6 +30,7 @@ export const config = {
             model: process.env.F5_MODEL || '',
             ckptFile: process.env.F5_CKPT_FILE || '',
             vocabFile: process.env.F5_VOCAB_FILE || '',
+            nfeStep: Number(process.env.F5_NFE_STEP || 32) || 32,
         },
     },
     redis: {

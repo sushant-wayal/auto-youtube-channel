@@ -6,6 +6,8 @@
 import fsPromises from 'fs/promises';
 import fs from 'fs';
 import path from 'path';
+import { spawn } from 'child_process';
+import ffmpegInstaller from '@ffmpeg-installer/ffmpeg';
 import { runFFmpeg, getVideoDuration, checkFFmpeg } from './ffmpeg-utils';
 import { Readable } from 'stream';
 import { pipeline } from 'stream/promises';
@@ -809,17 +811,17 @@ export class VideoAssemblyService {
         console.error(`  Narration duration: ${narrationDuration.toFixed(2)}s`);
         console.error(`  Total video duration: ${videoDuration.toFixed(2)}s`);
 
-        // Sidechain-duck looped BGM under speech, then normalize to YouTube's -14 LUFS target.
-        // TP=-2.0 leaves headroom so the subsequent AAC mux stays <= -1.5 dBTP.
+        // 1. Mix narration + sidechain-ducked BGM to a lossless intermediate WAV.
+        const preNormPath = path.join(path.dirname(outputPath), 'mixed_pre_norm.wav');
         const filterComplex =
             `[0:a]aresample=48000,aformat=channel_layouts=stereo,asplit=2[voice_main][voice_sc];` +
             `[1:a]aloop=loop=-1:size=2e+09,atrim=0:${videoDuration},aresample=48000,aformat=channel_layouts=stereo,volume=0.22[music_raw];` +
             `[music_raw][voice_sc]sidechaincompress=threshold=0.03:ratio=6:attack=25:release=350[music_ducked];` +
-            `[voice_main][music_ducked]amix=inputs=2:duration=first:dropout_transition=0,volume=2,loudnorm=I=-14:TP=-2.0:LRA=11[out]`;
+            `[voice_main][music_ducked]amix=inputs=2:duration=first:dropout_transition=0,volume=2[out]`;
 
         await runFFmpeg({
             inputs: [narrationPath, musicPath],
-            output: outputPath,
+            output: preNormPath,
             onProgress,
             args: [
                 '-threads', '1',
@@ -831,7 +833,59 @@ export class VideoAssemblyService {
             ],
         });
 
-        console.error(`  ✓ Audio mastering complete (sidechain ducking + -14 LUFS loudnorm)`);
+        // 2. Two-pass EBU R128 loudnorm targeting -14.0 LUFS / -1.5 dBTP (TP=-2.0 headroom for AAC mux).
+        const targetI = -14;
+        const targetTP = -1.5;
+        const targetLRA = 11;
+        const pass1Stderr = await new Promise<string>((resolve) => {
+            const proc = spawn(ffmpegInstaller.path, [
+                '-hide_banner',
+                '-i', preNormPath,
+                '-af', `loudnorm=I=${targetI}:TP=${targetTP}:LRA=${targetLRA}:print_format=json`,
+                '-f', 'null',
+                '-',
+            ], { stdio: ['ignore', 'ignore', 'pipe'] });
+            let stderr = '';
+            proc.stderr.on('data', (d: Buffer) => { stderr += d.toString(); });
+            proc.on('close', () => resolve(stderr));
+            proc.on('error', () => resolve(''));
+        });
+
+        let loudnormFilter = `loudnorm=I=${targetI}:TP=${targetTP}:LRA=${targetLRA}`;
+        const jsonMatch = pass1Stderr.match(/\{\s*"input_i"[\s\S]*?\}/);
+        if (jsonMatch) {
+            try {
+                const m = JSON.parse(jsonMatch[0]);
+                const measuredI = Number(m.input_i);
+                const measuredTP = Number(m.input_tp);
+                const measuredLRA = Number(m.input_lra);
+                const measuredThresh = Number(m.input_thresh);
+                const offset = Number(m.target_offset);
+                if ([measuredI, measuredTP, measuredLRA, measuredThresh, offset].every(Number.isFinite)) {
+                    loudnormFilter =
+                        `loudnorm=I=${targetI}:TP=${targetTP}:LRA=${targetLRA}` +
+                        `:measured_I=${measuredI}:measured_TP=${measuredTP}:measured_LRA=${measuredLRA}` +
+                        `:measured_thresh=${measuredThresh}:offset=${offset}:linear=true:print_format=summary`;
+                }
+            } catch {
+                // Fall back to single-pass filter if pass-1 JSON cannot be parsed.
+            }
+        }
+
+        await runFFmpeg({
+            inputs: [preNormPath],
+            output: outputPath,
+            args: [
+                '-threads', '1',
+                '-af', loudnormFilter,
+                '-c:a', 'pcm_s16le',
+                '-ar', '48000',
+                '-ac', '2',
+            ],
+        });
+        await fsPromises.unlink(preNormPath).catch(() => {});
+
+        console.error(`  ✓ Audio mastering complete (sidechain ducking + two-pass -14 LUFS loudnorm)`);
         return outputPath;
     }
 

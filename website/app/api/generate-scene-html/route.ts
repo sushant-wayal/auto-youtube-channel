@@ -31,6 +31,7 @@ export async function POST(request: NextRequest) {
       videoRecurringSubject: typeof body.videoRecurringSubject === "string" ? body.videoRecurringSubject : undefined,
       videoVisualStyle: typeof body.videoVisualStyle === "string" ? body.videoVisualStyle : undefined,
       isFinalScene: body.isFinalScene === true,
+      proofResult: body.proofResult && typeof body.proofResult === "object" ? body.proofResult : undefined,
       repairErrors: Array.isArray(body.repairErrors) ? body.repairErrors : undefined,
       previousHtml: typeof body.previousHtml === "string" ? body.previousHtml : undefined,
     });

@@ -43,6 +43,7 @@ export function applyPronunciationDict(text: string, dict: PronunciationDict): s
 export function computeF5CacheHash(params: {
     text: string;
     speed: number;
+    nfeStep?: number;
     model?: string;
     ckptFile?: string;
     vocabFile?: string;
@@ -54,6 +55,7 @@ export function computeF5CacheHash(params: {
         .update(JSON.stringify({
             text: params.text || '',
             speed: Number(params.speed.toFixed(3)),
+            nfeStep: params.nfeStep ?? 32,
             model: params.model || '',
             ckptFile: params.ckptFile || '',
             vocabFile: params.vocabFile || '',
@@ -72,6 +74,7 @@ export interface F5TTSConfig {
     ckptFile?: string;
     vocabFile?: string;
     speed?: number;
+    nfeStep?: number;
     whisperModel?: string;
     verifyWhisper?: boolean;
     pronunciationDictPath?: string;
@@ -142,6 +145,7 @@ class F5TTSService {
     private speedLong: number;
     private speedShort: number;
     private explicitSpeed?: number;
+    private nfeStep: number;
     private whisperModel: string;
     private verifyWhisper: boolean;
     private pronunciationDict: PronunciationDict;
@@ -169,6 +173,7 @@ class F5TTSService {
         this.explicitSpeed = config?.speed;
         this.speedLong = Number(process.env.F5_SPEED_LONGFORM || 1.15) || 1.15;
         this.speedShort = Number(process.env.F5_SPEED_SHORT || 1.25) || 1.25;
+        this.nfeStep = Math.max(4, Math.min(64, Math.round(config?.nfeStep ?? (Number(process.env.F5_NFE_STEP || 32) || 32))));
         this.whisperModel = config?.whisperModel || process.env.F5_WHISPER_MODEL || 'base.en';
         this.verifyWhisper = config?.verifyWhisper ?? process.env.F5_VERIFY_WHISPER !== '0';
         this.pronunciationDict = loadPronunciationDict(config?.pronunciationDictPath || DEFAULT_DICT_PATH);
@@ -271,6 +276,7 @@ class F5TTSService {
                 referenceText: this.referenceText,
                 initKwargs,
                 speed,
+                nfeStep: this.nfeStep,
                 verifyWhisper: this.verifyWhisper,
                 whisperModel: this.whisperModel,
                 tasks: tasks.map((t, idx) => ({
@@ -470,6 +476,7 @@ class F5TTSService {
             const textHash = computeF5CacheHash({
                 text: narration || '',
                 speed,
+                nfeStep: this.nfeStep,
                 model: this.modelConfig.model || 'mrfakename/OpenF5-TTS-Base',
                 ckptFile: this.modelConfig.ckptFile,
                 vocabFile: this.modelConfig.vocabFile,

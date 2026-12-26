@@ -5,6 +5,7 @@ import {
   buildMotionKitRenderWrapper,
   type WordTiming,
 } from "./motion-kit";
+import { formatProofBlockForPrompt, type BenchmarkResult } from "../../../shared/services/proof-engine";
 
 export interface VideoSceneStoryboardInput {
   id: string;
@@ -42,6 +43,7 @@ export interface SceneHtmlGenerationInput {
   videoRecurringSubject?: string;
   videoVisualStyle?: string;
   isFinalScene?: boolean;
+  proofResult?: BenchmarkResult | null;
   repairErrors?: string[];
   previousHtml?: string;
 }
@@ -761,7 +763,7 @@ SCENE CONTEXT:
 - Transitions: in="${input.videoStoryboard?.transitionIn || 'smooth enter'}" | out="${input.videoStoryboard?.transitionOut || 'smooth handoff'}"
 - Anchor every beat reveal to MK.cue("exact narrationAnchor") — do NOT guess seconds when a narrationAnchor exists.
 - Minimum font size: ${input.isShort ? 48 : 32}px. Never draw your own captions/subtitles.
-
+${formatProofBlockForPrompt(input.proofResult)}
 APPROVED STORYBOARD (follow these beats):
 ${JSON.stringify(storyboard, null, 2)}
 
@@ -818,7 +820,7 @@ SCENE CONTEXT:
 - Format: ${format}
 - Duration: ${duration.toFixed(2)} seconds
 - Minimum font size: ${input.isShort ? 48 : 32}px. Do NOT draw your own captions/subtitles.
-
+${formatProofBlockForPrompt(input.proofResult)}
 SCREEN DIMENSIONS:
 - Exact canvas size: ${width}x${height} pixels.
 - Keep html/body block-level. Position the root visual container at exactly ${width}x${height}px and center it using absolute positioning; do not rely on scrolling.
