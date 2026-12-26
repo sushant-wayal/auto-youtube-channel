@@ -240,12 +240,38 @@ def resolve_init_kwargs(init_kwargs: dict[str, Any]) -> dict[str, Any]:
 
     from huggingface_hub import hf_hub_download
 
-    resolved_ckpt = hf_hub_download(repo_id=DEFAULT_OPENF5_REPO, filename="model.pt")
-    resolved_vocab = hf_hub_download(repo_id=DEFAULT_OPENF5_REPO, filename="vocab.txt")
+    ema_dir = Path(os.environ.get("HF_HOME") or Path.home() / ".cache" / "huggingface") / "openf5_ema"
+    ema_path = ema_dir / "openf5_ema_fp16.safetensors"
+    vocab_path = ema_dir / "vocab.txt"
+
+    if not vocab_path.exists():
+        ema_dir.mkdir(parents=True, exist_ok=True)
+        dl_vocab = hf_hub_download(repo_id=DEFAULT_OPENF5_REPO, filename="vocab.txt")
+        vocab_path.write_bytes(Path(dl_vocab).read_bytes())
+
+    if not ema_path.exists():
+        import subprocess
+
+        ema_dir.mkdir(parents=True, exist_ok=True)
+        dl_ckpt = hf_hub_download(repo_id=DEFAULT_OPENF5_REPO, filename="model.pt")
+        prune_script = Path(__file__).resolve().parents[5] / "scripts" / "prune-openf5-ema.py"
+        if prune_script.exists():
+            subprocess.check_call([
+                sys.executable, str(prune_script),
+                "--input", dl_ckpt,
+                "--output", str(ema_path),
+                "--dtype", "float16",
+            ])
+            resolved_ckpt = str(ema_path)
+        else:
+            resolved_ckpt = dl_ckpt
+    else:
+        resolved_ckpt = str(ema_path)
+
     return {
         "model": "F5TTS_v1_Base",
         "ckpt_file": resolved_ckpt,
-        "vocab_file": str(init_kwargs.get("vocab_file") or resolved_vocab),
+        "vocab_file": str(init_kwargs.get("vocab_file") or vocab_path),
     }
 
 

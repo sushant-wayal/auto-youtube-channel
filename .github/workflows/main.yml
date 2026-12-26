@@ -249,15 +249,40 @@ jobs:
           if-no-files-found: ignore
           retention-days: 7
 
-  # Step 2: Generate voice-overs FIRST so measured audio lengths & word timings drive rendering
-  generate-voiceover:
-    name: Generate Voice-overs
+  # Step 2a: Compute scene indices so OpenF5 runs in parallel (single runner would exceed 3h at nfe_step=32).
+  voiceover-matrix-setup:
+    name: Setup Voiceover Matrix
     needs: [generate-script, pipeline-settings]
+    if: github.event.inputs.dry_run != 'true'
     runs-on: ubuntu-latest
-    timeout-minutes: 360
+    timeout-minutes: 5
     outputs:
-      voiceover_data: ${{ steps.voiceover.outputs.voiceover_data }}
-    
+      scene_indices: ${{ steps.matrix.outputs.scene_indices }}
+    steps:
+      - name: Compute scene indices from script data
+        id: matrix
+        env:
+          SCRIPT_DATA: ${{ needs.generate-script.outputs.script_data }}
+        run: |
+          SCENE_INDICES=$(node -e "
+            const data = JSON.parse(process.env.SCRIPT_DATA);
+            const scenes = (data.script && data.script.scenes) || [];
+            console.log(JSON.stringify(Array.from({length: scenes.length}, (_, i) => i)));
+          ")
+          echo "scene_indices=$SCENE_INDICES" >> "$GITHUB_OUTPUT"
+          echo "Voiceover scenes to synthesize in parallel: $SCENE_INDICES"
+
+  # Step 2b: Parallel per-scene OpenF5-TTS-Base (pruned EMA fp16 ~675 MB)
+  generate-voiceover-scene:
+    name: "Voiceover Scene #${{ matrix.scene_index }}"
+    needs: [generate-script, voiceover-matrix-setup, pipeline-settings]
+    if: github.event.inputs.dry_run != 'true' && needs.voiceover-matrix-setup.outputs.scene_indices != '[]'
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        scene_index: ${{ fromJson(needs.voiceover-matrix-setup.outputs.scene_indices) }}
     steps:
       - name: Checkout code
         uses: actions/checkout@v4
@@ -277,30 +302,33 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ~/.cache/pip
-          key: pip-f5-${{ runner.os }}-py311-v1
+          key: pip-f5-${{ runner.os }}-py311-v2
 
-      - name: Cache HuggingFace / F5 / Whisper models
+      - name: Cache pruned OpenF5 EMA + Vocos + Whisper (~880 MB total)
         uses: actions/cache@v4
         with:
-          path: ~/.cache/huggingface
-          key: hf-models-${{ runner.os }}-f5-whisper-v1
+          path: |
+            ~/.cache/huggingface/openf5_ema
+            ~/.cache/huggingface/hub/models--charactr--vocos-mel-24khz
+            ~/.cache/huggingface/hub/models--Systran--faster-whisper-base.en
+          key: hf-models-${{ runner.os }}-openf5-ema-fp16-v1
 
       - name: Install system dependencies
         run: |
           sudo apt-get update
           sudo apt-get install -y ffmpeg
 
-      - name: Install Python dependencies (pinned F5-TTS + faster-whisper)
+      - name: Install Python dependencies (pinned F5-TTS + faster-whisper + safetensors)
         run: |
           python -m pip install --upgrade pip
-          python -m pip install -q "f5-tts==1.2.1" "faster-whisper==1.2.1" soundfile librosa torchaudio
+          python -m pip install -q "f5-tts==1.2.1" "faster-whisper==1.2.1" soundfile librosa torchaudio safetensors
 
       - name: Install dependencies
         run: npm install
 
-      - name: Generate voice-overs
-        id: voiceover
+      - name: Synthesize scene ${{ matrix.scene_index }} voice-over
         env:
+          SCENE_INDEX: ${{ matrix.scene_index }}
           CLOUDINARY_CLOUD_NAME: ${{ secrets.CLOUDINARY_CLOUD_NAME }}
           CLOUDINARY_API_KEY: ${{ secrets.CLOUDINARY_API_KEY }}
           CLOUDINARY_API_SECRET: ${{ secrets.CLOUDINARY_API_SECRET }}
@@ -314,6 +342,39 @@ jobs:
           SCRIPT_DATA: ${{ needs.generate-script.outputs.script_data }}
           WEBSITE_DOMAIN: ${{ vars.WEBSITE_DOMAIN }}
           PIPELINE_WEBHOOK_SECRET: ${{ secrets.PIPELINE_WEBHOOK_SECRET }}
+          REDIS_URL: ${{ secrets.REDIS_URL }}
+          GITHUB_RUN_ID: ${{ github.run_id }}
+          GITHUB_RUN_ATTEMPT: ${{ github.run_attempt }}
+        run: |
+          npx tsx .github/scripts/generate-voiceover.ts "${{ needs.generate-script.outputs.video_id }}"
+
+  # Step 2c: Collect parallel voiceover URLs in order for downstream render/assemble jobs
+  generate-voiceover:
+    name: Collect Voice-overs
+    needs: [generate-script, voiceover-matrix-setup, generate-voiceover-scene]
+    if: github.event.inputs.dry_run != 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      voiceover_data: ${{ steps.voiceover.outputs.voiceover_data }}
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: 'npm'
+
+      - name: Install dependencies
+        run: npm install
+
+      - name: Collect ordered voiceover URLs from Redis
+        id: voiceover
+        env:
+          COLLECT_ONLY: '1'
+          SCRIPT_DATA: ${{ needs.generate-script.outputs.script_data }}
           REDIS_URL: ${{ secrets.REDIS_URL }}
           GITHUB_RUN_ID: ${{ github.run_id }}
           GITHUB_RUN_ATTEMPT: ${{ github.run_attempt }}
@@ -640,16 +701,19 @@ jobs:
           path: ~/.cache/pip
           key: pip-f5-${{ runner.os }}-py311-v1
 
-      - name: Cache HuggingFace / F5 / Whisper models
+      - name: Cache pruned OpenF5 EMA + Vocos + Whisper (~880 MB total)
         uses: actions/cache@v4
         with:
-          path: ~/.cache/huggingface
-          key: hf-models-${{ runner.os }}-f5-whisper-v1
+          path: |
+            ~/.cache/huggingface/openf5_ema
+            ~/.cache/huggingface/hub/models--charactr--vocos-mel-24khz
+            ~/.cache/huggingface/hub/models--Systran--faster-whisper-base.en
+          key: hf-models-${{ runner.os }}-openf5-ema-fp16-v1
 
-      - name: Install Python dependencies (pinned F5-TTS + faster-whisper)
+      - name: Install Python dependencies (pinned F5-TTS + faster-whisper + safetensors)
         run: |
           python -m pip install --upgrade pip
-          python -m pip install -q "f5-tts==1.2.1" "faster-whisper==1.2.1" soundfile librosa torchaudio
+          python -m pip install -q "f5-tts==1.2.1" "faster-whisper==1.2.1" soundfile librosa torchaudio safetensors
 
       - name: Install dependencies
         run: npm install
