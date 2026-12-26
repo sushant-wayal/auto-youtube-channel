@@ -108,6 +108,224 @@ return 'OK'
 `;
 
 /**
+ * Atomic per-unit merge for parallel matrix jobs (voiceover/render) so sibling
+ * runners never clobber each other's unit progress inside pipeline:run:{runId}:stages.
+ */
+const UPDATE_STAGE_UNIT_LUA = `
+local stagesKey = KEYS[1]
+local field = ARGV[1]
+local unitRaw = ARGV[2]
+local metaRaw = ARGV[3]
+local ttl = tonumber(ARGV[4])
+
+local unit = cjson.decode(unitRaw)
+local meta = cjson.decode(metaRaw)
+local existingRaw = redis.call('HGET', stagesKey, field)
+local stage = nil
+
+if existingRaw then
+    local ok, decoded = pcall(cjson.decode, existingRaw)
+    if ok and decoded then
+        stage = decoded
+    end
+end
+
+if stage then
+    local exAttempt = tonumber(stage.attempt) or 0
+    local inAttempt = tonumber(meta.attempt) or 0
+    if inAttempt < exAttempt then
+        return 'STALE_ATTEMPT'
+    end
+    if inAttempt > exAttempt then
+        stage = nil
+    end
+end
+
+if stage and stage.status == 'success' then
+    return 'ALREADY_COMPLETE'
+end
+
+if not stage then
+    stage = {
+        stageId = field,
+        runId = meta.runId,
+        attempt = meta.attempt,
+        seq = meta.seq,
+        status = 'running',
+        measurability = meta.measurability,
+        verifiedPct = 0,
+        completedUnits = 0,
+        totalUnits = meta.totalUnits,
+        currentPhase = unit.phase or 'running',
+        currentActivity = meta.activityPrefix .. ' 0/' .. tostring(meta.totalUnits) .. ' done',
+        provider = meta.provider,
+        units = {},
+        heartbeatAt = meta.nowIso,
+        staleAfterMs = 180000,
+        startedAt = meta.nowIso,
+        updatedAt = meta.nowIso
+    }
+end
+
+local units = stage.units or {}
+local foundIdx = nil
+for i, u in ipairs(units) do
+    if tonumber(u.index) == tonumber(unit.index) then
+        foundIdx = i
+        break
+    end
+end
+
+if foundIdx then
+    local prev = units[foundIdx]
+    local prevPct = tonumber(prev.verifiedPct) or 0
+    local nextPct = tonumber(unit.verifiedPct) or 0
+    if nextPct < prevPct then
+        unit.verifiedPct = prevPct
+    end
+    if prev.status == 'success' then
+        unit.status = 'success'
+        unit.verifiedPct = 100
+    end
+    if (not unit.url or unit.url == '') and prev.url then
+        unit.url = prev.url
+    end
+    units[foundIdx] = unit
+else
+    table.insert(units, unit)
+end
+
+table.sort(units, function(a, b)
+    return (tonumber(a.index) or 0) < (tonumber(b.index) or 0)
+end)
+
+local totalUnits = math.max(1, tonumber(meta.totalUnits) or tonumber(stage.totalUnits) or #units)
+local completed = 0
+local pctSum = 0
+local anyFailed = false
+for _, u in ipairs(units) do
+    pctSum = pctSum + math.max(0, math.min(100, tonumber(u.verifiedPct) or 0))
+    if u.status == 'success' then
+        completed = completed + 1
+    elseif u.status == 'failure' then
+        anyFailed = true
+    end
+end
+
+local nextVerified = math.floor((pctSum / totalUnits) * 100 + 0.5) / 100
+if nextVerified > 100 then nextVerified = 100 end
+if nextVerified < (tonumber(stage.verifiedPct) or 0) then
+    nextVerified = tonumber(stage.verifiedPct) or 0
+end
+if completed < (tonumber(stage.completedUnits) or 0) then
+    completed = tonumber(stage.completedUnits) or 0
+end
+
+local nextSeq = math.max(tonumber(meta.seq) or 0, (tonumber(stage.seq) or 0) + 1)
+stage.seq = nextSeq
+stage.units = units
+stage.totalUnits = totalUnits
+stage.completedUnits = completed
+stage.verifiedPct = nextVerified
+stage.currentPhase = unit.phase or stage.currentPhase or 'running'
+if unit.status == 'failure' then
+    stage.status = 'failure'
+    stage.currentActivity = meta.activityPrefix .. ' scene ' .. tostring((tonumber(unit.index) or 0) + 1) .. '/' .. tostring(totalUnits) .. ' failed'
+    stage.error = meta.error
+elseif anyFailed then
+    stage.status = 'failure'
+else
+    stage.status = 'running'
+    stage.currentActivity = meta.activityPrefix .. ' ' .. tostring(completed) .. '/' .. tostring(totalUnits) .. ' done (' .. tostring(math.floor(nextVerified + 0.5)) .. '%)'
+end
+if meta.provider then stage.provider = meta.provider end
+stage.heartbeatAt = meta.nowIso
+stage.updatedAt = meta.nowIso
+
+redis.call('HSET', stagesKey, field, cjson.encode(stage))
+redis.call('EXPIRE', stagesKey, ttl)
+return cjson.encode({ status = stage.status, verifiedPct = stage.verifiedPct, phase = stage.currentPhase })
+`;
+
+function mergeStageUnitFallback(
+    existing: StageProgressRecord | null,
+    stageId: StageId,
+    totalUnits: number,
+    unit: UnitProgress,
+    meta: {
+        runId: string;
+        attempt: number;
+        seq: number;
+        measurability: MeasurabilityKind;
+        activityPrefix: string;
+        provider?: string;
+        nowIso: string;
+        error?: StageErrorInfo;
+    }
+): StageProgressRecord | null {
+    let stage = existing;
+    if (stage) {
+        if (meta.attempt < stage.attempt) return null;
+        if (meta.attempt > stage.attempt) stage = null;
+    }
+    if (stage?.status === 'success') return null;
+
+    const units = stage?.units ? stage.units.map(u => ({ ...u })) : [];
+    const safeUnit: UnitProgress = {
+        ...unit,
+        verifiedPct: Math.max(0, Math.min(100, unit.verifiedPct)),
+    };
+    const foundIdx = units.findIndex(u => u.index === safeUnit.index);
+    if (foundIdx >= 0) {
+        const prev = units[foundIdx];
+        if (safeUnit.verifiedPct < prev.verifiedPct) safeUnit.verifiedPct = prev.verifiedPct;
+        if (prev.status === 'success') {
+            safeUnit.status = 'success';
+            safeUnit.verifiedPct = 100;
+        }
+        if (!safeUnit.url && prev.url) safeUnit.url = prev.url;
+        units[foundIdx] = safeUnit;
+    } else {
+        units.push(safeUnit);
+    }
+    units.sort((a, b) => a.index - b.index);
+
+    const safeTotal = Math.max(1, totalUnits || stage?.totalUnits || units.length);
+    const completed = Math.max(
+        stage?.completedUnits ?? 0,
+        units.filter(u => u.status === 'success').length
+    );
+    const rawPct = Math.min(100, Math.round((units.reduce((s, u) => s + Math.max(0, Math.min(100, u.verifiedPct)), 0) / safeTotal) * 100) / 100);
+    const verifiedPct = Math.max(stage?.verifiedPct ?? 0, rawPct);
+    const anyFailed = units.some(u => u.status === 'failure');
+    const status: StageStatus = safeUnit.status === 'failure' || anyFailed ? 'failure' : 'running';
+
+    return {
+        stageId,
+        runId: meta.runId,
+        attempt: meta.attempt,
+        seq: Math.max(meta.seq, (stage?.seq ?? 0) + 1),
+        status,
+        measurability: meta.measurability,
+        verifiedPct,
+        completedUnits: completed,
+        totalUnits: safeTotal,
+        currentPhase: safeUnit.phase || stage?.currentPhase || 'running',
+        currentActivity:
+            safeUnit.status === 'failure'
+                ? `${meta.activityPrefix} scene ${safeUnit.index + 1}/${safeTotal} failed`
+                : `${meta.activityPrefix} ${completed}/${safeTotal} done (${Math.round(verifiedPct)}%)`,
+        provider: meta.provider || stage?.provider,
+        units,
+        heartbeatAt: meta.nowIso,
+        staleAfterMs: stage?.staleAfterMs ?? 180_000,
+        startedAt: stage?.startedAt ?? meta.nowIso,
+        updatedAt: meta.nowIso,
+        error: safeUnit.status === 'failure' ? meta.error : stage?.error,
+    };
+}
+
+/**
  * Atomic short update keyed by shortIndex inside pipeline:run:{runId}:shorts hash.
  */
 const UPDATE_SHORT_LUA = `
@@ -495,6 +713,81 @@ export class PipelineProgressTracker {
                     allowHeartbeatNudge: true,
                 });
             }
+        }
+    }
+
+    async updateStageUnit(
+        stageId: StageId,
+        totalUnits: number,
+        unit: UnitProgress,
+        options?: {
+            measurability?: MeasurabilityKind;
+            activityPrefix?: string;
+            provider?: string;
+            error?: StageErrorInfo;
+            throttleKey?: string;
+            minIntervalMs?: number;
+            force?: boolean;
+        }
+    ): Promise<void> {
+        const throttleKey = options?.throttleKey || `${stageId}:unit:${unit.index}`;
+        const minIntervalMs = options?.minIntervalMs ?? 0;
+        const nowMs = Date.now();
+        if (!options?.force && minIntervalMs > 0) {
+            const prev = this.lastFlushAt.get(throttleKey) ?? 0;
+            if (nowMs - prev < minIntervalMs) return;
+        }
+        this.lastFlushAt.set(throttleKey, nowMs);
+
+        const nowIso = new Date(nowMs).toISOString();
+        const meta = {
+            runId: this.runId,
+            attempt: this.attempt,
+            seq: this.nextStageSeq(stageId),
+            totalUnits: Math.max(1, totalUnits),
+            measurability: options?.measurability ?? 'direct',
+            activityPrefix: options?.activityPrefix || stageId,
+            provider: options?.provider,
+            nowIso,
+            error: options?.error,
+        };
+        const safeUnit: UnitProgress = {
+            ...unit,
+            verifiedPct: Math.max(0, Math.min(100, Math.round(unit.verifiedPct * 100) / 100)),
+        };
+
+        let mergedSummary: { status: StageStatus; verifiedPct: number; phase?: string } | null = null;
+        try {
+            const rawRes = await this.redis.eval(
+                UPDATE_STAGE_UNIT_LUA,
+                1,
+                runStagesKey(this.runId),
+                stageId,
+                JSON.stringify(safeUnit),
+                JSON.stringify(meta),
+                String(PIPELINE_TTL_SECONDS)
+            );
+            if (typeof rawRes === 'string' && rawRes.startsWith('{')) {
+                mergedSummary = JSON.parse(rawRes);
+            }
+        } catch {
+            const existing = await this.getStageRecord(stageId);
+            const merged = mergeStageUnitFallback(existing, stageId, totalUnits, safeUnit, meta);
+            if (merged) {
+                await this.redis.hset(runStagesKey(this.runId), stageId, JSON.stringify(merged));
+                await this.redis.expire(runStagesKey(this.runId), PIPELINE_TTL_SECONDS);
+                mergedSummary = { status: merged.status, verifiedPct: merged.verifiedPct, phase: merged.currentPhase };
+            }
+        }
+
+        if (mergedSummary && stageId !== 'pipelineSettings') {
+            this.notifyLiveUpdate({
+                key: `stage:${stageId}`,
+                status: mergedSummary.status,
+                phase: mergedSummary.phase,
+                pct: mergedSummary.verifiedPct,
+                force: safeUnit.status === 'failure',
+            });
         }
     }
 

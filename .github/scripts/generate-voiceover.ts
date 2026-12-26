@@ -421,30 +421,116 @@ async function generateNarration(videoId: string, scriptData: string) {
 async function runSingleSceneVoiceover(videoId: string, scriptData: string, sceneIndex: number): Promise<void> {
     validateConfig(['cloudinary', 'voiceover']);
     const data: ScriptData = JSON.parse(scriptData);
+    const total = data.script.scenes.length;
     const scene = data.script.scenes[sceneIndex];
-    if (!scene) throw new Error(`SCENE_INDEX ${sceneIndex} out of range (0..${data.script.scenes.length - 1})`);
+    if (!scene) throw new Error(`SCENE_INDEX ${sceneIndex} out of range (0..${total - 1})`);
     const sceneId = scene.id || `scene-${sceneIndex + 1}`;
-    console.error(`🎤 [Matrix] Generating voiceover scene ${sceneIndex + 1}/${data.script.scenes.length} (${sceneId}, nfe_step=${process.env.F5_NFE_STEP || 32})`);
+    const tracker = getProgressTracker();
+    console.error(`🎤 [Matrix] Generating voiceover scene ${sceneIndex + 1}/${total} (${sceneId}, nfe_step=${process.env.F5_NFE_STEP || 32})`);
 
-    const result = await generateVoiceOvers({
-        perSceneNarration: [scene.narration],
-        sceneIds: [sceneId],
-        videoId,
-        voice: 'Puck',
-        onProgress: async () => {},
-    });
+    await tracker?.updateStageUnit('generateVoiceover', total, {
+        index: sceneIndex,
+        id: sceneId,
+        status: 'running',
+        phase: 'synthesizing',
+        verifiedPct: 5,
+        detail: `Scene ${sceneIndex + 1}`,
+        provider: 'f5',
+    }, { measurability: 'partial', activityPrefix: 'Voiceover', provider: 'f5', force: true });
 
-    const url = result.urls[0];
-    if (!url) throw new Error(`No URL returned for scene ${sceneIndex}`);
-    if (process.env.REDIS_URL) {
-        const redis = new Redis(process.env.REDIS_URL);
-        try {
-            await redis.set(`pipeline:vo:${videoId}:scene:${sceneIndex}`, url, 'EX', 60 * 60 * 24 * 7);
-        } finally {
-            await redis.quit();
+    try {
+        const result = await generateVoiceOvers({
+            perSceneNarration: [scene.narration],
+            sceneIds: [sceneId],
+            videoId,
+            voice: 'Puck',
+            onProgress: async (ev) => {
+                if (!tracker) return;
+                if (ev.type === 'scene_start') {
+                    await tracker.updateStageUnit('generateVoiceover', total, {
+                        index: sceneIndex,
+                        id: sceneId,
+                        status: 'running',
+                        phase: 'synthesizing',
+                        verifiedPct: 15,
+                        detail: `Scene ${sceneIndex + 1}`,
+                        provider: ev.provider,
+                    }, { measurability: 'partial', activityPrefix: 'Voiceover', provider: ev.provider, force: true });
+                } else if (ev.type === 'scene_cached' || ev.type === 'scene_done') {
+                    if (ev.url) await tracker.recordVoiceoverUrl(sceneIndex, ev.url).catch(() => {});
+                    await tracker.updateStageUnit('generateVoiceover', total, {
+                        index: sceneIndex,
+                        id: sceneId,
+                        status: 'success',
+                        phase: 'complete',
+                        verifiedPct: 100,
+                        detail: `Scene ${sceneIndex + 1}`,
+                        url: ev.url,
+                        provider: ev.provider,
+                        fromCheckpoint: ev.type === 'scene_cached',
+                    }, { measurability: 'partial', activityPrefix: 'Voiceover', provider: ev.provider, force: true });
+                } else if (ev.type === 'scene_failed') {
+                    await tracker.updateStageUnit('generateVoiceover', total, {
+                        index: sceneIndex,
+                        id: sceneId,
+                        status: 'failure',
+                        phase: 'failed',
+                        verifiedPct: 0,
+                        detail: `Scene ${sceneIndex + 1}`,
+                        provider: ev.provider,
+                        error: ev.error,
+                    }, {
+                        measurability: 'partial',
+                        activityPrefix: 'Voiceover',
+                        provider: ev.provider,
+                        error: classifyPipelineError(ev.error, tracker.attempt),
+                        force: true,
+                    });
+                }
+            },
+        });
+
+        const url = result.urls[0];
+        if (!url) throw new Error(`No URL returned for scene ${sceneIndex}`);
+        if (process.env.REDIS_URL) {
+            const redis = new Redis(process.env.REDIS_URL);
+            try {
+                await redis.set(`pipeline:vo:${videoId}:scene:${sceneIndex}`, url, 'EX', 60 * 60 * 24 * 7);
+            } finally {
+                await redis.quit();
+            }
         }
+        await tracker?.recordVoiceoverUrl(sceneIndex, url).catch(() => {});
+        await tracker?.updateStageUnit('generateVoiceover', total, {
+            index: sceneIndex,
+            id: sceneId,
+            status: 'success',
+            phase: 'complete',
+            verifiedPct: 100,
+            detail: `Scene ${sceneIndex + 1}`,
+            url,
+            provider: 'f5',
+        }, { measurability: 'partial', activityPrefix: 'Voiceover', provider: 'f5', force: true });
+        console.error(`✅ [Matrix] Scene ${sceneIndex} uploaded and recorded: ${url}`);
+    } catch (err) {
+        await tracker?.updateStageUnit('generateVoiceover', total, {
+            index: sceneIndex,
+            id: sceneId,
+            status: 'failure',
+            phase: 'failed',
+            verifiedPct: 0,
+            detail: `Scene ${sceneIndex + 1}`,
+            provider: 'f5',
+            error: err instanceof Error ? err.message : String(err),
+        }, {
+            measurability: 'partial',
+            activityPrefix: 'Voiceover',
+            provider: 'f5',
+            error: classifyPipelineError(err, tracker.attempt),
+            force: true,
+        }).catch(() => {});
+        throw err;
     }
-    console.error(`✅ [Matrix] Scene ${sceneIndex} uploaded and recorded: ${url}`);
 }
 
 async function collectMatrixVoiceovers(videoId: string, scriptData: string): Promise<string[]> {
@@ -491,6 +577,7 @@ async function collectMatrixVoiceovers(videoId: string, scriptData: string): Pro
         }
 
         if (process.env.COLLECT_ONLY === '1') {
+            const parsedScript: ScriptData = JSON.parse(scriptData);
             const urls = await collectMatrixVoiceovers(videoId, scriptData);
             await setJobStatus('generateVoiceover', 'success');
             await tracker?.updateStage('generateVoiceover', {
@@ -503,6 +590,16 @@ async function collectMatrixVoiceovers(videoId: string, scriptData: string): Pro
                 currentActivity: `Completed ${urls.length} voiceover tracks (parallel F5 matrix)`,
                 provider: 'f5',
                 fallbackUsed: false,
+                units: urls.map((url, idx) => ({
+                    index: idx,
+                    id: parsedScript.script.scenes[idx]?.id || `scene-${idx + 1}`,
+                    status: 'success' as const,
+                    phase: 'complete',
+                    verifiedPct: 100,
+                    detail: `Scene ${idx + 1}`,
+                    url,
+                    provider: 'f5',
+                })),
             }, { force: true });
             await closeProgressTracker();
             console.log(`voiceover_data=${Buffer.from(JSON.stringify(urls)).toString('hex')}`);

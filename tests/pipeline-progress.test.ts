@@ -83,6 +83,7 @@ class InMemoryRedis {
         return stop === -1 ? list.slice(start) : list.slice(start, stop + 1);
     }
     async eval(script: string, numKeys: number, ...args: string[]) {
+        if (script.includes('unitRaw')) throw new Error('fallback');
         const hashKey = args[0];
         const field = args[1];
         const incoming = JSON.parse(args[2]);
@@ -566,6 +567,51 @@ async function testClientInterpolationAndFormatting() {
     assert.strictEqual(formatProgressPct(100, true), '100%');
 }
 
+async function testParallelStageUnitMergesAndVoiceFirstOrder() {
+    console.log('🧪 Test 10: Parallel matrix unit merges, monotonic pct, and voice-first stage order...');
+    const { VISIBLE_STAGE_IDS } = await import('../shared/progress/types');
+    assert(
+        VISIBLE_STAGE_IDS.indexOf('generateVoiceover') < VISIBLE_STAGE_IDS.indexOf('renderScenes'),
+        'generateVoiceover must precede renderScenes in VISIBLE_STAGE_IDS'
+    );
+
+    const redis = new InMemoryRedis() as any;
+    const tracker = new PipelineProgressTracker({ redis, runId: 'run-matrix', attempt: 1 });
+
+    await tracker.updateStageUnit('renderScenes', 4, {
+        index: 0, id: 'scene-1', status: 'running', phase: 'frames', verifiedPct: 60,
+    }, { activityPrefix: 'Scenes', provider: 'ai', force: true });
+    await tracker.updateStageUnit('renderScenes', 4, {
+        index: 2, id: 'scene-3', status: 'success', phase: 'complete', verifiedPct: 100, url: 'https://cdn/s3.mp4',
+    }, { activityPrefix: 'Scenes', provider: 'ai', force: true });
+    // Regression attempt for scene-1 (60 -> 20) must be clamped up to 60
+    await tracker.updateStageUnit('renderScenes', 4, {
+        index: 0, id: 'scene-1', status: 'running', phase: 'render_prep', verifiedPct: 20,
+    }, { activityPrefix: 'Scenes', provider: 'ai', force: true });
+
+    const mid = await tracker.getStageRecord('renderScenes');
+    assert.ok(mid, 'stage record must exist');
+    assert.strictEqual(mid!.status, 'running');
+    assert.strictEqual(mid!.completedUnits, 1);
+    assert.strictEqual(mid!.totalUnits, 4);
+    assert.strictEqual(mid!.verifiedPct, 40); // (60 + 100) / 4
+    assert.deepStrictEqual(mid!.units?.map(u => u.index), [0, 2]);
+    assert.strictEqual(mid!.units?.[0].verifiedPct, 60);
+
+    // Collector marks success; a late sibling unit write must not regress it back to running
+    await tracker.updateStage('renderScenes', {
+        status: 'success', measurability: 'direct', verifiedPct: 100,
+        completedUnits: 4, totalUnits: 4, currentPhase: 'complete', currentActivity: 'Done',
+    }, { force: true });
+    await tracker.updateStageUnit('renderScenes', 4, {
+        index: 1, id: 'scene-2', status: 'running', phase: 'encode', verifiedPct: 80,
+    }, { activityPrefix: 'Scenes', provider: 'ai', force: true });
+
+    const after = await tracker.getStageRecord('renderScenes');
+    assert.strictEqual(after!.status, 'success');
+    assert.strictEqual(after!.verifiedPct, 100);
+}
+
 async function main() {
     await testBoundedEstimateAndStaleFreeze();
     await testHistoricalDurationRecalibration();
@@ -576,6 +622,7 @@ async function main() {
     await testSkippedDownstreamAndLinkShortsGuard();
     await testRunningBeatsFailureRule();
     await testClientInterpolationAndFormatting();
+    await testParallelStageUnitMergesAndVoiceFirstOrder();
     console.log('\n🎉 ALL PIPELINE PROGRESS ENGINE & RELIABILITY TESTS PASSED!');
 }
 

@@ -1,6 +1,6 @@
 {
   "name": "serenity",
-  "version": "2.11.3",
+  "version": "2.11.4",
   "main": "index.js",
   "scripts": {
     "build": "tsc --noEmit",

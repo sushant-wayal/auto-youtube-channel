@@ -58,8 +58,8 @@ export function computeStageWeights(params: {
     };
 
     const downstreamRaw: Record<Exclude<VisibleStageId, 'populateIdeas' | 'generateScript'>, number> = {
+        generateVoiceover: Math.max(12, S * (isF5Vo ? 4.5 : 2.5)),
         renderScenes: Math.max(12, S * (isAiRender ? 5 : 3.5)),
-        generateVoiceover: Math.max(10, S * (isF5Vo ? 3.5 : 2.5)),
         generateThumbnail: 6,
         assembleLongForm: Math.max(10, S * 1.8),
         uploadYoutube: 8,

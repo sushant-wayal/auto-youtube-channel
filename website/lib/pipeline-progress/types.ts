@@ -14,8 +14,8 @@ export type StageId = VisibleStageId | InternalStageId;
 export const VISIBLE_STAGE_IDS: readonly VisibleStageId[] = [
     'populateIdeas',
     'generateScript',
-    'renderScenes',
     'generateVoiceover',
+    'renderScenes',
     'assembleLongForm',
     'generateThumbnail',
     'uploadYoutube',

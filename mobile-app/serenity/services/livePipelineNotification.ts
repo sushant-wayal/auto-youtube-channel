@@ -39,8 +39,8 @@ const getNativeModule = (): NativeLiveNotificationModule | null => {
 const STAGE_ORDER: VisibleStageId[] = [
     'populateIdeas',
     'generateScript',
-    'renderScenes',
     'generateVoiceover',
+    'renderScenes',
     'assembleLongForm',
     'generateThumbnail',
     'uploadYoutube',

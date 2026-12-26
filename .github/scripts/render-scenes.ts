@@ -397,8 +397,33 @@ function sceneRenderRedisKey(videoId: string, sceneIndex: number): string {
 async function runSingleSceneRender(videoId: string, scriptData: string, sceneIndex: number): Promise<void> {
     validateConfig(['cloudinary']);
     const data: ScriptData = JSON.parse(scriptData);
+    const total = data.script.scenes.length;
     const scene = data.script.scenes[sceneIndex];
-    if (!scene) throw new Error(`SCENE_INDEX ${sceneIndex} out of range (0..${data.script.scenes.length - 1})`);
+    if (!scene) throw new Error(`SCENE_INDEX ${sceneIndex} out of range (0..${total - 1})`);
+    const renderMethod = process.env.SCENE_RENDER_METHOD?.toLowerCase() === 'ai' ? 'ai' : 'code';
+    const detail = scene.sceneTitle || `Scene ${sceneIndex + 1}`;
+    const tracker = getProgressTracker();
+
+    const pushUnit = async (
+        unit: Partial<UnitProgress> & { status: UnitProgress['status']; verifiedPct: number; phase: string },
+        opts?: { minIntervalMs?: number; force?: boolean; error?: ReturnType<typeof classifyPipelineError> }
+    ) => {
+        if (!tracker) return;
+        await tracker.updateStageUnit('renderScenes', total, {
+            index: sceneIndex,
+            id: scene.id,
+            detail,
+            provider: renderMethod,
+            ...unit,
+        }, {
+            measurability: 'direct',
+            activityPrefix: 'Scenes',
+            provider: renderMethod,
+            minIntervalMs: opts?.minIntervalMs,
+            force: opts?.force,
+            error: opts?.error,
+        });
+    };
 
     if (process.env.REDIS_URL) {
         const redis = new Redis(process.env.REDIS_URL);
@@ -408,6 +433,8 @@ async function runSingleSceneRender(videoId: string, scriptData: string, sceneIn
                 const parsed = JSON.parse(raw) as StoredSceneRenderResult;
                 if (parsed.sceneId === scene.id && parsed.url) {
                     console.error(`♻️ [Matrix] Reusing rendered scene ${sceneIndex} (${scene.id}): ${parsed.url}`);
+                    await tracker?.recordSceneUrl(sceneIndex, parsed.url).catch(() => {});
+                    await pushUnit({ status: 'success', phase: 'complete', verifiedPct: 100, url: parsed.url, fromCheckpoint: true }, { force: true });
                     return;
                 }
             }
@@ -417,40 +444,86 @@ async function runSingleSceneRender(videoId: string, scriptData: string, sceneIn
     }
 
     const timingRecord = await loadSceneTimings(videoId, scene.id).catch(() => null);
-    console.error(`🎬 [Matrix] Rendering scene ${sceneIndex + 1}/${data.script.scenes.length} (${scene.id}, measured=${timingRecord?.durationSec ?? 'fallback'}s)`);
+    console.error(`🎬 [Matrix] Rendering scene ${sceneIndex + 1}/${total} (${scene.id}, measured=${timingRecord?.durationSec ?? 'fallback'}s)`);
+    await pushUnit({ status: 'running', phase: 'init', verifiedPct: 1 }, { force: true });
 
-    const result = await renderScenes({
-        scenes: [scene],
-        isShort: false,
-        videoId,
-        measuredDurations: [timingRecord?.durationSec ?? null],
-        wordTimingsByScene: [timingRecord?.wordTimings],
-        skipSharedSceneList: true,
-        onProgress: async () => {},
-    });
+    try {
+        const result = await renderScenes({
+            scenes: [scene],
+            isShort: false,
+            videoId,
+            measuredDurations: [timingRecord?.durationSec ?? null],
+            wordTimingsByScene: [timingRecord?.wordTimings],
+            skipSharedSceneList: true,
+            onProgress: async (ev) => {
+                if (ev.type === 'ticket_wait') {
+                    await pushUnit({ status: 'running', phase: 'ticket_wait', verifiedPct: 3 }, { force: true });
+                } else if (ev.type === 'ai_html') {
+                    await pushUnit({ status: 'running', phase: 'ai_html', verifiedPct: 10 }, { force: true });
+                } else if (ev.type === 'render_prep') {
+                    await pushUnit({ status: 'running', phase: 'render_prep', verifiedPct: 30 }, { force: true });
+                } else if (ev.type === 'frames' && ev.totalFrames) {
+                    const ratio = Math.max(0, Math.min(1, (ev.frame ?? 0) / ev.totalFrames));
+                    await pushUnit({ status: 'running', phase: 'frames', verifiedPct: 30 + ratio * 45 }, { minIntervalMs: 5_000 });
+                } else if (ev.type === 'encode') {
+                    const ratio = Math.max(0, Math.min(1, ev.encodeRatio ?? 0));
+                    await pushUnit({ status: 'running', phase: 'encode', verifiedPct: 75 + ratio * 15 }, { minIntervalMs: 5_000 });
+                } else if (ev.type === 'upload') {
+                    const ratio = Math.max(0, Math.min(1, ev.uploadRatio ?? 0));
+                    await pushUnit({ status: 'running', phase: 'upload', verifiedPct: 90 + ratio * 9 }, { minIntervalMs: 5_000, force: ratio === 0 });
+                } else if (ev.type === 'scene_cached' || ev.type === 'scene_done') {
+                    if (ev.url) await tracker?.recordSceneUrl(sceneIndex, ev.url).catch(() => {});
+                    await pushUnit({
+                        status: 'success',
+                        phase: 'complete',
+                        verifiedPct: 100,
+                        url: ev.url,
+                        fromCheckpoint: ev.type === 'scene_cached',
+                    }, { force: true });
+                } else if (ev.type === 'scene_failed') {
+                    await pushUnit({
+                        status: 'failure',
+                        phase: 'failed',
+                        verifiedPct: 0,
+                        error: ev.error,
+                    }, { force: true, error: tracker ? classifyPipelineError(ev.error, tracker.attempt) : undefined });
+                }
+            },
+        });
 
-    const payload: StoredSceneRenderResult = {
-        sceneId: scene.id,
-        url: result.urls[0],
-        timing: result.timings[0],
-        animationStopTime: result.animationStopTimes[0],
-        soundEvents: result.perSceneSoundEvents?.[0] ?? [],
-    };
-    if (!payload.url) throw new Error(`No clip URL returned for scene ${sceneIndex}`);
-    if (process.env.REDIS_URL) {
-        const redis = new Redis(process.env.REDIS_URL);
-        try {
-            await redis.set(
-                sceneRenderRedisKey(videoId, sceneIndex),
-                JSON.stringify(payload),
-                'EX',
-                SCENE_RENDER_RESULT_TTL_SECONDS
-            );
-        } finally {
-            await redis.quit();
+        const payload: StoredSceneRenderResult = {
+            sceneId: scene.id,
+            url: result.urls[0],
+            timing: result.timings[0],
+            animationStopTime: result.animationStopTimes[0],
+            soundEvents: result.perSceneSoundEvents?.[0] ?? [],
+        };
+        if (!payload.url) throw new Error(`No clip URL returned for scene ${sceneIndex}`);
+        if (process.env.REDIS_URL) {
+            const redis = new Redis(process.env.REDIS_URL);
+            try {
+                await redis.set(
+                    sceneRenderRedisKey(videoId, sceneIndex),
+                    JSON.stringify(payload),
+                    'EX',
+                    SCENE_RENDER_RESULT_TTL_SECONDS
+                );
+            } finally {
+                await redis.quit();
+            }
         }
+        await tracker?.recordSceneUrl(sceneIndex, payload.url).catch(() => {});
+        await pushUnit({ status: 'success', phase: 'complete', verifiedPct: 100, url: payload.url }, { force: true });
+        console.error(`✅ [Matrix] Scene ${sceneIndex} rendered and recorded: ${payload.url}`);
+    } catch (err) {
+        await pushUnit({
+            status: 'failure',
+            phase: 'failed',
+            verifiedPct: 0,
+            error: err instanceof Error ? err.message : String(err),
+        }, { force: true, error: tracker ? classifyPipelineError(err, tracker.attempt) : undefined }).catch(() => {});
+        throw err;
     }
-    console.error(`✅ [Matrix] Scene ${sceneIndex} rendered and recorded: ${payload.url}`);
 }
 
 async function collectMatrixScenes(videoId: string, scriptData: string) {

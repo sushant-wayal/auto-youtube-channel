@@ -148,8 +148,8 @@ export type PipelineProgressSummary = {
 const VISIBLE_STAGE_KEYS: VisibleStageId[] = [
     'populateIdeas',
     'generateScript',
-    'renderScenes',
     'generateVoiceover',
+    'renderScenes',
     'assembleLongForm',
     'generateThumbnail',
     'uploadYoutube',
