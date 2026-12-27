@@ -161,13 +161,16 @@ export async function POST(req: NextRequest) {
             await redis.set('pipeline:status:overall', 'running', 'EX', 60 * 60 * 24 * 7);
 
             const currentAttempt = parseInt((await redis.hget(`pipeline:run:${runIdStr}:meta`, 'attempt')) || '1', 10) || 1;
-            const nextAttempt = currentAttempt + 1;
+            await redis.del(`pipeline:live-notif:${runIdStr}`);
+            // Keep meta.attempt aligned with GitHub's actual run_attempt rather than incrementing ahead of it;
+            // advancing past currentAttempt here would make incoming runner updates drop as stale_attempt.
             await redis.hset(`pipeline:run:${runIdStr}:meta`, {
                 overallStatus: 'running',
-                attempt: String(nextAttempt),
                 updatedAt: new Date().toISOString(),
             });
             await redis.expire(`pipeline:run:${runIdStr}:meta`, 60 * 60 * 24 * 7);
+
+            const nextAttempt = currentAttempt;
 
             // Reset failed/cancelled stages to 'running' (preserving verifiedPct & checkpoints),
             // and reset downstream blocked/skipped stages (except shortsProcessing with 0 shorts) back to 'pending'
@@ -183,7 +186,7 @@ export async function POST(req: NextRequest) {
                         parsed.error = undefined;
                         parsed.phaseStartedAt = undefined;
                         parsed.expectedPhaseDurationMs = undefined;
-                        parsed.currentActivity = `Retrying ${stageId} (attempt ${nextAttempt}) from last checkpoint...`;
+                        parsed.currentActivity = `Retrying ${stageId} from last checkpoint...`;
                         parsed.heartbeatAt = new Date().toISOString();
                         parsed.updatedAt = parsed.heartbeatAt;
                         await redis.hset(`pipeline:run:${runIdStr}:stages`, stageId, JSON.stringify(parsed));

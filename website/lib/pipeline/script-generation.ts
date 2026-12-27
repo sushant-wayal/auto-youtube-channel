@@ -75,7 +75,7 @@ class ScriptGenerationService {
     duration: number = 7,
     sceneRenderMethod?: "code" | "ai",
     seriesContext?: SeriesContext,
-    extra?: { creatorNotes?: string; retentionFeedback?: string }
+    extra?: { creatorNotes?: string; retentionFeedback?: string; skipCritique?: boolean }
   ): Promise<VideoScript> {
     const renderMethod = sceneRenderMethod ?? this.getSceneRenderMethod();
 
@@ -124,7 +124,7 @@ class ScriptGenerationService {
       });
 
       const draft = this.parseScriptResponse(response, videoIdea, renderMethod, hookStyles);
-      if (renderMethod === "ai" && process.env.DISABLE_SCRIPT_CRITIQUE !== "1") {
+      if (renderMethod === "ai" && !extra?.skipCritique && process.env.DISABLE_SCRIPT_CRITIQUE !== "1") {
         return await this.critiqueAndRewriteScript(draft, videoIdea, hookStyles, renderMethod);
       }
       return draft;
@@ -150,7 +150,7 @@ class ScriptGenerationService {
 Score each dimension 1-10:
 - hook (concrete 0-5s cold open, 5-15s clear viewer promise, first payoff by 45s)
 - clarity (jargon grounded, cause-and-effect unmistakable)
-- pacing (3-4 ~90s levels with payoff -> next question, no padding, no goodbye speech, 6-9 min total)
+- pacing (3-4 ~90s levels split into 6-9 scenes of ~55-85s each with payoff -> next question, no padding, no goodbye speech, 7-10 min total — NEVER collapse the video into 4 giant scenes)
 - originality (specific mechanisms, real trade-offs, zero generic fluff)
 - technicalAccuracy (claims accurate, no invented benchmarks or fake metrics)
 
@@ -205,7 +205,7 @@ ${JSON.stringify({ title: draft.title, description: draft.description, tags: dra
     channelGenre?: string,
     channelGenrePrompt?: string,
     hookStyles: ShortHookStyle[] = pickShortHookStyles(0, 2),
-    extra?: { creatorNotes?: string; retentionFeedback?: string }
+    extra?: { creatorNotes?: string; retentionFeedback?: string; skipCritique?: boolean }
   ): string {
     const storytellerPersona = getStorytellerPersona(channelGenre, channelGenrePrompt);
 
@@ -226,13 +226,13 @@ Visuals are generated separately as custom AI HTML from each scene's narration. 
 ${creatorNotesBlock}${retentionBlock}${buildSeriesContextPrompt(seriesContext)}
 
 ========================
-LONG-FORM STRUCTURE (6-9 MINUTES, STORY DRIVES LENGTH)
+LONG-FORM STRUCTURE (7-10 MINUTES, 6-9 SCENES)
 ========================
 - 0-5 s (cold open): Open directly on the concrete failure, outage, or surprising result in exact terms. NO greeting, NO channel intro, NO textbook definition.
 - 5-15 s (promise): Tell the viewer plainly what they will be able to spot, fix, or build by the end.
 - First real payoff by 45 s: Do NOT stall or tease endlessly — deliver a real, usable insight inside the first 45 seconds.
-- Body = 3 or 4 "levels" (~90 s each, roughly 5-7 scenes total across the video). Each level ends with a clear payoff AND opens the next concrete question that pulls the viewer forward.
-- Length follows the story: aim for 6-9 minutes total (~950-1,450 spoken words at ~160 WPM; ~150-240 words per scene). Set baseDuration = Math.round(wordCount / 2.65). ZERO padding, ZERO filler recaps, ZERO goodbye speech ("thanks for watching, like and subscribe"). End sharply on the final concrete rule of thumb.
+- Body = 3 or 4 "levels" (~90 s each) broken into **6-9 total scenes** (~55-85 s each). NEVER merge the entire video into 4 scenes. Each level ends with a clear payoff AND opens the next concrete question that pulls the viewer forward.
+- Length follows the story: aim for **7-10 minutes total** (~1,150-1,600 spoken words at ~160 WPM; ~160-240 words per scene). Set baseDuration = Math.round(wordCount / 2.65). ZERO padding, ZERO filler recaps, ZERO goodbye speech ("thanks for watching, like and subscribe"). End sharply on the final concrete rule of thumb.
 - Never invent fake benchmarks, fabricated studies, or unverified latency numbers. Use sound reasoning or clearly labeled illustrative examples.
 - Give each scene a short "sceneTitle" (3-7 words, used for YouTube chapters).
 - Keep narration clean for TTS (avoid [PAUSE] tags, emojis, or stage directions).
@@ -842,7 +842,7 @@ If the format is violated, the output will be rejected.
         }
       }
 
-      const narration = parsed.scenes.map((scene: any) => scene.narration).join(" [PAUSE=8s] ");
+      const narration = parsed.scenes.map((scene: any) => scene.narration).join(" ");
 
       const script: VideoScript = {
         title: formatYouTubeTitle(parsed.title || videoIdea, 100),
@@ -851,7 +851,7 @@ If the format is violated, the output will be rejected.
         narration: this.preprocessNarration(narration),
         scenes: Array.isArray(parsed.scenes)
           ? parsed.scenes.map((scene: any, idx: number) => {
-              const narrationText = scene.narration || "";
+              const narrationText = this.preprocessNarration(scene.narration || "");
               const wordCount = narrationText.trim().split(/\s+/).filter(Boolean).length;
               const rate = renderMethod === "ai" ? 2.65 : 2.05;
               const calculatedDuration = Math.round((wordCount / rate) * 10) / 10;
@@ -861,6 +861,7 @@ If the format is violated, the output will be rejected.
                 : Math.max(calculatedDuration, 15);
               return {
                 ...scene,
+                narration: narrationText,
                 id: scene.id || `scene-${idx + 1}`,
                 actions: Array.isArray(scene.actions) ? scene.actions : [],
                 baseDuration,
@@ -946,7 +947,7 @@ If the format is violated, the output will be rejected.
    */
   private preprocessNarration(narration: string): string {
     // Step 1: Remove markdown formatting
-    let processed = narration;
+    let processed = narration.replace(/\[PAUSE[^\]]*\]/gi, ' ');
     processed = processed.replace(/\*\*([^*]+)\*\*/g, '$1'); // Bold
     processed = processed.replace(/\*([^*]+)\*/g, '$1'); // Italic
     processed = processed.replace(/__([^_]+)__/g, '$1'); // Underline

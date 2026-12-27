@@ -366,6 +366,11 @@ function AudioPlayerItem({ url, narration }: { url: string; narration?: string }
     );
 }
 
+function sceneLabelFromUrl(url: string, fallbackIndex: number): string {
+    const match = url.match(/_scene_scene-(\d+)/i);
+    return `Scene ${match ? match[1] : fallbackIndex + 1}`;
+}
+
 function MediaCarousel({ urls, type, narrations }: {
     urls: string[];
     type: 'video' | 'audio';
@@ -377,7 +382,9 @@ function MediaCarousel({ urls, type, narrations }: {
     return (
         <div className="space-y-3">
             <div className="flex items-center justify-between">
-                <span className="text-xs text-gray-500">{activeIndex + 1} / {urls.length}</span>
+                <span className="text-xs text-gray-500">
+                    {type === 'video' ? `${sceneLabelFromUrl(urls[activeIndex], activeIndex)} (${activeIndex + 1} / ${urls.length})` : `${activeIndex + 1} / ${urls.length}`}
+                </span>
                 <div className="flex gap-1">
                     {urls.map((_, i) => (
                         <button

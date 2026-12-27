@@ -331,64 +331,95 @@ export class ClipsRenderService {
     await redis.expire(key, 86400 * 7);
   }
 
+  private async callSceneHtmlApi(ticketLabel: string, payload: Record<string, unknown>): Promise<Response> {
+    const releaseTicket = await acquireSceneHtmlTicket(ticketLabel);
+    try {
+      return await fetch(`${this.websiteDomain}/api/generate-scene-html`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+        signal: AbortSignal.timeout(270_000),
+      });
+    } finally {
+      await releaseTicket();
+    }
+  }
+
   private async generateAiSceneHtml(
     scene: SceneIR,
     duration: number,
     sceneIndex: number
   ): Promise<{ html: string; animationStopTime: number; soundEvents?: SoundEvent[] }> {
-    // Keep the FIFO wait in the long-running renderer worker, not inside a
-    // five-minute Vercel request. The website's project limiter still reserves
-    // a slot for each actual Gemini call (direction, HTML, or direct fallback).
+    // One Vercel request = one Gemini call (300s hard timeout per request).
+    // Ticket locks are acquired and released independently for storyboard, html, and direct fallback.
     await this.onProgress?.({
       type: 'ticket_wait',
       sceneIndex,
       totalScenes: this.scenes.length,
       sceneId: scene.id,
     });
-    const releaseTicket = await acquireSceneHtmlTicket(`${this.jobId}/${scene.id}`);
-    let response: Response;
-    try {
-      await this.onProgress?.({
-        type: 'ai_html',
-        sceneIndex,
-        totalScenes: this.scenes.length,
-        sceneId: scene.id,
-      });
-      response = await fetch(`${this.websiteDomain}/api/generate-scene-html`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          sceneId: scene.id,
-          sceneTitle: scene.sceneTitle,
-          narration: scene.narration || "",
-          duration,
-          wordTimings: this.wordTimingsByScene?.[sceneIndex],
-          isShort: this.isShort,
-          allowEmptyNarration: true,
-        }),
-        signal: AbortSignal.timeout(270_000),
-      });
-    } finally {
-      await releaseTicket();
-    }
-
-    if (!response.ok) {
-      const errorBody = await response.text().catch(() => "");
-      throw new Error(`AI scene HTML generation failed (${response.status}): ${errorBody || response.statusText}`);
-    }
-
-    const data = await response.json() as {
-      html?: string;
-      soundEvents?: SoundEvent[];
-      error?: string;
-      generationMode?: "storyboard" | "direct-html-fallback";
+    const basePayload = {
+      sceneId: scene.id,
+      sceneTitle: scene.sceneTitle,
+      narration: scene.narration || "",
+      duration,
+      wordTimings: this.wordTimingsByScene?.[sceneIndex],
+      isShort: this.isShort,
+      allowEmptyNarration: true,
     };
-    if (!data.html) {
-      throw new Error(data.error || "AI scene HTML generation returned no HTML");
+
+    await this.onProgress?.({
+      type: 'ai_html',
+      sceneIndex,
+      totalScenes: this.scenes.length,
+      sceneId: scene.id,
+    });
+
+    let data: { html?: string; soundEvents?: SoundEvent[]; error?: string; generationMode?: "storyboard" | "direct-html-fallback" } | null = null;
+    try {
+      const sbResp = await this.callSceneHtmlApi(`${this.jobId}/${scene.id}/storyboard`, {
+        ...basePayload,
+        mode: "storyboard",
+      });
+      if (sbResp.ok) {
+        const sbData = await sbResp.json() as { storyboard?: Record<string, unknown> | null; reason?: string };
+        if (sbData.storyboard) {
+          const htmlResp = await this.callSceneHtmlApi(`${this.jobId}/${scene.id}/html`, {
+            ...basePayload,
+            mode: "html",
+            storyboard: sbData.storyboard,
+          });
+          if (htmlResp.ok) {
+            const candidate = await htmlResp.json() as typeof data;
+            if (candidate?.html) data = candidate;
+          } else {
+            console.warn(`[SceneRender] Storyboard HTML HTTP ${htmlResp.status} for ${scene.id}; trying direct-html.`);
+          }
+        } else {
+          console.warn(`[SceneRender] Storyboard unusable for ${scene.id} (${sbData.reason || "invalid"}); trying direct-html.`);
+        }
+      } else {
+        console.warn(`[SceneRender] Storyboard HTTP ${sbResp.status} for ${scene.id}; trying direct-html.`);
+      }
+    } catch (err) {
+      console.warn(`[SceneRender] Storyboard/HTML step failed for ${scene.id}; trying direct-html.`, err);
     }
 
-    if (data.generationMode === "direct-html-fallback") {
-      console.warn(`[SceneRender] Scene ${scene.id} used Gemini's direct HTML fallback after storyboard generation failed.`);
+    if (!data?.html) {
+      const directResp = await this.callSceneHtmlApi(`${this.jobId}/${scene.id}/direct-html`, {
+        ...basePayload,
+        mode: "direct-html",
+      });
+      if (!directResp.ok) {
+        const errorBody = await directResp.text().catch(() => "");
+        throw new Error(`AI scene HTML generation failed (${directResp.status}): ${errorBody || directResp.statusText}`);
+      }
+      data = await directResp.json() as typeof data;
+      console.warn(`[SceneRender] Scene ${scene.id} used Gemini's direct HTML fallback.`);
+    }
+
+    if (!data?.html) {
+      throw new Error(data?.error || "AI scene HTML generation returned no HTML");
     }
 
     let finalHtml = data.html;
@@ -457,8 +488,9 @@ export class ClipsRenderService {
     const height = this.isShort ? 1920 : 1080;
     const parsedMax = Number(process.env.SCENE_MAX_VISUAL_FIXES);
     const maxFixes = Number.isFinite(parsedMax) && parsedMax >= 0 ? Math.floor(parsedMax) : 2;
-    const reserved = await this.reserveVisualFixSlot(maxFixes);
-    if (!reserved) return initialHtml;
+    if (maxFixes <= 0) return initialHtml;
+
+    let reserved = false;
     let keepSlot = false;
     try {
       const sheet = await this.videoRenderer.captureContactSheet({
@@ -466,41 +498,55 @@ export class ClipsRenderService {
         width,
         height,
         duration,
+        savePath: path.resolve("contact-sheets", `${this.jobId}_${scene.id}.png`),
       });
-      const releaseTicket = await acquireSceneHtmlTicket(`${this.jobId}/${scene.id}/fix`);
-      let response: Response;
-      try {
-        response = await fetch(`${this.websiteDomain}/api/generate-scene-html`, {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            mode: "critique-and-fix",
-            sceneId: scene.id,
-            sceneTitle: scene.sceneTitle,
-            narration: scene.narration || "",
-            duration,
-            isShort: this.isShort,
-            allowEmptyNarration: true,
-            html: initialHtml,
-            contactSheetBase64: sheet.base64Png,
-            runtimeErrors: sheet.runtimeErrors,
-            soundEvents,
-            allowFix: true,
-          }),
-          signal: AbortSignal.timeout(270_000),
-        });
-      } finally {
-        await releaseTicket();
-      }
-      if (!response.ok) {
-        console.warn(`[SceneRender] Visual critique/fix skipped for ${scene.id} (HTTP ${response.status}); using initial HTML.`);
+
+      const basePayload = {
+        sceneId: scene.id,
+        sceneTitle: scene.sceneTitle,
+        narration: scene.narration || "",
+        duration,
+        isShort: this.isShort,
+        allowEmptyNarration: true,
+        contactSheetBase64: sheet.base64Png,
+        runtimeErrors: sheet.runtimeErrors,
+      };
+
+      // Step 1: separate Flash-Lite critique call (does not consume a Flash fix slot).
+      const critiqueResp = await this.callSceneHtmlApi(`${this.jobId}/${scene.id}/critique`, {
+        ...basePayload,
+        mode: "critique",
+      });
+      if (!critiqueResp.ok) {
+        console.warn(`[SceneRender] Visual critique skipped for ${scene.id} (HTTP ${critiqueResp.status}); using initial HTML.`);
         return initialHtml;
       }
-      const fixed = await response.json() as { html?: string; fixed?: boolean; needsFix?: boolean };
-      if (!fixed.fixed || !fixed.html) {
-        console.error(`ℹ️ Visual critique for scene ${scene.id}: ${fixed.needsFix ? `fix skipped (cap ${maxFixes})` : "passed, no Flash fix spent"}.`);
+      const critiqueData = await critiqueResp.json() as { critique?: string; needsFix?: boolean };
+      if (!critiqueData.needsFix || !critiqueData.critique) {
+        console.error(`ℹ️ Visual critique for scene ${scene.id}: passed, no Flash fix spent.`);
         return initialHtml;
       }
+
+      // Step 2: reserve a shared Flash fix slot only when critique actually requests a rewrite.
+      reserved = await this.reserveVisualFixSlot(maxFixes);
+      if (!reserved) {
+        console.error(`ℹ️ Visual critique for scene ${scene.id}: fix skipped (cap ${maxFixes} reached).`);
+        return initialHtml;
+      }
+
+      const fixResp = await this.callSceneHtmlApi(`${this.jobId}/${scene.id}/fix`, {
+        ...basePayload,
+        mode: "fix",
+        html: initialHtml,
+        critique: critiqueData.critique,
+        soundEvents,
+      });
+      if (!fixResp.ok) {
+        console.warn(`[SceneRender] Visual fix skipped for ${scene.id} (HTTP ${fixResp.status}); using initial HTML.`);
+        return initialHtml;
+      }
+      const fixed = await fixResp.json() as { html?: string; fixed?: boolean };
+      if (!fixed.fixed || !fixed.html) return initialHtml;
       keepSlot = true;
 
       // Keep the original HTML if the rewrite introduces runtime JS errors.
@@ -509,6 +555,7 @@ export class ClipsRenderService {
         width,
         height,
         duration,
+        savePath: path.resolve("contact-sheets", `${this.jobId}_${scene.id}_fixed.png`),
       });
       if (check.runtimeErrors.length > 0 && sheet.runtimeErrors.length === 0) {
         console.warn(`[SceneRender] Visual fix introduced JS error for ${scene.id} (${check.runtimeErrors[0]}); keeping initial HTML.`);
@@ -520,7 +567,7 @@ export class ClipsRenderService {
       console.warn(`[SceneRender] Visual critique/fix failed for ${scene.id}; keeping initial HTML.`, err);
       return initialHtml;
     } finally {
-      if (!keepSlot) await this.releaseVisualFixSlot().catch(() => {});
+      if (reserved && !keepSlot) await this.releaseVisualFixSlot().catch(() => {});
     }
   }
 

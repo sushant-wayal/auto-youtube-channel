@@ -192,8 +192,9 @@ export class HtmlToVideoService {
     width: number;
     height: number;
     duration: number;
+    savePath?: string;
   }): Promise<{ base64Png: string; runtimeErrors: string[] }> {
-    const { html, width, height, duration } = opts;
+    const { html, width, height, duration, savePath } = opts;
     const sheetDir = path.resolve(`.sheet_tmp_${Date.now()}`);
     const outSheet = path.join(sheetDir, "sheet.png");
     fs.mkdirSync(sheetDir, { recursive: true });
@@ -251,6 +252,10 @@ export class HtmlToVideoService {
         ff.on("error", reject);
         ff.on("close", code => code === 0 ? resolve() : reject(new Error(`contact sheet ffmpeg exit ${code}`)));
       });
+      if (savePath) {
+        fs.mkdirSync(path.dirname(savePath), { recursive: true });
+        fs.copyFileSync(outSheet, savePath);
+      }
       return {
         base64Png: fs.readFileSync(outSheet).toString("base64"),
         runtimeErrors,

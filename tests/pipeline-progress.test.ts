@@ -610,6 +610,24 @@ async function testParallelStageUnitMergesAndVoiceFirstOrder() {
     const after = await tracker.getStageRecord('renderScenes');
     assert.strictEqual(after!.status, 'success');
     assert.strictEqual(after!.verifiedPct, 100);
+
+    // One failed unit MUST NOT mark stage 'failure' while any sibling unit is still running
+    const tracker2 = new PipelineProgressTracker({ redis, runId: 'run-matrix-fail', attempt: 1 });
+    await tracker2.updateStageUnit('renderScenes', 2, {
+        index: 1, id: 'scene-2', status: 'running', phase: 'ai_html', verifiedPct: 10,
+    }, { activityPrefix: 'Scenes', provider: 'ai', force: true });
+    await tracker2.updateStageUnit('renderScenes', 2, {
+        index: 0, id: 'scene-1', status: 'failure', phase: 'failed', verifiedPct: 0, error: 'timeout',
+    }, { activityPrefix: 'Scenes', provider: 'ai', force: true });
+    const whileSiblingRunning = await tracker2.getStageRecord('renderScenes');
+    assert.strictEqual(whileSiblingRunning!.status, 'running', 'Stage must stay running while sibling unit runs');
+    assert.ok(whileSiblingRunning!.currentActivity.includes('1 failed'));
+
+    await tracker2.updateStageUnit('renderScenes', 2, {
+        index: 1, id: 'scene-2', status: 'success', phase: 'complete', verifiedPct: 100, url: 'https://cdn/s2.mp4',
+    }, { activityPrefix: 'Scenes', provider: 'ai', force: true });
+    const afterAllStopped = await tracker2.getStageRecord('renderScenes');
+    assert.strictEqual(afterAllStopped!.status, 'failure', 'Stage flips to failure once no unit is running');
 }
 
 async function main() {

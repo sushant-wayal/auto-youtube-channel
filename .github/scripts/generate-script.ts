@@ -176,18 +176,19 @@ async function generateScript(customIdea?: string): Promise<{ videoId: string; s
         }, { force: true });
 
         const genStartMs = Date.now();
-        // Call the script generation API
+        // Step 1: Single-responsibility draft request (full 300s Vercel budget).
         const response = await fetch(`${websiteDomain}/api/generate-script`, {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
-            // Carry the Redis-resolved setting into the separately deployed website API.
             body: JSON.stringify({
+                mode: 'draft',
                 videoIdea,
                 sceneRenderMethod,
                 seriesContext,
                 ...(creatorNotes ? { creatorNotes } : {}),
                 ...(retentionFeedback ? { retentionFeedback } : {}),
             }),
+            signal: AbortSignal.timeout(270_000),
         });
 
         if (!response.ok) {
@@ -199,6 +200,35 @@ async function generateScript(customIdea?: string): Promise<{ videoId: string; s
 
         if (!data.script) {
             throw new Error(data.error || 'Failed to generate script');
+        }
+
+        // Step 2: Separate critique-and-rewrite request so each call stays within Vercel's 300s window.
+        if (sceneRenderMethod === 'ai' && process.env.DISABLE_SCRIPT_CRITIQUE !== '1') {
+            try {
+                const draftHookStyles = (data.script.shorts || []).map(s => s.hookStyle).filter(Boolean);
+                const critiqueResp = await fetch(`${websiteDomain}/api/generate-script`, {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({
+                        mode: 'critique',
+                        videoIdea,
+                        sceneRenderMethod,
+                        draft: data.script,
+                        hookStyles: draftHookStyles,
+                    }),
+                    signal: AbortSignal.timeout(270_000),
+                });
+                if (critiqueResp.ok) {
+                    const critiqueData = await critiqueResp.json() as { script?: VideoScript };
+                    if (critiqueData.script?.scenes?.length) {
+                        data.script = critiqueData.script;
+                    }
+                } else {
+                    console.warn(`⚠️ Script critique HTTP ${critiqueResp.status}; keeping initial draft.`);
+                }
+            } catch (critiqueErr) {
+                console.warn('⚠️ Script critique call failed; keeping initial draft:', critiqueErr);
+            }
         }
 
         await tracker?.recordDurationMetric(metricKey, Date.now() - genStartMs);

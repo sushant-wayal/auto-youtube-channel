@@ -201,14 +201,17 @@ end)
 
 local totalUnits = math.max(1, tonumber(meta.totalUnits) or tonumber(stage.totalUnits) or #units)
 local completed = 0
+local failed = 0
 local pctSum = 0
-local anyFailed = false
+local anyRunning = false
 for _, u in ipairs(units) do
     pctSum = pctSum + math.max(0, math.min(100, tonumber(u.verifiedPct) or 0))
     if u.status == 'success' then
         completed = completed + 1
     elseif u.status == 'failure' then
-        anyFailed = true
+        failed = failed + 1
+    elseif u.status == 'running' or u.status == 'retrying' then
+        anyRunning = true
     end
 end
 
@@ -228,12 +231,18 @@ stage.totalUnits = totalUnits
 stage.completedUnits = completed
 stage.verifiedPct = nextVerified
 stage.currentPhase = unit.phase or stage.currentPhase or 'running'
-if unit.status == 'failure' then
+-- Keep the stage (and overall pipeline) in 'running' state while any sibling unit is still active.
+if anyRunning then
+    stage.status = 'running'
+    if failed > 0 then
+        stage.currentActivity = meta.activityPrefix .. ' ' .. tostring(completed) .. '/' .. tostring(totalUnits) .. ' done, ' .. tostring(failed) .. ' failed (' .. tostring(math.floor(nextVerified + 0.5)) .. '%)'
+    else
+        stage.currentActivity = meta.activityPrefix .. ' ' .. tostring(completed) .. '/' .. tostring(totalUnits) .. ' done (' .. tostring(math.floor(nextVerified + 0.5)) .. '%)'
+    end
+elseif failed > 0 then
     stage.status = 'failure'
-    stage.currentActivity = meta.activityPrefix .. ' scene ' .. tostring((tonumber(unit.index) or 0) + 1) .. '/' .. tostring(totalUnits) .. ' failed'
-    stage.error = meta.error
-elseif anyFailed then
-    stage.status = 'failure'
+    stage.currentActivity = meta.activityPrefix .. ' ' .. tostring(completed) .. '/' .. tostring(totalUnits) .. ' done, ' .. tostring(failed) .. ' failed'
+    if meta.error then stage.error = meta.error end
 else
     stage.status = 'running'
     stage.currentActivity = meta.activityPrefix .. ' ' .. tostring(completed) .. '/' .. tostring(totalUnits) .. ' done (' .. tostring(math.floor(nextVerified + 0.5)) .. '%)'
@@ -297,8 +306,9 @@ function mergeStageUnitFallback(
     );
     const rawPct = Math.min(100, Math.round((units.reduce((s, u) => s + Math.max(0, Math.min(100, u.verifiedPct)), 0) / safeTotal) * 100) / 100);
     const verifiedPct = Math.max(stage?.verifiedPct ?? 0, rawPct);
-    const anyFailed = units.some(u => u.status === 'failure');
-    const status: StageStatus = safeUnit.status === 'failure' || anyFailed ? 'failure' : 'running';
+    const failed = units.filter(u => u.status === 'failure').length;
+    const anyRunning = units.some(u => u.status === 'running' || u.status === 'retrying');
+    const status: StageStatus = !anyRunning && failed > 0 ? 'failure' : 'running';
 
     return {
         stageId,
@@ -312,9 +322,11 @@ function mergeStageUnitFallback(
         totalUnits: safeTotal,
         currentPhase: safeUnit.phase || stage?.currentPhase || 'running',
         currentActivity:
-            safeUnit.status === 'failure'
-                ? `${meta.activityPrefix} scene ${safeUnit.index + 1}/${safeTotal} failed`
-                : `${meta.activityPrefix} ${completed}/${safeTotal} done (${Math.round(verifiedPct)}%)`,
+            !anyRunning && failed > 0
+                ? `${meta.activityPrefix} ${completed}/${safeTotal} done, ${failed} failed`
+                : failed > 0
+                    ? `${meta.activityPrefix} ${completed}/${safeTotal} done, ${failed} failed (${Math.round(verifiedPct)}%)`
+                    : `${meta.activityPrefix} ${completed}/${safeTotal} done (${Math.round(verifiedPct)}%)`,
         provider: meta.provider || stage?.provider,
         units,
         heartbeatAt: meta.nowIso,

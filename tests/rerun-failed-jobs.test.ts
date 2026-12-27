@@ -15,6 +15,9 @@ class MockRedis {
         this.kv.set(key, val);
         return 'OK';
     }
+    async del(key: string) {
+        return this.kv.delete(key) ? 1 : 0;
+    }
     async hget(key: string, field: string) {
         return this.hashes.get(key)?.[field] ?? null;
     }

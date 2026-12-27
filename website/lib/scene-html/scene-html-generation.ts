@@ -483,13 +483,11 @@ export class SceneHtmlGenerationService {
     return result.html;
   }
 
-  async generateScene(input: SceneHtmlGenerationInput): Promise<SceneHtmlGenerationResult> {
+  /** Single-responsibility step 1: generate and validate storyboard JSON (1 Gemini call). */
+  async generateStoryboard(input: SceneHtmlGenerationInput): Promise<{ storyboard: SceneStoryboard | null; reason?: string }> {
     const duration = Math.min(Math.max(input.duration ?? 30, 1), 120);
     const sceneInput = { ...input, duration };
-    const sceneLabel = input.sceneId || "unknown scene";
     const deadlineAt = Date.now() + SCENE_GENERATION_BUDGET_MS;
-    let storyboard: SceneStoryboard;
-
     const directionModels = Array.from(new Set(
       [process.env.GEMINI_DIRECTION_MODEL || "gemini-3.6-flash", "gemini-3.6-flash", "gemini-3.8-flash"]
         .filter((m): m is string => Boolean(m?.trim())),
@@ -507,53 +505,63 @@ export class SceneHtmlGenerationService {
       });
       const parsedStoryboard = parseJsonObject(rawStoryboard);
       if (!parsedStoryboard) {
-        throw new Error(`Storyboard response was not parseable JSON (${rawStoryboard.length} characters)`);
+        return { storyboard: null, reason: `Storyboard response was not parseable JSON (${rawStoryboard.length} characters)` };
       }
       const validation = inspectStoryboard(parsedStoryboard, duration);
-      if (!validation.valid) throw new Error(`Storyboard validation failed: ${validation.reason}`);
-
-      storyboard = normalizeStoryboard(parsedStoryboard, sceneInput);
-    } catch (storyboardError) {
-      console.warn(`[SceneHTML] Storyboard generation/validation failed for ${sceneLabel}; trying direct HTML generation.`, storyboardError);
-      return this.generateDirectHtml(sceneInput, deadlineAt);
+      if (!validation.valid) return { storyboard: null, reason: `Storyboard validation failed: ${validation.reason}` };
+      return { storyboard: normalizeStoryboard(parsedStoryboard, sceneInput) };
+    } catch (err) {
+      return { storyboard: null, reason: err instanceof Error ? err.message : String(err) };
     }
+  }
 
+  /** Single-responsibility step 2: generate Canvas 2D HTML from an approved storyboard (1 Gemini call). */
+  async generateHtmlFromStoryboard(
+    input: SceneHtmlGenerationInput,
+    storyboard: SceneStoryboard,
+  ): Promise<SceneHtmlGenerationResult> {
+    const duration = Math.min(Math.max(input.duration ?? 30, 1), 120);
+    const sceneInput = { ...input, duration };
+    const deadlineAt = Date.now() + SCENE_GENERATION_BUDGET_MS;
     const htmlModels = Array.from(new Set(
       [process.env.GEMINI_HTML_MODEL || process.env.GEMINI_MODEL, "gemini-3.8-flash", "gemini-3.6-flash"]
         .filter((m): m is string => Boolean(m?.trim())),
     ));
-    let rawHtml: string;
-    try {
-      rawHtml = await this.createHtmlGemini().generateText(this.buildHtmlPrompt(sceneInput, storyboard), {
-        model: htmlModels[0],
-        allowedModels: htmlModels,
-        feature: "scene_html",
-        temperature: 0.7,
-        topP: 0.92,
-        maxAttempts: 2,
-        deadlineAt,
-      });
-    } catch (htmlGenerationError) {
-      // The direct prompt is shorter and can recover from a failed storyboard-to-HTML
-      // request. Its retries remain bounded by the same per-scene deadline.
-      console.warn(`[SceneHTML] Storyboard-approved HTML request failed for ${sceneLabel}; trying direct HTML within the remaining scene budget.`, htmlGenerationError);
-      return this.generateDirectHtml(sceneInput, deadlineAt);
-    }
-
-    try {
-      assertGeneratedHtml(rawHtml);
-    } catch (invalidStoryboardHtml) {
-      console.warn(`[SceneHTML] Storyboard HTML response was unusable for ${sceneLabel}; trying direct HTML generation.`, invalidStoryboardHtml);
-      return this.generateDirectHtml(sceneInput, deadlineAt);
-    }
-
+    const rawHtml = await this.createHtmlGemini().generateText(this.buildHtmlPrompt(sceneInput, storyboard), {
+      model: htmlModels[0],
+      allowedModels: htmlModels,
+      feature: "scene_html",
+      temperature: 0.7,
+      topP: 0.92,
+      maxAttempts: 2,
+      deadlineAt,
+    });
+    assertGeneratedHtml(rawHtml);
     const soundEvents: SoundEvent[] = storyboard.soundEvents.map(({ visualMoment: _visualMoment, ...event }) => event);
     return {
-      html: sanitizeGeneratedHtml(rawHtml, input, soundEvents),
+      html: sanitizeGeneratedHtml(rawHtml, sceneInput, soundEvents),
       soundEvents,
       storyboard,
       generationMode: "storyboard",
     };
+  }
+
+  /** Single-responsibility fallback: generate Canvas 2D HTML directly from narration (1 Gemini call). */
+  async generateDirectHtmlScene(input: SceneHtmlGenerationInput): Promise<SceneHtmlGenerationResult> {
+    const duration = Math.min(Math.max(input.duration ?? 30, 1), 120);
+    return this.generateDirectHtml({ ...input, duration }, Date.now() + SCENE_GENERATION_BUDGET_MS);
+  }
+
+  async generateScene(input: SceneHtmlGenerationInput): Promise<SceneHtmlGenerationResult> {
+    const sb = await this.generateStoryboard(input);
+    if (sb.storyboard) {
+      try {
+        return await this.generateHtmlFromStoryboard(input, sb.storyboard);
+      } catch (err) {
+        console.warn(`[SceneHTML] Storyboard HTML failed for ${input.sceneId || "unknown"}; falling back to direct HTML.`, err);
+      }
+    }
+    return this.generateDirectHtmlScene(input);
   }
 
   private async generateDirectHtml(
@@ -586,13 +594,11 @@ export class SceneHtmlGenerationService {
     }
   }
 
-  async critiqueAndFixHtml(input: SceneHtmlGenerationInput & {
-    html: string;
+  /** Single-responsibility visual critique on contact sheet PNG (1 Flash-Lite call). */
+  async critiqueHtml(input: SceneHtmlGenerationInput & {
     contactSheetBase64: string;
     runtimeErrors?: string[];
-    soundEvents?: SoundEvent[];
-    allowFix?: boolean;
-  }): Promise<{ html: string; critique: string; fixed: boolean; needsFix: boolean }> {
+  }): Promise<{ critique: string; needsFix: boolean }> {
     const duration = Math.min(Math.max(input.duration ?? 30, 1), 120);
     const width = input.isShort ? 1080 : 1920;
     const height = input.isShort ? 1920 : 1080;
@@ -614,13 +620,25 @@ export class SceneHtmlGenerationService {
         image,
       },
     );
+    return {
+      critique,
+      needsFix: parseCritiqueNeedsFix(critique, input.runtimeErrors?.length ?? 0),
+    };
+  }
 
-    const needsFix = parseCritiqueNeedsFix(critique, input.runtimeErrors?.length ?? 0);
-    // Preserve scarce Flash RPD: only run a rewrite when critique/errors warrant it and budget allows.
-    if (!needsFix || input.allowFix === false) {
-      return { html: input.html, critique, fixed: false, needsFix };
-    }
-
+  /** Single-responsibility visual repair from contact sheet + critique (1 Flash call). */
+  async fixHtmlFromCritique(input: SceneHtmlGenerationInput & {
+    html: string;
+    contactSheetBase64: string;
+    critique: string;
+    runtimeErrors?: string[];
+    soundEvents?: SoundEvent[];
+  }): Promise<{ html: string; fixed: boolean }> {
+    const duration = Math.min(Math.max(input.duration ?? 30, 1), 120);
+    const width = input.isShort ? 1080 : 1920;
+    const height = input.isShort ? 1920 : 1080;
+    const deadlineAt = Date.now() + SCENE_GENERATION_BUDGET_MS;
+    const image = { mimeType: "image/png", data: input.contactSheetBase64 };
     const htmlModels = Array.from(new Set(
       [process.env.GEMINI_HTML_MODEL || process.env.GEMINI_MODEL, "gemini-3.8-flash", "gemini-3.6-flash"]
         .filter((m): m is string => Boolean(m?.trim())),
@@ -634,7 +652,7 @@ export class SceneHtmlGenerationService {
 Attached is the rendered 4x3 contact sheet for this ${duration.toFixed(2)}s (${width}x${height}) scene, the Art Director's critique, and the current HTML.
 
 CRITIQUE:
-${critique}
+${input.critique}
 ${input.runtimeErrors?.length ? `\nRUNTIME JS ERRORS TO FIX:\n${input.runtimeErrors.join("\n")}\n` : ""}
 CURRENT HTML:
 ${cleanCurrentHtml}
@@ -653,10 +671,23 @@ TASK: Fix EVERY runtime error, edge clip (keep ALL text strictly inside x: 90..$
     assertGeneratedHtml(rawFixed);
     return {
       html: sanitizeGeneratedHtml(rawFixed, { ...input, duration }, input.soundEvents),
-      critique,
       fixed: true,
-      needsFix,
     };
+  }
+
+  async critiqueAndFixHtml(input: SceneHtmlGenerationInput & {
+    html: string;
+    contactSheetBase64: string;
+    runtimeErrors?: string[];
+    soundEvents?: SoundEvent[];
+    allowFix?: boolean;
+  }): Promise<{ html: string; critique: string; fixed: boolean; needsFix: boolean }> {
+    const { critique, needsFix } = await this.critiqueHtml(input);
+    if (!needsFix || input.allowFix === false) {
+      return { html: input.html, critique, fixed: false, needsFix };
+    }
+    const { html } = await this.fixHtmlFromCritique({ ...input, critique });
+    return { html, critique, fixed: true, needsFix };
   }
 
   private createDirectionGemini(): GeminiService {

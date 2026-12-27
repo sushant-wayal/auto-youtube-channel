@@ -1155,18 +1155,22 @@ export default function PipelineStatusScreen({ route }: { route?: { params?: { r
                                         <>
                                             {/* Scene Selector Strip */}
                                             <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={styles.tabStrip}>
-                                                {activeData.sceneUrls.map((_, idx) => (
+                                                {activeData.sceneUrls.map((url, idx) => {
+                                                    const match = url.match(/_scene_scene-(\d+)/i);
+                                                    const sceneNum = match ? match[1] : String(idx + 1);
+                                                    return (
                                                     <TouchableOpacity
-                                                        key={idx}
+                                                        key={url || idx}
                                                         style={[styles.sceneTab, selectedRenderScene === idx && styles.sceneTabActive]}
                                                         onPress={() => setSelectedRenderScene(idx)}
                                                         activeOpacity={0.7}
                                                     >
                                                         <Text style={[styles.sceneTabText, selectedRenderScene === idx && styles.sceneTabTextActive]}>
-                                                            Scene {idx + 1}
+                                                            Scene {sceneNum}
                                                         </Text>
                                                     </TouchableOpacity>
-                                                ))}
+                                                    );
+                                                })}
                                             </ScrollView>
 
                                             {/* Video Preview Frame */}
@@ -1180,7 +1184,9 @@ export default function PipelineStatusScreen({ route }: { route?: { params?: { r
                                                 />
                                                 <View style={styles.videoTopBadge} pointerEvents="none">
                                                     <Ionicons name="film-outline" size={11} color={colors.sandstone} />
-                                                    <Text style={styles.videoTopBadgeText}>Scene 0{selectedRenderScene + 1} Preview</Text>
+                                                    <Text style={styles.videoTopBadgeText}>
+                                                        {`Scene ${((activeData.sceneUrls[selectedRenderScene] || '').match(/_scene_scene-(\d+)/i)?.[1] || String(selectedRenderScene + 1)).padStart(2, '0')} Preview`}
+                                                    </Text>
                                                 </View>
                                             </View>
                                         </>

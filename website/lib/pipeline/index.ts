@@ -91,7 +91,7 @@ class VideoGenerationPipeline {
         videoIdea: string,
         sceneRenderMethod?: "code" | "ai",
         seriesContext?: SeriesContext,
-        extra?: { creatorNotes?: string; retentionFeedback?: string }
+        extra?: { creatorNotes?: string; retentionFeedback?: string; skipCritique?: boolean }
     ): Promise<VideoScript> {
         return await this.scriptService.generateScript(
             videoIdea,

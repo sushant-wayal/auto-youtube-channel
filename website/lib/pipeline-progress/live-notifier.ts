@@ -367,7 +367,14 @@ export async function sendLivePipelineUpdate(
         .map(raw => safeJsonParse<RawShortProgressRecord>(raw))
         .filter((s): s is RawShortProgressRecord => Boolean(s));
 
-    const attempt = parseInt(runMeta.attempt || '1', 10) || 1;
+    const metaAttempt = parseInt(runMeta.attempt || '1', 10) || 1;
+    // Derive attempt from the highest stage record too so reruns started straight in GitHub Actions
+    // advance past an earlier terminal live-notification latch instead of dropping as already_terminal.
+    const maxStageAttempt = Object.values(stageRecords).reduce(
+        (max, rec) => Math.max(max, rec?.attempt || 0),
+        0
+    );
+    const attempt = Math.max(metaAttempt, maxStageAttempt);
     const expectedScenes = parseInt(runMeta.expectedScenes || '0', 10) || 0;
     const expectedShorts = parseInt(runMeta.expectedShorts || '0', 10) || shorts.length;
 
