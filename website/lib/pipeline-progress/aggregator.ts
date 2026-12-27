@@ -260,7 +260,9 @@ function buildStageView(
         activeUnitSpanPct: raw?.activeUnitSpanPct,
         phaseStartedAt: raw?.phaseStartedAt,
         expectedPhaseDurationMs: raw?.expectedPhaseDurationMs,
-        completedUnits: raw?.completedUnits ?? (status === 'success' ? Math.max(1, fallbackUnits.total) : fallbackUnits.completed),
+        completedUnits: raw
+            ? Math.max(raw.completedUnits, fallbackUnits.completed)
+            : (status === 'success' ? Math.max(1, fallbackUnits.total) : fallbackUnits.completed),
         totalUnits: raw?.totalUnits ?? fallbackUnits.total,
         currentPhase: raw?.currentPhase,
         currentActivity: raw?.currentActivity || defaultActivity,

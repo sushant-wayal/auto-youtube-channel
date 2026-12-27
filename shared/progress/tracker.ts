@@ -137,7 +137,9 @@ if stage then
         return 'STALE_ATTEMPT'
     end
     if inAttempt > exAttempt then
-        stage = nil
+        -- Preserve completed sibling units across reruns instead of resetting progress to 0/N.
+        stage.attempt = inAttempt
+        stage.error = nil
     end
 end
 
@@ -275,7 +277,9 @@ function mergeStageUnitFallback(
     let stage = existing;
     if (stage) {
         if (meta.attempt < stage.attempt) return null;
-        if (meta.attempt > stage.attempt) stage = null;
+        if (meta.attempt > stage.attempt) {
+            stage = { ...stage, attempt: meta.attempt, error: undefined };
+        }
     }
     if (stage?.status === 'success') return null;
 

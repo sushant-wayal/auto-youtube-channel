@@ -628,6 +628,17 @@ async function testParallelStageUnitMergesAndVoiceFirstOrder() {
     }, { activityPrefix: 'Scenes', provider: 'ai', force: true });
     const afterAllStopped = await tracker2.getStageRecord('renderScenes');
     assert.strictEqual(afterAllStopped!.status, 'failure', 'Stage flips to failure once no unit is running');
+
+    // Rerunning on a higher attempt must preserve completed sibling units (never reset 1/2 back to 0/2)
+    const tracker2Retry = new PipelineProgressTracker({ redis, runId: 'run-matrix-fail', attempt: 2 });
+    await tracker2Retry.updateStageUnit('renderScenes', 2, {
+        index: 0, id: 'scene-1', status: 'running', phase: 'ai_html', verifiedPct: 10,
+    }, { activityPrefix: 'Scenes', provider: 'ai', force: true });
+    const onRetry = await tracker2Retry.getStageRecord('renderScenes');
+    assert.strictEqual(onRetry!.attempt, 2);
+    assert.strictEqual(onRetry!.status, 'running');
+    assert.strictEqual(onRetry!.completedUnits, 1, 'Completed sibling unit must survive rerun attempt bump');
+    assert.strictEqual(onRetry!.verifiedPct, 55, 'Verified pct must keep completed sibling (100+10)/2');
 }
 
 async function main() {
