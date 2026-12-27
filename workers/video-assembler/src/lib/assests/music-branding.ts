@@ -3,16 +3,16 @@
  * Handles background music selection and branding asset retrieval
  */
 
-import crypto from 'crypto';
 import fs from 'fs';
 import path from 'path';
 
 const assetsDir = path.join(__dirname, '../../assets');
 
 /**
- * Pick a background music track deterministically by videoId (rotates across bundled mp3 tracks).
+ * Pick background music track — locked to track2.mp3 for consistent, subtle branding across all videos.
  */
 export function pickBackgroundTrack(videoId?: string): string {
+  void videoId;
   const musicDir = path.join(assetsDir, 'music');
 
   if (!fs.existsSync(musicDir)) {
@@ -20,6 +20,12 @@ export function pickBackgroundTrack(videoId?: string): string {
       `Music directory not found: ${musicDir}\n` +
       'Please create assets/music and add some copyright-free .mp3 tracks.'
     );
+  }
+
+  const lockedTrack = path.join(musicDir, 'track2.mp3');
+  if (fs.existsSync(lockedTrack)) {
+    console.error('🎵 Using locked background track: track2.mp3');
+    return lockedTrack;
   }
 
   const mp3Files = fs
@@ -34,13 +40,10 @@ export function pickBackgroundTrack(videoId?: string): string {
     );
   }
 
-  const index = videoId
-    ? crypto.createHash('sha256').update(videoId).digest()[0] % mp3Files.length
-    : 0;
-  const selectedTrack = mp3Files[index];
+  const selectedTrack = mp3Files[0];
   const trackPath = path.join(musicDir, selectedTrack);
 
-  console.error(`🎵 Selected background track (${index + 1}/${mp3Files.length}): ${selectedTrack}`);
+  console.error(`🎵 Selected fallback background track: ${selectedTrack}`);
   return trackPath;
 }
 

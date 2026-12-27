@@ -558,11 +558,12 @@ class F5TTSService {
                     provider: 'f5',
                     textHash: task.textHash,
                 });
-                console.error(`Uploading narration part ${task.index + 1} to Cloudinary...`);
+                const publicId = (task.sceneId || `part-${task.index + 1}`).replace(/[^a-zA-Z0-9_-]/g, '-');
+                console.error(`Uploading narration ${publicId} (part ${task.index + 1}) to Cloudinary...`);
                 const upload = await this.cloudinaryService.uploadAudio(
                     audioPath,
                     `narrations/${jobId}`,
-                    `part-${task.index + 1}`
+                    publicId
                 );
                 console.error(`✅ Narration part ${task.index + 1} uploaded: ${upload.secureUrl}`);
                 audioUrls[task.index] = upload.secureUrl;

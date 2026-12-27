@@ -815,8 +815,8 @@ export class VideoAssemblyService {
         const preNormPath = path.join(path.dirname(outputPath), 'mixed_pre_norm.wav');
         const filterComplex =
             `[0:a]aresample=48000,aformat=channel_layouts=stereo,asplit=2[voice_main][voice_sc];` +
-            `[1:a]aloop=loop=-1:size=2e+09,atrim=0:${videoDuration},aresample=48000,aformat=channel_layouts=stereo,volume=0.22[music_raw];` +
-            `[music_raw][voice_sc]sidechaincompress=threshold=0.03:ratio=6:attack=25:release=350[music_ducked];` +
+            `[1:a]aloop=loop=-1:size=2e+09,atrim=0:${videoDuration},aresample=48000,aformat=channel_layouts=stereo,volume=0.05[music_raw];` +
+            `[music_raw][voice_sc]sidechaincompress=threshold=0.02:ratio=8:attack=20:release=450[music_ducked];` +
             `[voice_main][music_ducked]amix=inputs=2:duration=first:dropout_transition=0,volume=2[out]`;
 
         await runFFmpeg({
