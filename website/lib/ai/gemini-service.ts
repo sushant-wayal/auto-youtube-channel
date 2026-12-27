@@ -125,17 +125,37 @@ class GeminiService {
                     ? [{ text: prompt }, { inlineData: config.image }]
                     : prompt;
 
-                const result = await this.genAI.models.generateContent({
-                    model: modelName,
-                    contents,
-                    config: {
-                        temperature: config?.temperature,
-                        maxOutputTokens: config?.maxOutputTokens,
-                        topP: config?.topP,
-                        topK: config?.topK,
-                        httpOptions: config?.timeoutMs ? { timeout: config.timeoutMs } : undefined,
-                    },
-                });
+                const effectiveTimeoutMs = config?.timeoutMs
+                    ? Math.max(
+                        15_000,
+                        Math.min(
+                            config.timeoutMs,
+                            Number.isFinite(remainingAfterSlot) ? remainingAfterSlot - 10_000 : config.timeoutMs,
+                        ),
+                    )
+                    : undefined;
+                const controller = effectiveTimeoutMs ? new AbortController() : undefined;
+                const timer = controller && effectiveTimeoutMs
+                    ? setTimeout(() => controller.abort(new Error(`Gemini attempt timed out after ${effectiveTimeoutMs}ms`)), effectiveTimeoutMs)
+                    : undefined;
+
+                let result: GenerateContentResponse;
+                try {
+                    result = await this.genAI.models.generateContent({
+                        model: modelName,
+                        contents,
+                        config: {
+                            temperature: config?.temperature,
+                            maxOutputTokens: config?.maxOutputTokens,
+                            topP: config?.topP,
+                            topK: config?.topK,
+                            ...(controller ? { abortSignal: controller.signal } : {}),
+                            httpOptions: effectiveTimeoutMs ? { timeout: effectiveTimeoutMs } : undefined,
+                        },
+                    });
+                } finally {
+                    if (timer) clearTimeout(timer);
+                }
 
                 await recordLlmUsage({
                     feature: config?.feature || "unspecified",
@@ -182,6 +202,7 @@ class GeminiService {
                     message.includes("deadline exceeded") ||
                     message.includes("timed out") ||
                     message.includes("timeout") ||
+                    message.includes("abort") ||
                     message.includes("etimedout") ||
                     message.includes("econnreset") ||
                     message.includes("quota") ||

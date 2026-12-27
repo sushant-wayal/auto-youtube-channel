@@ -489,7 +489,7 @@ export class SceneHtmlGenerationService {
     const sceneInput = { ...input, duration };
     const deadlineAt = Date.now() + SCENE_GENERATION_BUDGET_MS;
     const directionModels = Array.from(new Set(
-      [process.env.GEMINI_DIRECTION_MODEL || "gemini-3.6-flash", "gemini-3.6-flash", "gemini-3.8-flash", "gemini-helium", "gemini-4-hydrogen"]
+      [process.env.GEMINI_DIRECTION_MODEL || "gemini-3.6-flash", "gemini-3.6-flash", "gemini-3.8-flash", "gemini-helium"]
         .filter((m): m is string => Boolean(m?.trim())),
     ));
     try {
@@ -500,7 +500,8 @@ export class SceneHtmlGenerationService {
         temperature: 0.4,
         topP: 0.9,
         maxOutputTokens: 7000,
-        maxAttempts: 4,
+        maxAttempts: 3,
+        timeoutMs: 100_000,
         deadlineAt,
       });
       const parsedStoryboard = parseJsonObject(rawStoryboard);
@@ -524,7 +525,7 @@ export class SceneHtmlGenerationService {
     const sceneInput = { ...input, duration };
     const deadlineAt = Date.now() + SCENE_GENERATION_BUDGET_MS;
     const htmlModels = Array.from(new Set(
-      [process.env.GEMINI_HTML_MODEL || process.env.GEMINI_MODEL, "gemini-3.8-flash", "gemini-3.6-flash", "gemini-helium", "gemini-4-hydrogen"]
+      [process.env.GEMINI_HTML_MODEL || process.env.GEMINI_MODEL, "gemini-3.6-flash", "gemini-3.8-flash", "gemini-helium"]
         .filter((m): m is string => Boolean(m?.trim())),
     ));
     const rawHtml = await this.createHtmlGemini().generateText(this.buildHtmlPrompt(sceneInput, storyboard), {
@@ -533,7 +534,8 @@ export class SceneHtmlGenerationService {
       feature: "scene_html",
       temperature: 0.7,
       topP: 0.92,
-      maxAttempts: 4,
+      maxAttempts: 3,
+      timeoutMs: 100_000,
       deadlineAt,
     });
     assertGeneratedHtml(rawHtml);
@@ -570,7 +572,7 @@ export class SceneHtmlGenerationService {
   ): Promise<SceneHtmlGenerationResult> {
     const sceneLabel = input.sceneId || "unknown scene";
     const htmlModels = Array.from(new Set(
-      [process.env.GEMINI_HTML_MODEL || process.env.GEMINI_MODEL, "gemini-3.8-flash", "gemini-3.6-flash", "gemini-helium", "gemini-4-hydrogen"]
+      [process.env.GEMINI_HTML_MODEL || process.env.GEMINI_MODEL, "gemini-3.6-flash", "gemini-3.8-flash", "gemini-helium"]
         .filter((m): m is string => Boolean(m?.trim())),
     ));
     try {
@@ -580,7 +582,8 @@ export class SceneHtmlGenerationService {
         feature: "scene_html_fallback",
         temperature: 0.7,
         topP: 0.92,
-        maxAttempts: 4,
+        maxAttempts: 3,
+        timeoutMs: 100_000,
         deadlineAt,
       });
       assertGeneratedHtml(rawHtml);
@@ -616,6 +619,7 @@ export class SceneHtmlGenerationService {
         temperature: 0.3,
         maxOutputTokens: 1500,
         maxAttempts: 2,
+        timeoutMs: 45_000,
         deadlineAt,
         image,
       },
@@ -640,7 +644,7 @@ export class SceneHtmlGenerationService {
     const deadlineAt = Date.now() + SCENE_GENERATION_BUDGET_MS;
     const image = { mimeType: "image/png", data: input.contactSheetBase64 };
     const htmlModels = Array.from(new Set(
-      [process.env.GEMINI_HTML_MODEL || process.env.GEMINI_MODEL, "gemini-3.8-flash", "gemini-3.6-flash", "gemini-helium", "gemini-4-hydrogen"]
+      [process.env.GEMINI_HTML_MODEL || process.env.GEMINI_MODEL, "gemini-3.6-flash", "gemini-3.8-flash", "gemini-helium"]
         .filter((m): m is string => Boolean(m?.trim())),
     ));
     const cleanCurrentHtml = input.html
@@ -664,7 +668,8 @@ TASK: Fix EVERY runtime error, edge clip (keep ALL text strictly inside x: 90..$
       allowedModels: htmlModels,
       feature: "scene_html_fix",
       temperature: 0.55,
-      maxAttempts: 4,
+      maxAttempts: 3,
+      timeoutMs: 100_000,
       deadlineAt,
       image,
     });
