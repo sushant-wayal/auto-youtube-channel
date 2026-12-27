@@ -639,6 +639,39 @@ async function testParallelStageUnitMergesAndVoiceFirstOrder() {
     assert.strictEqual(onRetry!.status, 'running');
     assert.strictEqual(onRetry!.completedUnits, 1, 'Completed sibling unit must survive rerun attempt bump');
     assert.strictEqual(onRetry!.verifiedPct, 55, 'Verified pct must keep completed sibling (100+10)/2');
+
+    // Startup race: scene #0 failing before #1/#2/#3 report must keep stage 'running'
+    const trackerStartup = new PipelineProgressTracker({ redis, runId: 'run-startup-race', attempt: 1 });
+    await trackerStartup.updateStageUnit('renderScenes', 4, {
+        index: 0, id: 'scene-1', status: 'failure', phase: 'failed', verifiedPct: 0, error: 'fast fail',
+    }, { activityPrefix: 'Scenes', provider: 'ai', force: true });
+    assert.strictEqual((await trackerStartup.getStageRecord('renderScenes'))!.status, 'running', 'Unreported siblings must keep stage running');
+
+    // Old-worker rerun recovery: raw=2.5% (0/4) while Redis scene_urls has [0,2,3] -> 3/4 & 77.5%
+    const nowIso = new Date().toISOString();
+    const recovered = computePipelineProgress({
+        runId: 'run-old-worker',
+        attempt: 9,
+        videoId: 'vid-old',
+        videoTitle: 'Old Worker Rerun',
+        overallStatusRaw: 'running',
+        expectedScenes: 4,
+        expectedShorts: 2,
+        stageRecords: {
+            renderScenes: {
+                stageId: 'renderScenes', runId: 'run-old-worker', attempt: 9, seq: 1,
+                status: 'running', measurability: 'direct', verifiedPct: 2.5,
+                completedUnits: 0, totalUnits: 4, currentActivity: 'Scenes 0/4 done (3%)',
+                units: [{ index: 1, id: 'scene-2', status: 'running', phase: 'ai_html', verifiedPct: 10 }],
+                heartbeatAt: nowIso, staleAfterMs: 180_000, updatedAt: nowIso,
+            },
+        },
+        completedUnitIndices: { renderScenes: [0, 2, 3] },
+    });
+    assert.strictEqual(recovered.stages.renderScenes.completedUnits, 3);
+    assert.strictEqual(recovered.stages.renderScenes.totalUnits, 4);
+    assert.strictEqual(recovered.stages.renderScenes.verifiedPct, 77.5);
+    assert.strictEqual(recovered.stages.renderScenes.currentActivity, 'Scenes 3/4 done (78%)');
 }
 
 async function main() {

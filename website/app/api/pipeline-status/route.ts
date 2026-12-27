@@ -622,6 +622,10 @@ export async function GET(req?: NextRequest) {
             legacyJobs: effectiveJobs,
             sceneUrls,
             voiceoverUrls,
+            completedUnitIndices: {
+                renderScenes: Object.keys(runSceneUrlsMap || {}).map(Number).filter(Number.isFinite),
+                generateVoiceover: Object.keys(runVoUrlsMap || {}).map(Number).filter(Number.isFinite),
+            },
             shorts: mergedEnhancedShorts as RawShortProgressRecord[],
         });
 

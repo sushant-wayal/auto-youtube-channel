@@ -644,19 +644,24 @@ async function collectMatrixScenes(videoId: string, scriptData: string) {
 
         process.exit(0);
     } catch (error) {
-        await setJobStatus('renderScenes', 'failure').catch(() => {});
-        if (tracker) {
-            const existing = await tracker.getStageRecord('renderScenes').catch(() => null);
-            if (!existing || existing.status !== 'failure') {
-                await tracker.updateStage('renderScenes', {
-                    status: 'failure',
-                    measurability: 'direct',
-                    verifiedPct: existing?.verifiedPct ?? 0,
-                    completedUnits: existing?.completedUnits ?? 0,
-                    totalUnits: existing?.totalUnits ?? 0,
-                    currentActivity: 'Scene rendering failed',
-                    error: classifyPipelineError(error, tracker.attempt),
-                }, { force: true }).catch(() => {});
+        const isMatrixChild = process.env.SCENE_INDEX !== undefined && process.env.SCENE_INDEX !== '';
+        // Matrix child failures are recorded per-unit in runSingleSceneRender so sibling scenes keep the stage 'running'.
+        if (!isMatrixChild) {
+            await setJobStatus('renderScenes', 'failure').catch(() => {});
+            if (tracker) {
+                const existing = await tracker.getStageRecord('renderScenes').catch(() => null);
+                if (!existing || existing.status !== 'failure') {
+                    await tracker.updateStage('renderScenes', {
+                        status: 'failure',
+                        measurability: 'direct',
+                        verifiedPct: existing?.verifiedPct ?? 0,
+                        completedUnits: existing?.completedUnits ?? 0,
+                        totalUnits: existing?.totalUnits ?? 0,
+                        units: existing?.units,
+                        currentActivity: 'Scene rendering failed',
+                        error: classifyPipelineError(error, tracker.attempt),
+                    }, { force: true }).catch(() => {});
+                }
             }
         }
         await closeProgressTracker();

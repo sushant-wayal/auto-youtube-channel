@@ -42,6 +42,7 @@ export interface LiveNotificationState {
     stageId: string;
     stageLabel: string;
     videoTitle: string;
+    completedUnits?: number;
     sentAt: number;
 }
 
@@ -203,6 +204,10 @@ export function shouldSendLiveUpdate(
 
     if (prev.stageId !== next.stageId || prev.stageLabel !== next.stageLabel) {
         return { send: true, reason: 'stage_changed' };
+    }
+
+    if (typeof prev.completedUnits === 'number' && typeof next.completedUnits === 'number' && next.completedUnits > prev.completedUnits) {
+        return { send: true, reason: 'unit_completed' };
     }
 
     const titleChanged = prev.videoTitle !== next.videoTitle && next.videoTitle !== 'Daily Video Pipeline';
@@ -422,6 +427,7 @@ export async function sendLivePipelineUpdate(
         stageId: payload.stageId,
         stageLabel: payload.stageLabel,
         videoTitle: payload.videoTitle,
+        ...(typeof payload.completedUnits === 'number' ? { completedUnits: payload.completedUnits } : {}),
         sentAt: nowMs,
     };
     await redis.set(liveNotifKey(runIdStr), JSON.stringify(nextState), 'EX', LIVE_NOTIF_TTL_SECONDS);

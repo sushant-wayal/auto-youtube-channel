@@ -29,6 +29,10 @@ export interface AggregatePipelineInput {
     legacyJobs?: Record<string, string | null | undefined>;
     sceneUrls?: string[];
     voiceoverUrls?: string[];
+    completedUnitIndices?: {
+        renderScenes?: number[];
+        generateVoiceover?: number[];
+    };
     shorts?: RawShortProgressRecord[];
     nowMs?: number;
 }
@@ -203,7 +207,7 @@ function buildStageView(
     stageId: StageId,
     raw: RawStageProgressRecord | undefined,
     legacyStatus: StageStatus,
-    fallbackUnits: { completed: number; total: number },
+    fallbackUnits: { completed: number; total: number; doneIndices?: number[] },
     weightPct: number,
     nowMs: number
 ): StageProgressView {
@@ -216,12 +220,44 @@ function buildStageView(
         nowMs
     );
 
-    let verifiedPct = raw?.verifiedPct ?? 0;
-    if (!raw) {
-        if (status === 'success') verifiedPct = 100;
-        else if (fallbackUnits.total > 0 && fallbackUnits.completed > 0) {
-            verifiedPct = Math.min(95, (fallbackUnits.completed / fallbackUnits.total) * 100);
+    const totalUnits = Math.max(raw?.totalUnits ?? 0, fallbackUnits.total);
+    let mergedUnits = raw?.units ? raw.units.map(u => ({ ...u })) : undefined;
+    if (fallbackUnits.doneIndices && fallbackUnits.doneIndices.length > 0 && status !== 'success') {
+        const byIdx = new Map<number, (NonNullable<RawStageProgressRecord['units']>)[number]>();
+        for (const u of mergedUnits || []) byIdx.set(u.index, u);
+        for (const idx of fallbackUnits.doneIndices) {
+            if (!Number.isFinite(idx) || idx < 0) continue;
+            const prev = byIdx.get(idx);
+            byIdx.set(idx, {
+                ...prev,
+                index: idx,
+                id: prev?.id || `scene-${idx + 1}`,
+                status: 'success',
+                phase: 'complete',
+                verifiedPct: 100,
+                detail: prev?.detail || `Scene ${idx + 1}`,
+            });
         }
+        mergedUnits = Array.from(byIdx.values()).sort((a, b) => a.index - b.index);
+    }
+
+    const mergedCompletedCount = mergedUnits
+        ? mergedUnits.filter(u => u.status === 'success').length
+        : 0;
+    const completedUnits = raw
+        ? Math.max(raw.completedUnits, fallbackUnits.completed, mergedCompletedCount)
+        : (status === 'success' ? Math.max(1, fallbackUnits.total) : fallbackUnits.completed);
+
+    let verifiedPct = raw?.verifiedPct ?? 0;
+    if (status === 'success') {
+        verifiedPct = 100;
+    } else if (totalUnits > 0 && mergedUnits && mergedUnits.length > 0 && (stageId === 'renderScenes' || stageId === 'generateVoiceover')) {
+        // Recompute from merged per-unit percentages (including Redis URL hashes) so reruns never regress to 2.5% when 3/4 are done.
+        const pctSum = mergedUnits.reduce((sum, u) => sum + Math.max(0, Math.min(100, u.verifiedPct || 0)), 0);
+        verifiedPct = Math.max(verifiedPct, Math.min(99, Math.round((pctSum / totalUnits) * 100) / 100));
+    } else if (totalUnits > 0 && fallbackUnits.completed > 0) {
+        const floorPct = Math.min(99, Math.round(((fallbackUnits.completed / totalUnits) * 100) * 100) / 100);
+        verifiedPct = Math.max(verifiedPct, floorPct);
     }
 
     const pcts = resolveHybridPercentages({
@@ -249,6 +285,16 @@ function buildStageView(
                             ? `Running ${STAGE_LABELS[stageId]}...`
                             : 'Waiting';
 
+    const activityPrefix = stageId === 'renderScenes' ? 'Scenes' : stageId === 'generateVoiceover' ? 'Voiceover' : null;
+    const upgradedActivity =
+        activityPrefix &&
+        raw &&
+        status === 'running' &&
+        totalUnits > 1 &&
+        completedUnits > raw.completedUnits
+            ? `${activityPrefix} ${completedUnits}/${totalUnits} done (${Math.round(verifiedPct)}%)`
+            : raw?.currentActivity || defaultActivity;
+
     return {
         stageId,
         label: STAGE_LABELS[stageId],
@@ -260,16 +306,14 @@ function buildStageView(
         activeUnitSpanPct: raw?.activeUnitSpanPct,
         phaseStartedAt: raw?.phaseStartedAt,
         expectedPhaseDurationMs: raw?.expectedPhaseDurationMs,
-        completedUnits: raw
-            ? Math.max(raw.completedUnits, fallbackUnits.completed)
-            : (status === 'success' ? Math.max(1, fallbackUnits.total) : fallbackUnits.completed),
-        totalUnits: raw?.totalUnits ?? fallbackUnits.total,
+        completedUnits,
+        totalUnits,
         currentPhase: raw?.currentPhase,
-        currentActivity: raw?.currentActivity || defaultActivity,
+        currentActivity: upgradedActivity,
         provider: raw?.provider,
         fallbackUsed: raw?.fallbackUsed,
         restoredFromCheckpointCount: raw?.restoredFromCheckpointCount,
-        units: raw?.units,
+        units: mergedUnits,
         substeps: raw?.substeps,
         heartbeat,
         startedAt: raw?.startedAt,
@@ -396,11 +440,19 @@ export function computePipelineProgress(input: AggregatePipelineInput): Pipeline
         skippedStages,
     });
 
-    const fallbackUnitsMap: Record<VisibleStageId, { completed: number; total: number }> = {
+    const fallbackUnitsMap: Record<VisibleStageId, { completed: number; total: number; doneIndices?: number[] }> = {
         populateIdeas: { completed: legacyJobs.populateIdeas === 'success' ? 1 : 0, total: 1 },
         generateScript: { completed: legacyJobs.generateScript === 'success' ? 1 : 0, total: 1 },
-        renderScenes: { completed: input.sceneUrls?.length ?? 0, total: sceneCount },
-        generateVoiceover: { completed: input.voiceoverUrls?.length ?? 0, total: sceneCount },
+        renderScenes: {
+            completed: input.completedUnitIndices?.renderScenes?.length ?? input.sceneUrls?.length ?? 0,
+            total: sceneCount,
+            doneIndices: input.completedUnitIndices?.renderScenes,
+        },
+        generateVoiceover: {
+            completed: input.completedUnitIndices?.generateVoiceover?.length ?? input.voiceoverUrls?.length ?? 0,
+            total: sceneCount,
+            doneIndices: input.completedUnitIndices?.generateVoiceover,
+        },
         assembleLongForm: { completed: legacyJobs.assembleLongForm === 'success' ? 1 : 0, total: 1 },
         generateThumbnail: { completed: legacyJobs.generateThumbnail === 'success' ? 1 : 0, total: 1 },
         uploadYoutube: { completed: legacyJobs.uploadYoutube === 'success' ? 1 : 0, total: 1 },

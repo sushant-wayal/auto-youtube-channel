@@ -625,18 +625,23 @@ async function collectMatrixVoiceovers(videoId: string, scriptData: string): Pro
 
         process.exit(0);
     } catch (error) {
-        await setJobStatus('generateVoiceover', 'failure').catch(() => {});
-        if (tracker) {
-            const existing = await tracker.getStageRecord('generateVoiceover').catch(() => null);
-            await tracker.updateStage('generateVoiceover', {
-                status: 'failure',
-                measurability: 'partial',
-                verifiedPct: existing?.verifiedPct ?? 0,
-                completedUnits: existing?.completedUnits ?? 0,
-                totalUnits: existing?.totalUnits ?? 0,
-                currentActivity: 'Voiceover generation failed',
-                error: classifyPipelineError(error, tracker.attempt),
-            }, { force: true }).catch(() => {});
+        const isMatrixChild = process.env.SCENE_INDEX !== undefined && process.env.SCENE_INDEX !== '';
+        // Matrix child failures are recorded per-unit in runSingleSceneVoiceover so sibling scenes keep the stage 'running'.
+        if (!isMatrixChild) {
+            await setJobStatus('generateVoiceover', 'failure').catch(() => {});
+            if (tracker) {
+                const existing = await tracker.getStageRecord('generateVoiceover').catch(() => null);
+                await tracker.updateStage('generateVoiceover', {
+                    status: 'failure',
+                    measurability: 'partial',
+                    verifiedPct: existing?.verifiedPct ?? 0,
+                    completedUnits: existing?.completedUnits ?? 0,
+                    totalUnits: existing?.totalUnits ?? 0,
+                    units: existing?.units,
+                    currentActivity: 'Voiceover generation failed',
+                    error: classifyPipelineError(error, tracker.attempt),
+                }, { force: true }).catch(() => {});
+            }
         }
         await closeProgressTracker();
         console.error('❌ Voice-over generation failed:', error);

@@ -125,6 +125,10 @@ async function run() {
         'stage_changed'
     );
     assert.strictEqual(
+        shouldSendLiveUpdate({ ...prev, completedUnits: 2 }, { ...payload, completedUnits: 3 }, now + 1000).reason,
+        'unit_completed'
+    );
+    assert.strictEqual(
         shouldSendLiveUpdate(prev, { ...payload, attempt: 0 }, now + 60_000).reason,
         'stale_attempt'
     );

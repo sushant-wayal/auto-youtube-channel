@@ -202,6 +202,7 @@ table.sort(units, function(a, b)
 end)
 
 local totalUnits = math.max(1, tonumber(meta.totalUnits) or tonumber(stage.totalUnits) or #units)
+local seenCount = #units
 local completed = 0
 local failed = 0
 local pctSum = 0
@@ -233,8 +234,9 @@ stage.totalUnits = totalUnits
 stage.completedUnits = completed
 stage.verifiedPct = nextVerified
 stage.currentPhase = unit.phase or stage.currentPhase or 'running'
--- Keep the stage (and overall pipeline) in 'running' state while any sibling unit is still active.
-if anyRunning then
+-- Keep the stage 'running' while any sibling unit is still active OR hasn't reported yet (e.g. still installing deps).
+local stillWaitingForSiblings = seenCount < totalUnits
+if anyRunning or (failed > 0 and stillWaitingForSiblings) then
     stage.status = 'running'
     if failed > 0 then
         stage.currentActivity = meta.activityPrefix .. ' ' .. tostring(completed) .. '/' .. tostring(totalUnits) .. ' done, ' .. tostring(failed) .. ' failed (' .. tostring(math.floor(nextVerified + 0.5)) .. '%)'
@@ -312,7 +314,8 @@ function mergeStageUnitFallback(
     const verifiedPct = Math.max(stage?.verifiedPct ?? 0, rawPct);
     const failed = units.filter(u => u.status === 'failure').length;
     const anyRunning = units.some(u => u.status === 'running' || u.status === 'retrying');
-    const status: StageStatus = !anyRunning && failed > 0 ? 'failure' : 'running';
+    const stillWaitingForSiblings = units.length < safeTotal;
+    const status: StageStatus = !anyRunning && !stillWaitingForSiblings && failed > 0 ? 'failure' : 'running';
 
     return {
         stageId,
@@ -326,7 +329,7 @@ function mergeStageUnitFallback(
         totalUnits: safeTotal,
         currentPhase: safeUnit.phase || stage?.currentPhase || 'running',
         currentActivity:
-            !anyRunning && failed > 0
+            status === 'failure'
                 ? `${meta.activityPrefix} ${completed}/${safeTotal} done, ${failed} failed`
                 : failed > 0
                     ? `${meta.activityPrefix} ${completed}/${safeTotal} done, ${failed} failed (${Math.round(verifiedPct)}%)`
