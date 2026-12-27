@@ -524,9 +524,8 @@ export default function PipelineStatusScreen({ route }: { route?: { params?: { r
         player.loop = true;
     });
 
-    const activeVoAudioUrl = (status?.voiceoverUrls && status.voiceoverUrls.length > 0)
-        ? (status.voiceoverUrls[selectedVoScene] || status.voiceoverUrls[0] || '')
-        : '';
+    // Never fall back to voiceoverUrls[0]: playing scene 0's audio under another scene's transcript misleads users.
+    const activeVoAudioUrl = (status?.voiceoverUrls && status.voiceoverUrls[selectedVoScene]) || '';
     const voAudioPlayer = useAudioPlayer(activeVoAudioUrl || null);
     const voAudioStatus = useAudioPlayerStatus(voAudioPlayer);
 
@@ -602,17 +601,18 @@ export default function PipelineStatusScreen({ route }: { route?: { params?: { r
     const activeData = status;
     const narrations = activeData.sceneNarrations || [];
     const voUrls = activeData.voiceoverUrls || [];
+    const voReadyCount = voUrls.filter(Boolean).length;
     const isVoRunning = activeData.jobs?.generateVoiceover === 'running';
     const isVoSuccess = activeData.jobs?.generateVoiceover === 'success';
     const isVoFailed = activeData.jobs?.generateVoiceover === 'failure';
     const voScenesCount = isVoRunning
-        ? voUrls.length
+        ? Math.max(voUrls.length, narrations.length)
         : isVoSuccess
-        ? (voUrls.length || narrations.length)
+        ? Math.max(voUrls.length, narrations.length)
         : voUrls.length;
     const safeVoScene = voScenesCount > 0 ? Math.min(selectedVoScene, voScenesCount - 1) : 0;
-    const currentNarration = narrations[selectedScriptScene] ?? narrations[0] ?? '';
-    const currentVoNarration = narrations[safeVoScene] ?? narrations[0] ?? '';
+    const currentNarration = narrations[selectedScriptScene] ?? '';
+    const currentVoNarration = narrations[safeVoScene] ?? '';
     const currentVoAudioUrl = voUrls[safeVoScene] || '';
 
     // Deduplicate shorts by shortIndex so rerun updates the existing short entry
@@ -1130,11 +1130,11 @@ export default function PipelineStatusScreen({ route }: { route?: { params?: { r
                                         <Text style={styles.stepSubtitle} numberOfLines={1}>
                                             {progress?.stages?.generateVoiceover?.currentActivity ||
                                                 (isVoRunning
-                                                    ? (voUrls.length > 0
-                                                        ? `Synthesizing • ${voUrls.length} of ${narrations.length || 7} scenes ready`
+                                                    ? (voReadyCount > 0
+                                                        ? `Synthesizing • ${voReadyCount} of ${narrations.length || 7} scenes ready`
                                                         : 'Neural Speech Audio Synthesis in progress...')
                                                     : isVoSuccess
-                                                    ? `${voUrls.length || narrations.length} scene audio tracks synthesized`
+                                                    ? `${voReadyCount || narrations.length} scene audio tracks synthesized`
                                                     : isVoFailed
                                                     ? 'Voiceover synthesis failed'
                                                     : 'Neural Speech Audio Synthesis')}
@@ -1157,7 +1157,7 @@ export default function PipelineStatusScreen({ route }: { route?: { params?: { r
                                 />
 
                                 {expandedSteps[3] ? (
-                                    isVoRunning && voUrls.length === 0 ? (
+                                    isVoRunning && voReadyCount === 0 ? (
                                         <View style={styles.stepInnerBox}>
                                             <View style={styles.innerBoxMetaRow}>
                                                 <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
@@ -1179,7 +1179,7 @@ export default function PipelineStatusScreen({ route }: { route?: { params?: { r
                                                     <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
                                                         <ActivityIndicator size="small" color={colors.running} />
                                                         <Text style={[styles.innerBoxMetaMono, { color: colors.running }]}>
-                                                            Synthesizing remaining scenes ({voUrls.length}/{narrations.length || 7} ready)...
+                                                            Synthesizing remaining scenes ({voReadyCount}/{narrations.length || 7} ready)...
                                                         </Text>
                                                     </View>
                                                 </View>

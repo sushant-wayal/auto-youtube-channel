@@ -155,7 +155,7 @@ Score each dimension 1-10:
 - clarity (jargon grounded, cause-and-effect unmistakable)
 - pacing (3-4 ~90s levels split into 6-9 scenes of ~55-85s each with payoff -> next question, no padding, no goodbye speech, 7-10 min total — NEVER collapse the video into 4 giant scenes)
 - originality (specific mechanisms, real trade-offs, zero generic fluff)
-- technicalAccuracy (claims accurate, no invented benchmarks or fake metrics)
+- technicalAccuracy (claims accurate, no invented benchmarks or fake metrics, NO hardcoded runtime promises like "over the next 7 minutes" in narration)
 
 Identify the SINGLE weakest dimension and rewrite the script to fix it — especially tightening any slow opening, vague claim, missing payoff, or clunky Short loop. Preserve exact JSON shape for scenes (actions: []) and EXACTLY 2 Shorts (15-30s, single narrated "content" scene starting at 0.0s, last line loops into first line, keep each short's "hook" title and "hookStyle").
 
@@ -240,6 +240,7 @@ LONG-FORM STRUCTURE (7-10 MINUTES, 6-9 SCENES)
 - Body = 3 or 4 "levels" (~90 s each) broken into **6-9 total scenes** (~55-85 s each). NEVER merge the entire video into 4 scenes. Each level ends with a clear payoff AND opens the next concrete question that pulls the viewer forward.
 - Length follows the story: aim for **7-10 minutes total** (~1,150-1,600 spoken words at ~160 WPM; ~160-240 words per scene). Set baseDuration = Math.round(wordCount / 2.65). ZERO padding, ZERO filler recaps, ZERO goodbye speech ("thanks for watching, like and subscribe"). End sharply on the final concrete rule of thumb.
 - Never invent fake benchmarks, fabricated studies, or unverified latency numbers. Use sound reasoning or clearly labeled illustrative examples.
+- NEVER claim a specific video duration inside narration (no "over the next seven minutes", "in this 8-minute video", etc.) because actual TTS runtime varies. Say "in this video" or jump straight into the mechanism.
 - Give each scene a short "sceneTitle" (3-7 words, used for YouTube chapters).
 - Keep narration clean for TTS (avoid [PAUSE] tags, emojis, or stage directions).
 

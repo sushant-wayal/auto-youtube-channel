@@ -376,21 +376,28 @@ function MediaCarousel({ urls, type, narrations }: {
     type: 'video' | 'audio';
     narrations?: string[];
 }) {
+    const items = urls
+        .map((url, originalIndex) => ({ url, originalIndex }))
+        .filter((item) => Boolean(item.url));
     const [activeIndex, setActiveIndex] = useState(0);
-    if (!urls || urls.length === 0) return null;
+    if (items.length === 0) return null;
+    const safeIdx = Math.min(activeIndex, items.length - 1);
+    const active = items[safeIdx];
 
     return (
         <div className="space-y-3">
             <div className="flex items-center justify-between">
                 <span className="text-xs text-gray-500">
-                    {type === 'video' ? `${sceneLabelFromUrl(urls[activeIndex], activeIndex)} (${activeIndex + 1} / ${urls.length})` : `${activeIndex + 1} / ${urls.length}`}
+                    {type === 'video'
+                        ? `${sceneLabelFromUrl(active.url, active.originalIndex)} (${safeIdx + 1} / ${items.length})`
+                        : `Scene ${active.originalIndex + 1} (${safeIdx + 1} / ${items.length})`}
                 </span>
                 <div className="flex gap-1">
-                    {urls.map((_, i) => (
+                    {items.map((item, i) => (
                         <button
-                            key={i}
+                            key={item.originalIndex}
                             onClick={() => setActiveIndex(i)}
-                            className={`w-2 h-2 rounded-full transition-colors ${i === activeIndex ? 'bg-gray-800' : 'bg-gray-300 hover:bg-gray-400'}`}
+                            className={`w-2 h-2 rounded-full transition-colors ${i === safeIdx ? 'bg-gray-800' : 'bg-gray-300 hover:bg-gray-400'}`}
                         />
                     ))}
                 </div>
@@ -398,29 +405,29 @@ function MediaCarousel({ urls, type, narrations }: {
             <div className="border rounded-lg p-3 bg-gray-50 space-y-2">
                 {type === 'video' ? (
                     // eslint-disable-next-line jsx-a11y/media-has-caption
-                    <video key={urls[activeIndex]} controls className="w-full rounded bg-black aspect-video object-contain" preload="metadata">
-                        <source src={urls[activeIndex]} />
+                    <video key={active.url} controls className="w-full rounded bg-black aspect-video object-contain" preload="metadata">
+                        <source src={active.url} />
                     </video>
                 ) : (
-                    <AudioPlayerItem url={urls[activeIndex]} narration={narrations?.[activeIndex]} />
+                    <AudioPlayerItem url={active.url} narration={narrations?.[active.originalIndex]} />
                 )}
                 <div className="flex gap-2">
-                    <CopyButton text={urls[activeIndex]} />
-                    <OpenButton url={urls[activeIndex]} label={type === 'video' ? 'Open video' : 'Open audio'} />
+                    <CopyButton text={active.url} />
+                    <OpenButton url={active.url} label={type === 'video' ? 'Open video' : 'Open audio'} />
                 </div>
             </div>
-            {urls.length > 1 && (
+            {items.length > 1 && (
                 <div className="flex gap-2">
                     <button
                         onClick={() => setActiveIndex(i => Math.max(0, i - 1))}
-                        disabled={activeIndex === 0}
+                        disabled={safeIdx === 0}
                         className="text-xs border rounded px-3 py-1 bg-white hover:bg-gray-50 disabled:opacity-40 disabled:cursor-not-allowed"
                     >
                         ← Prev
                     </button>
                     <button
-                        onClick={() => setActiveIndex(i => Math.min(urls.length - 1, i + 1))}
-                        disabled={activeIndex === urls.length - 1}
+                        onClick={() => setActiveIndex(i => Math.min(items.length - 1, i + 1))}
+                        disabled={safeIdx === items.length - 1}
                         className="text-xs border rounded px-3 py-1 bg-white hover:bg-gray-50 disabled:opacity-40 disabled:cursor-not-allowed"
                     >
                         Next →

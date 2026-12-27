@@ -122,6 +122,18 @@ function orderedHashUrls(urlMap: Record<string, string>): string[] {
         .filter(Boolean);
 }
 
+/** Preserve sparse scene-index slots so audio URLs always align with sceneNarrations[idx]. */
+function indexedHashUrls(urlMap: Record<string, string>): string[] {
+    const entries = Object.entries(urlMap)
+        .map(([k, url]) => [Number(k), url] as const)
+        .filter(([idx, url]) => Number.isInteger(idx) && idx >= 0 && Boolean(url));
+    if (entries.length === 0) return [];
+    const maxIdx = Math.max(...entries.map(([idx]) => idx));
+    const out = Array<string>(maxIdx + 1).fill('');
+    for (const [idx, url] of entries) out[idx] = url;
+    return out;
+}
+
 // POST /api/pipeline-status  — called by GitHub Actions pipeline-summary job
 export async function POST(req: NextRequest) {
     const authHeader = req.headers.get('authorization');
@@ -469,7 +481,7 @@ export async function GET(req?: NextRequest) {
             }
         }
 
-        let voiceoverUrls = orderedHashUrls(runVoUrlsMap || {});
+        let voiceoverUrls = indexedHashUrls(runVoUrlsMap || {});
         if (voiceoverUrls.length === 0) {
             voiceoverUrls = rawVoiceoverUrls || [];
             if (metadata.videoId && voiceoverUrls.length > 0) {
