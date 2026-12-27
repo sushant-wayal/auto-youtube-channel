@@ -117,7 +117,7 @@ class ScriptGenerationService {
     try {
       const response = await this.gemini.generateText(prompt, {
         model: process.env.GEMINI_MODEL || "gemini-3.8-flash",
-        allowedModels: [process.env.GEMINI_MODEL || "gemini-3.8-flash", "gemini-3.6-flash"],
+        allowedModels: [process.env.GEMINI_MODEL || "gemini-3.8-flash", "gemini-3.6-flash", "gemini-helium", "gemini-4-hydrogen"],
         feature: "script_generation",
         temperature: 0.8,
         topP: 0.95,
@@ -172,7 +172,7 @@ ${JSON.stringify({ title: draft.title, description: draft.description, tags: dra
     try {
       const raw = await this.gemini.generateText(prompt, {
         model: process.env.GEMINI_MODEL || "gemini-3.8-flash",
-        allowedModels: [process.env.GEMINI_MODEL || "gemini-3.8-flash", "gemini-3.6-flash"],
+        allowedModels: [process.env.GEMINI_MODEL || "gemini-3.8-flash", "gemini-3.6-flash", "gemini-helium", "gemini-4-hydrogen"],
         feature: "script_critique_rewrite",
         temperature: 0.45,
         topP: 0.9,
