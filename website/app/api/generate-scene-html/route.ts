@@ -109,27 +109,22 @@ export async function POST(request: NextRequest) {
     }
 
     if (mode === "critique-and-fix") {
-      const html = typeof body.html === "string" ? body.html : "";
+      // Legacy single-endpoint caller: run only critique (1 Gemini call) to stay strictly inside Vercel's 300s limit.
       const contactSheetBase64 = typeof body.contactSheetBase64 === "string" ? body.contactSheetBase64 : "";
+      const html = typeof body.html === "string" ? body.html : "";
       if (!html.trim() || !contactSheetBase64.trim() || contactSheetBase64.length > 6_000_000) {
         return NextResponse.json({ error: "Valid html and contactSheetBase64 (<6MB) are required" }, { status: 400 });
       }
-      const fixed = await service.critiqueAndFixHtml({
-        ...baseInput,
-        html,
-        contactSheetBase64,
-        runtimeErrors,
-        soundEvents: Array.isArray(body.soundEvents) ? body.soundEvents : undefined,
-        allowFix: body.allowFix !== false,
-      });
-      return NextResponse.json(fixed);
+      const { critique, needsFix } = await service.critiqueHtml({ ...baseInput, contactSheetBase64, runtimeErrors });
+      return NextResponse.json({ html, critique, fixed: false, needsFix });
     }
 
-    const generatedScene = await service.generateScene(baseInput);
+    // Legacy "full" caller (e.g. reruns pinned to an older workflow SHA): run 1 direct-html Gemini call
+    // instead of clubbing storyboard + html inside a single 300s Vercel request.
+    const generatedScene = await service.generateDirectHtmlScene(baseInput);
     return NextResponse.json({
       html: generatedScene.html,
       soundEvents: generatedScene.soundEvents,
-      storyboard: generatedScene.storyboard,
       generationMode: generatedScene.generationMode,
     });
   } catch (error) {
