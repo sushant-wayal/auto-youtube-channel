@@ -121,7 +121,9 @@ class ScriptGenerationService {
         feature: "script_generation",
         temperature: 0.8,
         topP: 0.95,
+        maxAttempts: 3,
         timeoutMs: 100_000,
+        deadlineAt: Date.now() + 240_000,
       });
 
       const draft = this.parseScriptResponse(response, videoIdea, renderMethod, hookStyles);
@@ -177,7 +179,9 @@ ${JSON.stringify({ title: draft.title, description: draft.description, tags: dra
         feature: "script_critique_rewrite",
         temperature: 0.45,
         topP: 0.9,
+        maxAttempts: 3,
         timeoutMs: 100_000,
+        deadlineAt: Date.now() + 240_000,
       });
       const cleaned = this.fixCommonJsonIssues(
         raw.trim().replace(/^```json\s*/i, "").replace(/^```\s*/, "").replace(/\s*```$/, "").trim()

@@ -519,7 +519,7 @@ export default function PipelineStatusScreen({ route }: { route?: { params?: { r
         player.loop = false;
     });
 
-    const activeSceneUrl = expandedSteps[3] ? ((status?.sceneUrls && status.sceneUrls[selectedRenderScene]) || '') : '';
+    const activeSceneUrl = expandedSteps[4] ? ((status?.sceneUrls && status.sceneUrls[selectedRenderScene]) || '') : '';
     const sceneVideoPlayer = useVideoPlayer(activeSceneUrl, player => {
         player.loop = true;
     });
@@ -542,9 +542,9 @@ export default function PipelineStatusScreen({ route }: { route?: { params?: { r
             const nextVal = !prev[stepNumber];
             if (!nextVal) {
                 if (stepNumber === 3) {
-                    try { sceneVideoPlayer.pause(); } catch {}
-                } else if (stepNumber === 4) {
                     try { voAudioPlayer.pause(); } catch {}
+                } else if (stepNumber === 4) {
+                    try { sceneVideoPlayer.pause(); } catch {}
                 } else if (stepNumber === 5) {
                     try { assembledVideoPlayer.pause(); } catch {}
                 }
@@ -1114,10 +1114,10 @@ export default function PipelineStatusScreen({ route }: { route?: { params?: { r
                             </View>
                         </View>
 
-                        {/* ─── STEP 3: Render Scenes ─── */}
+                        {/* ─── STEP 3: Voiceover Synthesis ─── */}
                         <View style={styles.stepItem}>
-                            <View style={[styles.nodePin, { borderColor: getStatusBorderColor(progress?.stages?.renderScenes?.status ?? activeData.jobs?.renderScenes) }]}>
-                                {renderStatusNodeIcon(progress?.stages?.renderScenes?.status ?? activeData.jobs?.renderScenes)}
+                            <View style={[styles.nodePin, { borderColor: getStatusBorderColor(progress?.stages?.generateVoiceover?.status ?? activeData.jobs?.generateVoiceover) }]}>
+                                {renderStatusNodeIcon(progress?.stages?.generateVoiceover?.status ?? activeData.jobs?.generateVoiceover)}
                             </View>
                             <View style={styles.stepCard}>
                                 <TouchableOpacity
@@ -1126,92 +1126,7 @@ export default function PipelineStatusScreen({ route }: { route?: { params?: { r
                                     activeOpacity={0.7}
                                 >
                                     <View style={styles.stepHeaderLeft}>
-                                        <Text style={styles.stepTitleText}>03. Render Scenes</Text>
-                                        <Text style={styles.stepSubtitle} numberOfLines={1}>
-                                            {progress?.stages?.renderScenes?.currentActivity ||
-                                                (activeData.sceneUrls && activeData.sceneUrls.length > 0
-                                                    ? `${activeData.sceneUrls.length} scenes rendered`
-                                                    : 'Deterministic Code & AI Scene Engine')}
-                                        </Text>
-                                    </View>
-                                    <View style={styles.stepHeaderRight}>
-                                        {renderJobBadge(activeData.jobs?.renderScenes, progress?.stages?.renderScenes)}
-                                        <Ionicons
-                                            name={expandedSteps[3] ? 'chevron-up' : 'chevron-down'}
-                                            size={16}
-                                            color={colors.linenMuted}
-                                        />
-                                    </View>
-                                </TouchableOpacity>
-                                <MobileDualProgressBar
-                                    verifiedPct={progress?.stages?.renderScenes?.verifiedPct ?? (activeData.jobs?.renderScenes === 'success' ? 100 : 0)}
-                                    estimatedPct={progress?.stages?.renderScenes?.estimatedPct ?? 0}
-                                    status={progress?.stages?.renderScenes?.status ?? activeData.jobs?.renderScenes}
-                                    isStale={progress?.stages?.renderScenes?.heartbeat.state === 'stale'}
-                                />
-
-                                {expandedSteps[3] ? (
-                                    activeData.sceneUrls && activeData.sceneUrls.length > 0 ? (
-                                        <>
-                                            {/* Scene Selector Strip */}
-                                            <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={styles.tabStrip}>
-                                                {activeData.sceneUrls.map((url, idx) => {
-                                                    const match = url.match(/_scene_scene-(\d+)/i);
-                                                    const sceneNum = match ? match[1] : String(idx + 1);
-                                                    return (
-                                                    <TouchableOpacity
-                                                        key={url || idx}
-                                                        style={[styles.sceneTab, selectedRenderScene === idx && styles.sceneTabActive]}
-                                                        onPress={() => setSelectedRenderScene(idx)}
-                                                        activeOpacity={0.7}
-                                                    >
-                                                        <Text style={[styles.sceneTabText, selectedRenderScene === idx && styles.sceneTabTextActive]}>
-                                                            Scene {sceneNum}
-                                                        </Text>
-                                                    </TouchableOpacity>
-                                                    );
-                                                })}
-                                            </ScrollView>
-
-                                            {/* Video Preview Frame */}
-                                            <View style={styles.videoPreviewFrame}>
-                                                <VideoView
-                                                    player={sceneVideoPlayer}
-                                                    style={styles.videoPlayerElement}
-                                                    contentFit="contain"
-                                                    nativeControls={true}
-                                                    allowsFullscreen={true}
-                                                />
-                                                <View style={styles.videoTopBadge} pointerEvents="none">
-                                                    <Ionicons name="film-outline" size={11} color={colors.sandstone} />
-                                                    <Text style={styles.videoTopBadgeText}>
-                                                        {`Scene ${((activeData.sceneUrls[selectedRenderScene] || '').match(/_scene_scene-(\d+)/i)?.[1] || String(selectedRenderScene + 1)).padStart(2, '0')} Preview`}
-                                                    </Text>
-                                                </View>
-                                            </View>
-                                        </>
-                                    ) : (
-                                        <View style={styles.stepInnerBox}>
-                                            <Text style={styles.innerBoxParagraph}>Scenes assembled into long-form master video.</Text>
-                                        </View>
-                                    )
-                                ) : null}
-                            </View>
-                        </View>
-
-                        {/* ─── STEP 4: Voiceover Synthesis ─── */}
-                        <View style={styles.stepItem}>
-                            <View style={[styles.nodePin, { borderColor: getStatusBorderColor(progress?.stages?.generateVoiceover?.status ?? activeData.jobs?.generateVoiceover) }]}>
-                                {renderStatusNodeIcon(progress?.stages?.generateVoiceover?.status ?? activeData.jobs?.generateVoiceover)}
-                            </View>
-                            <View style={styles.stepCard}>
-                                <TouchableOpacity
-                                    style={styles.stepHeaderRow}
-                                    onPress={() => toggleStep(4)}
-                                    activeOpacity={0.7}
-                                >
-                                    <View style={styles.stepHeaderLeft}>
-                                        <Text style={styles.stepTitleText}>04. Voiceover Synthesis</Text>
+                                        <Text style={styles.stepTitleText}>03. Voiceover Synthesis</Text>
                                         <Text style={styles.stepSubtitle} numberOfLines={1}>
                                             {progress?.stages?.generateVoiceover?.currentActivity ||
                                                 (isVoRunning
@@ -1228,7 +1143,7 @@ export default function PipelineStatusScreen({ route }: { route?: { params?: { r
                                     <View style={styles.stepHeaderRight}>
                                         {renderJobBadge(activeData.jobs?.generateVoiceover, progress?.stages?.generateVoiceover)}
                                         <Ionicons
-                                            name={expandedSteps[4] ? 'chevron-up' : 'chevron-down'}
+                                            name={expandedSteps[3] ? 'chevron-up' : 'chevron-down'}
                                             size={16}
                                             color={colors.linenMuted}
                                         />
@@ -1241,7 +1156,7 @@ export default function PipelineStatusScreen({ route }: { route?: { params?: { r
                                     isStale={progress?.stages?.generateVoiceover?.heartbeat.state === 'stale'}
                                 />
 
-                                {expandedSteps[4] ? (
+                                {expandedSteps[3] ? (
                                     isVoRunning && voUrls.length === 0 ? (
                                         <View style={styles.stepInnerBox}>
                                             <View style={styles.innerBoxMetaRow}>
@@ -1393,6 +1308,91 @@ export default function PipelineStatusScreen({ route }: { route?: { params?: { r
                                     ) : (
                                         <View style={styles.stepInnerBox}>
                                             <Text style={styles.innerBoxParagraph}>Voiceover synthesis pending. Waiting for script generation to complete.</Text>
+                                        </View>
+                                    )
+                                ) : null}
+                            </View>
+                        </View>
+
+                        {/* ─── STEP 4: Render Scenes ─── */}
+                        <View style={styles.stepItem}>
+                            <View style={[styles.nodePin, { borderColor: getStatusBorderColor(progress?.stages?.renderScenes?.status ?? activeData.jobs?.renderScenes) }]}>
+                                {renderStatusNodeIcon(progress?.stages?.renderScenes?.status ?? activeData.jobs?.renderScenes)}
+                            </View>
+                            <View style={styles.stepCard}>
+                                <TouchableOpacity
+                                    style={styles.stepHeaderRow}
+                                    onPress={() => toggleStep(4)}
+                                    activeOpacity={0.7}
+                                >
+                                    <View style={styles.stepHeaderLeft}>
+                                        <Text style={styles.stepTitleText}>04. Render Scenes</Text>
+                                        <Text style={styles.stepSubtitle} numberOfLines={1}>
+                                            {progress?.stages?.renderScenes?.currentActivity ||
+                                                (activeData.sceneUrls && activeData.sceneUrls.length > 0
+                                                    ? `${activeData.sceneUrls.length} scenes rendered`
+                                                    : 'Deterministic Code & AI Scene Engine')}
+                                        </Text>
+                                    </View>
+                                    <View style={styles.stepHeaderRight}>
+                                        {renderJobBadge(activeData.jobs?.renderScenes, progress?.stages?.renderScenes)}
+                                        <Ionicons
+                                            name={expandedSteps[4] ? 'chevron-up' : 'chevron-down'}
+                                            size={16}
+                                            color={colors.linenMuted}
+                                        />
+                                    </View>
+                                </TouchableOpacity>
+                                <MobileDualProgressBar
+                                    verifiedPct={progress?.stages?.renderScenes?.verifiedPct ?? (activeData.jobs?.renderScenes === 'success' ? 100 : 0)}
+                                    estimatedPct={progress?.stages?.renderScenes?.estimatedPct ?? 0}
+                                    status={progress?.stages?.renderScenes?.status ?? activeData.jobs?.renderScenes}
+                                    isStale={progress?.stages?.renderScenes?.heartbeat.state === 'stale'}
+                                />
+
+                                {expandedSteps[4] ? (
+                                    activeData.sceneUrls && activeData.sceneUrls.length > 0 ? (
+                                        <>
+                                            {/* Scene Selector Strip */}
+                                            <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={styles.tabStrip}>
+                                                {activeData.sceneUrls.map((url, idx) => {
+                                                    const match = url.match(/_scene_scene-(\d+)/i);
+                                                    const sceneNum = match ? match[1] : String(idx + 1);
+                                                    return (
+                                                    <TouchableOpacity
+                                                        key={url || idx}
+                                                        style={[styles.sceneTab, selectedRenderScene === idx && styles.sceneTabActive]}
+                                                        onPress={() => setSelectedRenderScene(idx)}
+                                                        activeOpacity={0.7}
+                                                    >
+                                                        <Text style={[styles.sceneTabText, selectedRenderScene === idx && styles.sceneTabTextActive]}>
+                                                            Scene {sceneNum}
+                                                        </Text>
+                                                    </TouchableOpacity>
+                                                    );
+                                                })}
+                                            </ScrollView>
+
+                                            {/* Video Preview Frame */}
+                                            <View style={styles.videoPreviewFrame}>
+                                                <VideoView
+                                                    player={sceneVideoPlayer}
+                                                    style={styles.videoPlayerElement}
+                                                    contentFit="contain"
+                                                    nativeControls={true}
+                                                    allowsFullscreen={true}
+                                                />
+                                                <View style={styles.videoTopBadge} pointerEvents="none">
+                                                    <Ionicons name="film-outline" size={11} color={colors.sandstone} />
+                                                    <Text style={styles.videoTopBadgeText}>
+                                                        {`Scene ${((activeData.sceneUrls[selectedRenderScene] || '').match(/_scene_scene-(\d+)/i)?.[1] || String(selectedRenderScene + 1)).padStart(2, '0')} Preview`}
+                                                    </Text>
+                                                </View>
+                                            </View>
+                                        </>
+                                    ) : (
+                                        <View style={styles.stepInnerBox}>
+                                            <Text style={styles.innerBoxParagraph}>Scenes assembled into long-form master video.</Text>
                                         </View>
                                     )
                                 ) : null}

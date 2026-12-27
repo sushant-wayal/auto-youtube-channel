@@ -63,7 +63,8 @@ export async function POST(request: NextRequest) {
         const script = await pipeline.generateScriptOnly(videoIdea, sceneRenderMethod, seriesContext, {
             creatorNotes: typeof creatorNotes === "string" ? creatorNotes : undefined,
             retentionFeedback: typeof retentionFeedback === "string" ? retentionFeedback : undefined,
-            skipCritique: mode === "draft",
+            // Default to a single draft Gemini call to honor Vercel's 300s single-responsibility limit.
+            skipCritique: mode !== "full",
         });
 
         return NextResponse.json({ script });

@@ -237,10 +237,13 @@ jobs:
         run: |
           npx tsx .github/scripts/generate-voiceover.ts "${{ needs.generate-script.outputs.video_id }}"
 
-  # Step 2c: Collect parallel voiceover URLs in order for downstream render/assemble jobs
+  # Step 2c: Collect parallel voiceover URLs in order for downstream render/assemble jobs.
+  # Runs with if: always() when upstream succeeded so any failed voiceover matrix scene surfaces as
+  # generate-voiceover=failure (instead of skipped) in pipeline-summary and progress tracking.
   generate-voiceover:
     name: Collect Voice-overs
     needs: [generate-script, voiceover-matrix-setup, generate-voiceover-scene]
+    if: always() && needs.generate-script.result == 'success' && needs.voiceover-matrix-setup.result == 'success'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     outputs:
