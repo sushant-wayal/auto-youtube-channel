@@ -10,8 +10,8 @@ export const CANVAS_CORE_API_DOC = `Pre-existing globals in this blank Canvas 2D
   - C.rimAccent((g) => { ... }, strength=0.18) — rare subtle edge accent (hard-capped <=0.26, tight 3px blur only; NEVER on text)
   - C.spark(x, y, radius, color, alpha=0.55) — rare tiny spark (hard-capped r<=34, alpha<=0.6)
   - C.trail(points, color, width=2.8, alpha=0.85) — tapered motion trail ([{x,y},...])
-  - C.headline(tokens, t, start, end, {size,y,x,color,weight,tracking}) — razor-sharp matte headline, e.g. ["It ", ["never", "#f43f5e"], " lands."]
-  - C.caption(text, t, start, end, {size,y,x,mono,color,alpha}) — short matte subtitle (<=5 words)
+  - C.headline(tokens, t, start, end, {size,y,x,color,weight,tracking}) — razor-sharp matte headline, always screen-space & auto-fitted inside safe margins (draw outside C.withCamera), e.g. ["It ", ["never", "#f43f5e"], " lands."]
+  - C.caption(text, t, start, end, {size,y,x,mono,color,alpha}) — short matte subtitle (<=5 words; default top slot is screen-space)
   - C.stamp(text, x, y, color, t, hitT, {rot=-7,size=42,end}) — crisp flat matte stamp badge
   - C.strike(x1, y1, x2, y2, color, t, start, dur=0.28, width=11) — crisp animated strike line
   - C.sliceGlitch(strength01, t) — horizontal scan-slice rewind/glitch over live frame
@@ -239,8 +239,13 @@ export const CANVAS_CORE_JS = `(function (global) {
         var size = opts.size !== undefined ? opts.size : (isShort ? 68 : 82);
         var y = opts.y !== undefined ? opts.y : (isShort ? 210 : 102);
         var x = opts.x !== undefined ? opts.x : W / 2;
+        var safePad = isShort ? 72 : 90;
+        var maxW = Math.max(200, W - safePad * 2);
+        var weight = opts.weight || 700;
         ctx.save();
-        ctx.font = (opts.weight || 700) + ' ' + size + 'px "Inter", "Segoe UI", system-ui, sans-serif';
+        // Always lock headlines to screen space so camera zoom/pan never clips them.
+        if (typeof ctx.setTransform === 'function') ctx.setTransform(1, 0, 0, 1, 0, 0);
+        ctx.font = weight + ' ' + size + 'px "Inter", "Segoe UI", system-ui, sans-serif';
         if ('letterSpacing' in ctx) ctx.letterSpacing = opts.tracking || '-2px';
         ctx.textBaseline = 'middle';
         ctx.textAlign = 'left';
@@ -250,7 +255,12 @@ export const CANVAS_CORE_JS = `(function (global) {
             : { text: String(tok), color: opts.color || '#f8fafc' };
         });
         var totalW = parts.reduce(function (acc, p) { return acc + ctx.measureText(p.text).width; }, 0);
-        var curX = x - totalW / 2;
+        if (totalW > maxW) {
+          size = Math.max(isShort ? 38 : 42, Math.floor(size * (maxW / totalW)));
+          ctx.font = weight + ' ' + size + 'px "Inter", "Segoe UI", system-ui, sans-serif';
+          totalW = parts.reduce(function (acc, p) { return acc + ctx.measureText(p.text).width; }, 0);
+        }
+        var curX = clamp(x - totalW / 2, safePad, Math.max(safePad, W - safePad - totalW));
         ctx.globalAlpha = alpha;
         for (var i = 0; i < parts.length; i++) {
           ctx.fillStyle = parts[i].color;
@@ -268,6 +278,9 @@ export const CANVAS_CORE_JS = `(function (global) {
         if (alpha <= 0.01) return;
         var size = opts.size !== undefined ? opts.size : (isShort ? 36 : 32);
         ctx.save();
+        if ((opts.y === undefined || opts.screenSpace === true) && typeof ctx.setTransform === 'function') {
+          ctx.setTransform(1, 0, 0, 1, 0, 0);
+        }
         ctx.globalAlpha = alpha;
         ctx.font = opts.mono
           ? '500 ' + size + 'px "JetBrains Mono", Consolas, monospace'

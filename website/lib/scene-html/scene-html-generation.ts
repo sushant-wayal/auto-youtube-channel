@@ -139,7 +139,7 @@ THE VIBE & ESSENCE (choose ANY visual style — dark or editorial light, abstrac
 - Favor physical momentum, cause-and-effect motion, camera zooms/pans, and dramatic tension over static holds — while staying matte, crisp, and restrained (NO heavy neon glow, NO fuzzy text).
 - FULL TIMELINE COVERAGE: contiguous timed beats covering 0 to the exact end of duration. Aim for a meaningful visual change every 3–5 seconds (never exceed 24 beats).
 - OPENING FRAME READY: t=0 must already be composed and visually engaging.
-- VERTICAL SHORTS CENTER STAGE: For 9:16 shorts (1080x1920), keep the primary animated action in y=350..1450; keep top/bottom clear for headlines/captions.
+- VERTICAL SHORTS SAFE STAGE: For 9:16 shorts (1080x1920), keep ALL primary animated action inside x=90..960, y=320..1380. Keep bottom y=1380..1920 completely clear for burned-in captions and YouTube Shorts UI chrome, and keep right edge x>960 clear for action buttons.
 - TYPOGRAPHY RESTRAINT: short 3–6 word headlines with 1–2 semantic accent words; micro-captions strictly <= 5 words; sparse readable labels inside the visual (>=24px). Never invent facts, metrics, or unverified technical claims absent from the narration.
 
 Plan sparse, story-motivated sound events alongside the visuals. Every event must describe its visualMoment and target the exact impact time of that action. Use only the allowed SFX types and mixing contract below.
@@ -189,7 +189,7 @@ ART DIRECTION (ZERO TEMPLATES, ZERO DASHBOARD SLOP):
 - Honor the soul of the approved visual plan with crisp vector geometry, nuanced contrast, silky easing, physical momentum, and restrained matte polish.
 - ZERO GLOW ON TEXT, ZERO NEON SOUP: keep typography razor-sharp matte; use C.rimAccent / C.spark rarely for tiny physical accents only.
 - ONE continuous living canvas evolving from t=0 to exact duration (transform/zoom/pan in place; NEVER cut to blank slides). Opening frame t=0 must already be richly composed.
-- Headline zone clean near top (landscape y<=170, Shorts y<=300), primary action balanced below it, ALL labels/elements strictly inside safe margins (x: 90..W-90, y: 70..H-70). For 9:16 Shorts keep active visual stage inside y=350..1450.
+- Headline zone clean near top (landscape y<=170, Shorts y<=300), primary action balanced below it, ALL labels/elements strictly inside safe margins (x: 90..W-90, y: 70..H-70). For 9:16 Shorts keep active visual stage strictly inside x=90..960, y=320..1380 (bottom y=1380..1920 reserved for burned-in captions + Shorts UI).
 - Keep micro-captions <= 5 words and labels readable on mobile (>=24px). Measure every text string with ctx.measureText before sizing surrounding shapes or positioning near edges. Never overlap text or clip at canvas borders.
 - Never invent unverified metrics or contradict an equation with the wrong TRUE/FALSE stamp.
 - Include window.SOUND_EVENTS with the exact supplied plan. Never play audio in the page.
@@ -207,7 +207,7 @@ ART DIRECTION:
 - Invent the single most iconic, non-boxy visual metaphor for the narration — zero filler dashboards, zero DOM <div> cards, zero hud-panel/metric-row/backdrop-filter, zero arbitrary containers holding text.
 - Render everything on ONE full-bleed <canvas width="W" height="H"> inside #app using C = window.makeCinema(ctx, canvas.width, canvas.height).
 - Matte editorial polish, razor-sharp text (zero text glow, zero neon haze), short 3–6 word headlines with 1–2 accent words, <=5-word micro-captions, readable labels (>=24px), continuous camera movement and physical cause-and-effect motion across the whole timeline (no slide resets, no dead holds).
-- Opening frame t=0 must already be composed. Measure text with ctx.measureText before sizing/placing near edges (safe margins x: 90..W-90, y: 70..H-70; for 9:16 Shorts active stage y=350..1450).
+- Opening frame t=0 must already be composed. Measure text with ctx.measureText before sizing/placing near edges (safe margins x: 90..W-90, y: 70..H-70; for 9:16 Shorts active stage strictly inside x=90..960, y=320..1380 so bottom y=1380..1920 stays clear for burned-in captions + Shorts UI).
 - Set window.SOUND_EVENTS to a sparse array of {t,type,intensity,duration?} (never play audio in the page).
 
 RENDER CONTRACT:

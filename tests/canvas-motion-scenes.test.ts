@@ -32,7 +32,9 @@ const fakeCtx = {
   createImageData(w: number, h: number) { return { data: new Uint8ClampedArray(w * h * 4) }; },
   putImageData() {}, drawImage() {}, createPattern() { return {}; },
   measureText(s: string) { return { width: s.length * 10 }; },
+  setTransform(...args: number[]) { transforms.push(args); },
 };
+const transforms: number[][] = [];
 function FakeCtor() {}
 (FakeCtor as any).prototype = fakeCtx;
 const sandbox: any = {
@@ -52,6 +54,13 @@ fakeCtx.fillText();
 assert.deepEqual(shadowBlurLog, [0], "fillText must force shadowBlur=0");
 assert.equal(fakeCtx.shadowBlur, 40, "shadowBlur should restore after fillText");
 assert.ok(!("prism" in C) && !("floorGrid" in C), "canvas-core must stay free of shape templates");
+
+// Screen-space headline lock resets camera transform even inside C.withCamera.
+transforms.length = 0;
+C.withCamera({ x: 300, y: 120, zoom: 1.8 }, 1, () => {
+  C.headline(["Very long headline that must never clip off screen"], 1, 0, 5, { size: 90 });
+});
+assert.deepEqual(transforms[0], [1, 0, 0, 1, 0, 0], "C.headline must reset to screen space");
 
 // 3. sanitizeGeneratedHtml strips network vectors, embeds core + fonts once, and preserves hooks.
 const raw = `<!DOCTYPE html><html><head>

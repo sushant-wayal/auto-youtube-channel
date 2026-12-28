@@ -412,9 +412,9 @@ export function sanitizeScript(script: string): string {
     sanitized = sanitized.replace(/\*\*/g, '');
     sanitized = sanitized.replace(/\*/g, '');
 
-    // Remove underscores used for emphasis
-    sanitized = sanitized.replace(/__/g, '');
-    sanitized = sanitized.replace(/_/g, '');
+    // Remove markdown underscores used for emphasis without breaking snake_case/UPPER_SNAKE identifiers.
+    sanitized = sanitized.replace(/(?<![A-Za-z0-9])__([^_\n]+)__(?![A-Za-z0-9])/g, '$1');
+    sanitized = sanitized.replace(/(?<![A-Za-z0-9])_([^_\n]+)_(?![A-Za-z0-9])/g, '$1');
 
     // Remove square brackets with content (except [PAUSE])
     sanitized = sanitized.replace(/\[(?!PAUSE\])[^\]]*\]/g, '');

@@ -129,9 +129,13 @@ export async function POST(request: NextRequest) {
     });
   } catch (error) {
     console.error("Scene HTML generation error:", error);
-    return NextResponse.json(
-      { error: error instanceof Error ? error.message : "Failed to generate scene HTML" },
-      { status: 500 },
-    );
+    const message = error instanceof Error ? error.message : "Failed to generate scene HTML";
+    const lower = message.toLowerCase();
+    const status = /\b429\b|quota|rate limit/.test(lower)
+      ? 429
+      : /\b(502|503|504)\b|unavailable|high demand|deadline|abort|timed out|timeout|overloaded/.test(lower)
+        ? 503
+        : 500;
+    return NextResponse.json({ error: message }, { status });
   }
 }

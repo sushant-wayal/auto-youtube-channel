@@ -17,6 +17,10 @@ async function main() {
     assert.ok(spoken.includes('sequel'), `Expected SQL -> sequel, got: ${spoken}`);
     assert.ok(spoken.includes('Post-gres Q L'), `Expected PostgreSQL substitution, got: ${spoken}`);
     assert.ok(spoken.includes('Koo-ber-net-ees'), `Expected Kubernetes substitution, got: ${spoken}`);
+    const kernelSpoken = applyPronunciationDict('SO_REUSEPORT uses sk_reuseport_md inside inet_csk_accept.', dict);
+    assert.ok(kernelSpoken.includes('S O reuse port'), `Expected SO_REUSEPORT pronunciation, got: ${kernelSpoken}`);
+    assert.ok(kernelSpoken.includes('sk reuseport md'), `Expected snake_case underscore fallback, got: ${kernelSpoken}`);
+    assert.ok(kernelSpoken.includes('inet C S K accept'), `Expected inet_csk_accept pronunciation, got: ${kernelSpoken}`);
 
     // 2. Cache hash reacts to text, speed, checkpoint, model, refAudio, and dict version
     const base = computeF5CacheHash({

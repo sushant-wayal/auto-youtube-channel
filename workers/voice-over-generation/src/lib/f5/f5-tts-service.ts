@@ -36,7 +36,8 @@ export function applyPronunciationDict(text: string, dict: PronunciationDict): s
         const re = new RegExp(`(?<![A-Za-z0-9_])${escaped}(?![A-Za-z0-9_])`, 'gi');
         out = out.replace(re, dict.entries[key]);
     }
-    return out;
+    // Split any remaining snake_case/UPPER_SNAKE identifier underscores for natural speech.
+    return out.replace(/(?<=[A-Za-z0-9])_(?=[A-Za-z0-9])/g, ' ');
 }
 
 /** Cache hash covering text, speed, model/checkpoint/vocab, reference audio content, and dict version. */

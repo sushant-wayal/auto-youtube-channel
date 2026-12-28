@@ -153,11 +153,11 @@ class ScriptGenerationService {
 Score each dimension 1-10:
 - hook (concrete 0-5s cold open, 5-15s clear viewer promise, first payoff by 45s)
 - clarity (jargon grounded, cause-and-effect unmistakable)
-- pacing (3-4 ~90s levels split into 6-9 scenes of ~55-85s each with payoff -> next question, no padding, no goodbye speech, 7-10 min total — NEVER collapse the video into 4 giant scenes)
+- pacing (3-4 ~90s levels split into 6-9 scenes of ~55-85s each with payoff -> next question, no padding, no goodbye speech, 7-10 min total / MINIMUM 1,100 spoken words at ~150 WPM — NEVER collapse the video into 4 giant scenes)
 - originality (specific mechanisms, real trade-offs, zero generic fluff)
-- technicalAccuracy (claims accurate, no invented benchmarks or fake metrics, NO hardcoded runtime promises like "over the next 7 minutes" in narration)
+- technicalAccuracy (verify exact syscall/flag/API names — e.g. eBPF vs classic BPF variants — no invented benchmarks or fake metrics, NO hardcoded runtime promises like "over the next 7 minutes" in narration)
 
-Identify the SINGLE weakest dimension and rewrite the script to fix it — especially tightening any slow opening, vague claim, missing payoff, or clunky Short loop. Preserve exact JSON shape for scenes (actions: []) and EXACTLY 2 Shorts (15-30s, single narrated "content" scene starting at 0.0s, last line loops into first line, keep each short's "hook" title and "hookStyle").
+Identify the SINGLE weakest dimension and rewrite the script to fix it — especially tightening any slow opening, vague claim, missing payoff, or clunky Short loop. Preserve exact JSON shape for scenes (actions: []) and EXACTLY 2 Shorts (20-28s, ~65-80 words, single narrated "content" scene starting at 0.0s, last line loops into first line, keep each short's "hook" title and "hookStyle").
 
 Return ONLY valid JSON:
 {
@@ -238,7 +238,7 @@ LONG-FORM STRUCTURE (7-10 MINUTES, 6-9 SCENES)
 - 5-15 s (promise): Tell the viewer plainly what they will be able to spot, fix, or build by the end.
 - First real payoff by 45 s: Do NOT stall or tease endlessly — deliver a real, usable insight inside the first 45 seconds.
 - Body = 3 or 4 "levels" (~90 s each) broken into **6-9 total scenes** (~55-85 s each). NEVER merge the entire video into 4 scenes. Each level ends with a clear payoff AND opens the next concrete question that pulls the viewer forward.
-- Length follows the story: aim for **7-10 minutes total** (~1,150-1,600 spoken words at ~160 WPM; ~160-240 words per scene). Set baseDuration = Math.round(wordCount / 2.65). ZERO padding, ZERO filler recaps, ZERO goodbye speech ("thanks for watching, like and subscribe"). End sharply on the final concrete rule of thumb.
+- Length follows the story: aim for **7-10 minutes total** (MINIMUM **1,100 words**, target **1,150-1,400 spoken words** at ~150 WPM; **~160-200 words per scene** across 7-8 scenes). Set baseDuration = Math.round(wordCount / 2.5). ZERO padding, ZERO filler recaps, ZERO goodbye speech ("thanks for watching, like and subscribe"). End sharply on the final concrete rule of thumb.
 - Never invent fake benchmarks, fabricated studies, or unverified latency numbers. Use sound reasoning or clearly labeled illustrative examples.
 - NEVER claim a specific video duration inside narration (no "over the next seven minutes", "in this 8-minute video", etc.) because actual TTS runtime varies. Say "in this video" or jump straight into the mechanism.
 - Give each scene a short "sceneTitle" (3-7 words, used for YouTube chapters).
@@ -247,8 +247,8 @@ LONG-FORM STRUCTURE (7-10 MINUTES, 6-9 SCENES)
 ========================
 SHORTS RULES (EXACTLY 2 SHORTS PER VIDEO)
 ========================
-- Generate EXACTLY 2 Shorts (15-30 seconds each, one crisp idea, ~45-85 spoken words at ~180 WPM).
-- Voice starts at 0.0 s — NO silent hook scene inside "scenes". Each Short has EXACTLY 1 scene: { "id": "content", "baseDuration": 15-30, "holdDuration": 0.3, "narration": "...", "sceneTheme": "dark" }.
+- Generate EXACTLY 2 Shorts (20-28 seconds each, one crisp idea, ~65-80 spoken words at ~170 WPM — do NOT exceed 80 words).
+- Voice starts at 0.0 s — NO silent hook scene inside "scenes". Each Short has EXACTLY 1 scene: { "id": "content", "baseDuration": 20-28, "holdDuration": 0.3, "narration": "...", "sceneTheme": "dark" }.
 - First frame is already composed and moving (voice opens immediately with tension).
 - The LAST spoken line MUST loop naturally and grammatically/conceptually back into the FIRST line so replays feel seamless.
 - Keep the "hook" field on each Short as its punchy YouTube title (<= 100 chars).
@@ -860,7 +860,7 @@ If the format is violated, the output will be rejected.
           ? parsed.scenes.map((scene: any, idx: number) => {
               const narrationText = this.preprocessNarration(scene.narration || "");
               const wordCount = narrationText.trim().split(/\s+/).filter(Boolean).length;
-              const rate = renderMethod === "ai" ? 2.65 : 2.05;
+              const rate = renderMethod === "ai" ? 2.5 : 2.05;
               const calculatedDuration = Math.round((wordCount / rate) * 10) / 10;
               // If baseDuration is missing or drastically smaller than spoken narration, align with spoken narration
               const baseDuration = (typeof scene.baseDuration === "number" && scene.baseDuration >= calculatedDuration * 0.85)
@@ -957,8 +957,9 @@ If the format is violated, the output will be rejected.
     let processed = narration.replace(/\[PAUSE[^\]]*\]/gi, ' ');
     processed = processed.replace(/\*\*([^*]+)\*\*/g, '$1'); // Bold
     processed = processed.replace(/\*([^*]+)\*/g, '$1'); // Italic
-    processed = processed.replace(/__([^_]+)__/g, '$1'); // Underline
-    processed = processed.replace(/_([^_]+)_/g, '$1'); // Underline alt
+    // Only strip markdown emphasis underscores outside identifiers (preserve SO_REUSEPORT, inet_csk_accept, etc.).
+    processed = processed.replace(/(?<![A-Za-z0-9])__([^_\n]+)__(?![A-Za-z0-9])/g, '$1'); // Underline
+    processed = processed.replace(/(?<![A-Za-z0-9])_([^_\n]+)_(?![A-Za-z0-9])/g, '$1'); // Underline alt
 
     // Step 2: Remove hashtags
     processed = processed.replace(/#\w+/g, '');

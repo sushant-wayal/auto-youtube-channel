@@ -39,6 +39,102 @@ export interface SceneRenderProgressEvent {
   error?: string;
 }
 
+/**
+ * Inject a deterministic, frame-accurate word-by-word caption overlay for 9:16 Shorts.
+ * Attached inside #app at bottom 20% (y ~1420-1536) clear of Shorts UI chrome & right buttons.
+ */
+export function injectShortsCaptionsOverlay(html: string, wordTimings?: WordTiming[]): string {
+  if (!Array.isArray(wordTimings) || wordTimings.length === 0) return html;
+  const clean = wordTimings
+    .filter(
+      (w) =>
+        w &&
+        typeof w.word === "string" &&
+        w.word.trim().length > 0 &&
+        Number.isFinite(w.start) &&
+        Number.isFinite(w.end) &&
+        w.start >= 0 &&
+        w.end >= w.start,
+    )
+    .map((w) => ({ word: w.word.trim(), start: w.start, end: w.end }));
+  if (clean.length === 0) return html;
+
+  const serialized = JSON.stringify(clean)
+    .replace(/</g, "\\u003c")
+    .replace(/\u2028/g, "\\u2028")
+    .replace(/\u2029/g, "\\u2029");
+
+  const overlay = `<script id="mk-shorts-captions-script">
+(function(){
+  if (document.getElementById("mk-shorts-captions")) return;
+  var words = ${serialized};
+  var chunks = [];
+  var cur = [];
+  for (var i = 0; i < words.length; i++) {
+    cur.push(words[i]);
+    var next = words[i + 1];
+    var endsClause = /[.!?;:,]["')\\]]*$/.test(words[i].word);
+    var pause = next ? (next.start - words[i].end) >= 0.3 : false;
+    if (!next || cur.length >= 4 || endsClause || pause) {
+      chunks.push({ start: cur[0].start, end: cur[cur.length - 1].end, words: cur });
+      cur = [];
+    }
+  }
+  var root = document.getElementById("app") || document.body;
+  var box = document.createElement("div");
+  box.id = "mk-shorts-captions";
+  box.style.cssText = "position:absolute;left:50%;bottom:384px;transform:translateX(-50%);width:840px;text-align:center;pointer-events:none;z-index:9999;font-family:'Inter','Segoe UI',system-ui,sans-serif;font-weight:700;font-size:52px;line-height:1.18;letter-spacing:-0.5px;";
+  var pill = document.createElement("span");
+  pill.style.cssText = "display:inline-block;padding:12px 24px;border-radius:14px;background:rgba(6,8,13,0.78);color:#f8fafc;max-width:100%;word-wrap:break-word;";
+  box.appendChild(pill);
+  root.appendChild(box);
+
+  function renderCaptions(sec) {
+    var t = Math.max(0, Number(sec) || 0);
+    var active = null;
+    for (var c = 0; c < chunks.length; c++) {
+      var ch = chunks[c];
+      var nextStart = c + 1 < chunks.length ? chunks[c + 1].start : ch.end + 0.6;
+      if (t >= ch.start - 0.04 && t < Math.min(ch.end + 0.45, nextStart)) {
+        active = ch;
+        break;
+      }
+    }
+    if (!active) {
+      box.style.visibility = "hidden";
+      return;
+    }
+    box.style.visibility = "visible";
+    while (pill.firstChild) pill.removeChild(pill.firstChild);
+    for (var w = 0; w < active.words.length; w++) {
+      if (w > 0) pill.appendChild(document.createTextNode(" "));
+      var sp = document.createElement("span");
+      var item = active.words[w];
+      var isNow = t >= item.start - 0.03 && t <= item.end + 0.06;
+      sp.textContent = item.word;
+      sp.style.color = isNow ? "#facc15" : "#f8fafc";
+      pill.appendChild(sp);
+    }
+  }
+
+  var prevRender = typeof window.renderFrame === "function" ? window.renderFrame.bind(window) : null;
+  window.renderFrame = function(sec) {
+    if (prevRender) prevRender(sec);
+    renderCaptions(sec);
+  };
+  renderCaptions(0);
+})();
+</script>`;
+
+  if (/<\/body>/i.test(html)) return html.replace(/<\/body>/i, `${overlay}</body>`);
+  if (/<\/html>/i.test(html)) return html.replace(/<\/html>/i, `${overlay}</html>`);
+  return `${html}${overlay}`;
+}
+
+export function isTransientSceneStatus(status: number): boolean {
+  return status === 429 || status === 502 || status === 503 || status === 504;
+}
+
 export class ClipsRenderService {
   private htmlRenderer;
   private videoRenderer;
@@ -160,7 +256,9 @@ export class ClipsRenderService {
 
           if (this.renderMethod === "ai") {
             const generated = await this.generateAiSceneHtml(scene, duration, i);
-            html = generated.html;
+            html = this.isShort
+              ? injectShortsCaptionsOverlay(generated.html, this.wordTimingsByScene?.[i])
+              : generated.html;
             animationStopTime = generated.animationStopTime;
             plannedSoundEvents = generated.soundEvents;
           } else {
@@ -331,18 +429,36 @@ export class ClipsRenderService {
     await redis.expire(key, 86400 * 7);
   }
 
-  private async callSceneHtmlApi(ticketLabel: string, payload: Record<string, unknown>): Promise<Response> {
-    const releaseTicket = await acquireSceneHtmlTicket(ticketLabel);
-    try {
-      return await fetch(`${this.websiteDomain}/api/generate-scene-html`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(payload),
-        signal: AbortSignal.timeout(270_000),
-      });
-    } finally {
-      await releaseTicket();
+  private async callSceneHtmlApi(ticketLabel: string, payload: Record<string, unknown>, maxTransientRetries = 0): Promise<Response> {
+    let lastErr: unknown;
+    for (let attempt = 0; attempt <= maxTransientRetries; attempt++) {
+      const releaseTicket = await acquireSceneHtmlTicket(attempt === 0 ? ticketLabel : `${ticketLabel}/retry-${attempt}`);
+      let resp: Response;
+      try {
+        resp = await fetch(`${this.websiteDomain}/api/generate-scene-html`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(payload),
+          signal: AbortSignal.timeout(270_000),
+        });
+      } catch (err) {
+        lastErr = err;
+        if (attempt >= maxTransientRetries) throw err;
+        const waitMs = attempt === 0 ? 15_000 : 35_000;
+        console.warn(`[SceneRender] Network error on ${ticketLabel}; retrying in ${waitMs / 1000}s (${attempt + 1}/${maxTransientRetries}).`);
+        await new Promise((r) => setTimeout(r, waitMs));
+        continue;
+      } finally {
+        await releaseTicket();
+      }
+      if (resp.ok || !isTransientSceneStatus(resp.status) || attempt >= maxTransientRetries) {
+        return resp;
+      }
+      const waitMs = attempt === 0 ? 15_000 : 35_000;
+      console.warn(`[SceneRender] Transient HTTP ${resp.status} on ${ticketLabel}; retrying in ${waitMs / 1000}s (${attempt + 1}/${maxTransientRetries}).`);
+      await new Promise((r) => setTimeout(r, waitMs));
     }
+    throw lastErr instanceof Error ? lastErr : new Error(`Scene HTML request failed for ${ticketLabel}`);
   }
 
   private async generateAiSceneHtml(
@@ -351,7 +467,7 @@ export class ClipsRenderService {
     sceneIndex: number
   ): Promise<{ html: string; animationStopTime: number; soundEvents?: SoundEvent[] }> {
     // One Vercel request = one Gemini call (300s hard timeout per request).
-    // Ticket locks are acquired and released independently for storyboard, html, and direct fallback.
+    // Ticket locks are acquired and released independently per call inside GH Actions.
     await this.onProgress?.({
       type: 'ticket_wait',
       sceneIndex,
@@ -376,22 +492,28 @@ export class ClipsRenderService {
     });
 
     let data: { html?: string; soundEvents?: SoundEvent[]; error?: string; generationMode?: "storyboard" | "direct-html-fallback" } | null = null;
+    let htmlTransientFailure: { status: number; body: string } | null = null;
+    let storyboardReady = false;
     try {
       const sbResp = await this.callSceneHtmlApi(`${this.jobId}/${scene.id}/storyboard`, {
         ...basePayload,
         mode: "storyboard",
-      });
+      }, 1);
       if (sbResp.ok) {
         const sbData = await sbResp.json() as { storyboard?: Record<string, unknown> | null; reason?: string };
         if (sbData.storyboard) {
+          storyboardReady = true;
           const htmlResp = await this.callSceneHtmlApi(`${this.jobId}/${scene.id}/html`, {
             ...basePayload,
             mode: "html",
             storyboard: sbData.storyboard,
-          });
+          }, 2);
           if (htmlResp.ok) {
             const candidate = await htmlResp.json() as typeof data;
             if (candidate?.html) data = candidate;
+          } else if (isTransientSceneStatus(htmlResp.status)) {
+            // Skip direct-html fallback when Gemini itself is overloaded (avoids double-queueing behind the batch).
+            htmlTransientFailure = { status: htmlResp.status, body: await htmlResp.text().catch(() => "") };
           } else {
             console.warn(`[SceneRender] Storyboard HTML HTTP ${htmlResp.status} for ${scene.id}; trying direct-html.`);
           }
@@ -402,14 +524,19 @@ export class ClipsRenderService {
         console.warn(`[SceneRender] Storyboard HTTP ${sbResp.status} for ${scene.id}; trying direct-html.`);
       }
     } catch (err) {
-      console.warn(`[SceneRender] Storyboard/HTML step failed for ${scene.id}; trying direct-html.`, err);
+      if (storyboardReady) throw err;
+      console.warn(`[SceneRender] Storyboard step failed for ${scene.id}; trying direct-html.`, err);
+    }
+
+    if (htmlTransientFailure) {
+      throw new Error(`AI scene HTML generation failed (${htmlTransientFailure.status}): ${htmlTransientFailure.body}`);
     }
 
     if (!data?.html) {
       const directResp = await this.callSceneHtmlApi(`${this.jobId}/${scene.id}/direct-html`, {
         ...basePayload,
         mode: "direct-html",
-      });
+      }, 2);
       if (!directResp.ok) {
         const errorBody = await directResp.text().catch(() => "");
         throw new Error(`AI scene HTML generation failed (${directResp.status}): ${errorBody || directResp.statusText}`);

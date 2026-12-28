@@ -145,6 +145,54 @@ async function runTests() {
     await proto.releaseVisualFixSlot.call(fixCtx, redis);
     assert.strictEqual(await proto.reserveVisualFixSlot.call(fixCtx, 2, redis), true, 'Released slot must be reusable');
 
+    // 8. Transient HTTP status classification and Shorts caption overlay injection
+    const { isTransientSceneStatus, injectShortsCaptionsOverlay } = await import('../workers/video-scene-renderer/src/lib/actios-to-clips');
+    assert.strictEqual(isTransientSceneStatus(429), true);
+    assert.strictEqual(isTransientSceneStatus(503), true);
+    assert.strictEqual(isTransientSceneStatus(504), true);
+    assert.strictEqual(isTransientSceneStatus(500), false);
+    assert.strictEqual(isTransientSceneStatus(400), false);
+
+    const baseHtml = '<!DOCTYPE html><html><body><div id="app"></div></body></html>';
+    assert.strictEqual(injectShortsCaptionsOverlay(baseHtml, []), baseHtml);
+    const captioned = injectShortsCaptionsOverlay(baseHtml, [
+        { word: 'Cache<x>', start: 0.1, end: 0.4 },
+        { word: 'misses', start: 0.45, end: 0.8 },
+    ]);
+    assert.ok(captioned.includes('id="mk-shorts-captions-script"'));
+    assert.ok(captioned.includes('bottom:384px'));
+    assert.ok(captioned.includes('Cache\\u003cx>'), 'Must escape < inside script payload');
+
+    const vm = await import('vm');
+    const scriptMatch = captioned.match(/<script id="mk-shorts-captions-script">([\s\S]*?)<\/script>/);
+    assert.ok(scriptMatch, 'Caption script tag must exist');
+    const makeEl = () => ({
+        id: '',
+        style: { cssText: '', visibility: '', color: '' },
+        firstChild: null as any,
+        textContent: '',
+        children: [] as any[],
+        appendChild(c: any) { this.children.push(c); this.firstChild = this.children[0] || null; },
+        removeChild(c: any) { this.children.splice(this.children.indexOf(c), 1); this.firstChild = this.children[0] || null; },
+    });
+    const created: any[] = [];
+    const sandbox: any = {
+        window: { renderFrame: () => {} },
+        document: {
+            getElementById: (id: string) => (id === 'app' ? makeEl() : null),
+            body: makeEl(),
+            createElement: () => { const el = makeEl(); created.push(el); return el; },
+            createTextNode: (t: string) => ({ textContent: t }),
+        },
+    };
+    vm.runInNewContext(scriptMatch[1], sandbox);
+    sandbox.window.renderFrame(0.2);
+    assert.strictEqual(created[0].style.visibility, 'visible');
+    assert.strictEqual(created[1].children[0].style.color, '#facc15');
+    assert.strictEqual(created[1].children[2].style.color, '#f8fafc');
+    sandbox.window.renderFrame(3.0);
+    assert.strictEqual(created[0].style.visibility, 'hidden');
+
     console.log('✅ All scene render rerun state tests passed!');
 }
 

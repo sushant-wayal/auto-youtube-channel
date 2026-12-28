@@ -35,6 +35,7 @@ async function main() {
     assert.ok(/45 s/i.test(prompt) && /first real payoff/i.test(prompt));
     assert.ok(/3 or 4 "levels"/i.test(prompt));
     assert.ok(/6-9 total scenes/i.test(prompt) && /7-10 minutes/i.test(prompt));
+    assert.ok(prompt.includes('1,100') && prompt.includes('65-80'));
     assert.ok(/loop/i.test(prompt) && /0\.0 s/.test(prompt));
     assert.ok(prompt.includes('code_bug') && prompt.includes('this_vs_that'));
     assert.ok(!/delay key reveals/i.test(prompt), 'Old delay-key-reveals rule must be gone');
@@ -49,7 +50,7 @@ async function main() {
         description: 'Why small hit-rate drops explode primary DB queries.',
         tags: ['caching', 'databases'],
         scenes: [
-            { id: 'scene-1', sceneTitle: 'Cold Open', sceneTheme: 'dark', baseDuration: 40, holdDuration: 0.5, narration: 'Dropping hit rate from 99 to 90 [PAUSE=8s] multiplies database queries by ten.' },
+            { id: 'scene-1', sceneTitle: 'Cold Open', sceneTheme: 'dark', baseDuration: 40, holdDuration: 0.5, narration: 'Dropping hit rate from 99 to 90 [PAUSE=8s] multiplies SO_REUSEPORT and inet_csk_accept _latency_ by ten.' },
         ],
         shorts: [
             {
@@ -80,6 +81,8 @@ async function main() {
 
     const parsed = svc.parseScriptResponse(rawDraft, 'fallback', 'ai', ['code_bug', 'this_vs_that']);
     assert.ok(!/PAUSE/i.test(parsed.narration) && !/PAUSE/i.test(parsed.scenes[0].narration), '[PAUSE] tags must be stripped from narration');
+    assert.ok(parsed.scenes[0].narration.includes('SO_REUSEPORT') && parsed.scenes[0].narration.includes('inet_csk_accept'), 'Technical identifiers with underscores must be preserved');
+    assert.ok(parsed.scenes[0].narration.includes('latency') && !parsed.scenes[0].narration.includes('_latency_'), 'Markdown _emphasis_ must still be stripped');
     assert.deepStrictEqual(parsed.scenes[0].actions, [], 'Omitted actions must default to []');
     assert.strictEqual(parsed.shorts.length, 2, 'AI mode must clamp to 2 Shorts');
     assert.strictEqual(parsed.shorts[0].hook, 'Cache math breaks at 90%');
