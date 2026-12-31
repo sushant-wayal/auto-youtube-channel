@@ -1,4 +1,5 @@
 import { NextRequest, NextResponse } from 'next/server';
+import { isSpecialFormat } from '@/lib/pipeline/content-formats';
 import Redis from 'ioredis';
 import { deduplicateShorts, resolveShortsState } from '@/lib/shorts-status';
 import {
@@ -500,16 +501,36 @@ export async function GET(req?: NextRequest) {
         const queuedIdeas = queuedIdeasRaw.map(raw => {
             try {
                 const parsed = JSON.parse(raw);
+                const isSeries = !!(parsed.isSeries || parsed.seriesContext);
+                const format = isSpecialFormat(parsed.format) ? parsed.format : 'standalone';
+                const contentType = parsed.contentType === 'series' || parsed.contentType === 'format' || parsed.contentType === 'standalone'
+                    ? parsed.contentType
+                    : isSeries
+                        ? 'series'
+                        : format !== 'standalone'
+                            ? 'format'
+                            : 'standalone';
+                const sourceCount = Array.isArray(parsed.evidenceDossier) && parsed.evidenceDossier.length > 0
+                    ? parsed.evidenceDossier.length
+                    : Array.isArray(parsed.sourceUrls)
+                        ? parsed.sourceUrls.length
+                        : 0;
                 return {
                     topic: parsed.topic || parsed.idea || raw,
-                    isSeries: !!(parsed.isSeries || parsed.seriesContext),
+                    isSeries,
+                    format,
+                    contentType,
+                    sourceCount,
                     seriesTitle: parsed.seriesContext?.seriesTitle || null,
-                    learningObjective: parsed.seriesContext?.learningObjective || null,
+                    learningObjective: parsed.seriesContext?.learningObjective || parsed.reasoning || null,
                 };
             } catch {
                 return {
                     topic: raw,
                     isSeries: false,
+                    format: 'standalone',
+                    contentType: 'standalone',
+                    sourceCount: 0,
                     seriesTitle: null,
                     learningObjective: null,
                 };

@@ -1,4 +1,5 @@
 import { GeminiService } from "@/lib/ai";
+import { getFormatDefinition, type VideoFormat } from "@/lib/pipeline/content-formats";
 import { CANVAS_CORE_API_DOC, CANVAS_CORE_JS } from "./canvas-core";
 import { CANVAS_FONTS_CSS } from "./fonts";
 
@@ -15,6 +16,12 @@ export interface SceneHtmlGenerationInput {
   sceneTitle?: string;
   duration?: number;
   wordTimings?: WordTimingSpan[];
+  format?: VideoFormat;
+}
+
+function getFormatVisualBlock(format?: VideoFormat): string {
+  const directive = getFormatDefinition(format).visualDirective;
+  return directive ? `\n\n${directive}` : "";
 }
 
 /** Group word timings into compact phrase lines so Gemini syncs beats & SFX without bloating prompts. */
@@ -651,7 +658,7 @@ export class SceneHtmlGenerationService {
       .replace(/<style\s+id=["']mk-fonts["'][^>]*>[\s\S]*?<\/style>/gi, "")
       .replace(/<script\s+id=["']mk-canvas-core["'][^>]*>[\s\S]*?<\/script>/gi, "");
 
-    const fixPrompt = `${HTML_SYSTEM_PROMPT}
+    const fixPrompt = `${HTML_SYSTEM_PROMPT}${getFormatVisualBlock(input.format)}
 
 Attached is the rendered 4x3 contact sheet for this ${duration.toFixed(2)}s (${width}x${height}) scene, the Art Director's critique, and the current HTML.
 
@@ -727,7 +734,7 @@ TASK: Fix EVERY runtime error, edge clip (keep ALL text strictly inside x: 90..$
   private buildStoryboardPrompt(input: SceneHtmlGenerationInput): string {
     const duration = Math.min(Math.max(input.duration ?? 30, 1), 120);
     const timedBlock = formatTimedTranscript(input.wordTimings);
-    return `${STORYBOARD_SYSTEM_PROMPT}
+    return `${STORYBOARD_SYSTEM_PROMPT}${getFormatVisualBlock(input.format)}
 
 SCENE CONTEXT:
 - Video scene title: ${input.sceneTitle?.trim() || input.sceneId || 'Unspecified scene'}
@@ -748,7 +755,7 @@ ${input.narration || '(silent visual hook; create a visual question without inve
     const maxDuration = Math.min(Math.max(input.duration ?? 30, 1), 120);
     const timedBlock = formatTimedTranscript(input.wordTimings);
 
-    return `${HTML_SYSTEM_PROMPT}
+    return `${HTML_SYSTEM_PROMPT}${getFormatVisualBlock(input.format)}
 
 SCENE CONTEXT:
 - Scene title: ${input.sceneTitle?.trim() || input.sceneId || 'Unspecified scene'}
@@ -803,7 +810,7 @@ SOUND EVENTS:
     const duration = Math.min(Math.max(input.duration ?? 30, 1), 120);
     const timedBlock = formatTimedTranscript(input.wordTimings);
 
-    return `${DIRECT_HTML_SYSTEM_PROMPT}
+    return `${DIRECT_HTML_SYSTEM_PROMPT}${getFormatVisualBlock(input.format)}
 
 SCENE CONTEXT:
 - Scene title: ${input.sceneTitle?.trim() || input.sceneId || "Unspecified scene"}

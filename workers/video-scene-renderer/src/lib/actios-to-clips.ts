@@ -9,6 +9,7 @@ import { ActionIR, SceneIR } from "../types";
 import CloudinaryService from '../../../../shared/services/cloudinary-service';
 import type { WordTiming } from '../../../../shared/services/scene-timings-store';
 import type { SoundEvent } from '../../../../workers/video-assembler/src/lib/assests/sfx-mixer';
+import type { VideoFormat } from '../../../../shared/services/content-formats';
 
 export const SCENE_AUDIO_PAD_SECONDS = 0.05;
 
@@ -164,6 +165,7 @@ export class ClipsRenderService {
   private measuredDurations?: Array<number | null | undefined>;
   private wordTimingsByScene?: Array<WordTiming[] | undefined>;
   private skipSharedSceneList: boolean;
+  private format?: VideoFormat;
   private onProgress?: (event: SceneRenderProgressEvent) => void | Promise<void>;
 
   constructor(
@@ -176,6 +178,7 @@ export class ClipsRenderService {
       measuredDurations?: Array<number | null | undefined>;
       wordTimingsByScene?: Array<WordTiming[] | undefined>;
       skipSharedSceneList?: boolean;
+      format?: VideoFormat;
       onProgress?: (event: SceneRenderProgressEvent) => void | Promise<void>;
     }
   ) {
@@ -187,6 +190,7 @@ export class ClipsRenderService {
     this.measuredDurations = options?.measuredDurations;
     this.wordTimingsByScene = options?.wordTimingsByScene;
     this.skipSharedSceneList = options?.skipSharedSceneList === true;
+    this.format = options?.format;
     this.onProgress = options?.onProgress;
     this.cloudinaryService = CloudinaryService.getInstance();
     this.htmlRenderer = new SceneHtmlRenderer();
@@ -549,6 +553,7 @@ export class ClipsRenderService {
       wordTimings: this.wordTimingsByScene?.[sceneIndex],
       isShort: this.isShort,
       allowEmptyNarration: true,
+      ...(this.format ? { format: this.format } : {}),
     };
 
     await this.onProgress?.({

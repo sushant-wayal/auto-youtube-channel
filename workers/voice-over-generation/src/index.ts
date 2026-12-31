@@ -19,6 +19,7 @@ export async function generateVoiceOvers({
     videoId,
     voice = 'Puck',
     isShort = false,
+    speed,
     checkpoints,
     onProgress,
 }: {
@@ -27,6 +28,7 @@ export async function generateVoiceOvers({
     videoId: string;
     voice?: string;
     isShort?: boolean;
+    speed?: number;
     checkpoints?: VoiceoverCheckpointMap;
     onProgress?: (event: VoiceoverProgressEvent) => void | Promise<void>;
 }): Promise<{ urls: string[]; providerUsed: 'gemini' | 'f5'; fallbackUsed: boolean }> {
@@ -59,7 +61,7 @@ export async function generateVoiceOvers({
     for (let attempt = 1; attempt <= maxAttempts; attempt++) {
         try {
             console.error(`🎤 Voice-over provider: f5 (attempt ${attempt}/${maxAttempts})`);
-            const ttsService = new F5TTSService();
+            const ttsService = new F5TTSService(speed !== undefined ? { speed } : undefined);
             const urls = await ttsService.generateNarrationAudios(
                 videoId,
                 perSceneNarration,

@@ -45,11 +45,14 @@ export interface ScriptCritiqueSummary {
     note: string;
 }
 
+import type { VideoFormat } from "./content-formats";
+
 export interface VideoScript {
     title: string;
     description: string;
     tags: string[];
     narration: string;
+    format?: VideoFormat;
     scenes: SceneIR[];
     critiqueSummary?: ScriptCritiqueSummary;
     shorts: {

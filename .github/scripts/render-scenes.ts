@@ -9,6 +9,7 @@ import { validateConfig } from '../../shared/config';
 import { classifyPipelineError } from '../../shared/progress/error-classifier';
 import { loadSceneTimings } from '../../shared/services/scene-timings-store';
 import type { UnitProgress } from '../../shared/progress/types';
+import { normalizeVideoFormat, type VideoFormat } from '../../shared/services/content-formats';
 import {
     closeProgressTracker,
     getProgressTracker,
@@ -17,7 +18,9 @@ import {
 } from './utils/status-updater';
 
 interface ScriptData {
+    format?: VideoFormat;
     script: {
+        format?: VideoFormat;
         scenes: Array<{
             id: string;
             sceneTitle?: string;
@@ -354,6 +357,7 @@ async function renderVideoScenes(videoId: string, scriptData: string) {
             videoId,
             measuredDurations,
             wordTimingsByScene,
+            format: normalizeVideoFormat(data.format || data.script.format),
             onProgress: handleProgress,
         });
 
@@ -455,6 +459,7 @@ async function runSingleSceneRender(videoId: string, scriptData: string, sceneIn
             measuredDurations: [timingRecord?.durationSec ?? null],
             wordTimingsByScene: [timingRecord?.wordTimings],
             skipSharedSceneList: true,
+            format: normalizeVideoFormat(data.format || data.script.format),
             onProgress: async (ev) => {
                 if (ev.type === 'ticket_wait') {
                     await pushUnit({ status: 'running', phase: 'ticket_wait', verifiedPct: 3 }, { force: true });

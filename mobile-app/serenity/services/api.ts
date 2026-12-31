@@ -314,6 +314,9 @@ export type PipelineStatus = {
     queuedIdeas?: Array<{
         topic: string;
         isSeries?: boolean;
+        format?: string;
+        contentType?: 'standalone' | 'series' | 'format';
+        sourceCount?: number;
         seriesTitle?: string | null;
         learningObjective?: string | null;
     }>;                            // candidate ideas currently queued in video:ideas

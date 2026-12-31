@@ -3,6 +3,7 @@ import { VideoScript, GenerationProgress, VideoGenerationResult, VideoAssets } f
 import TTSService from "@/lib/audio/tts-service";
 import path from "path";
 import { SeriesContext } from "./series-context";
+import type { EvidenceSource, VideoFormat } from "./content-formats";
 
 class VideoGenerationPipeline {
     private scriptService: ScriptGenerationService;
@@ -91,7 +92,15 @@ class VideoGenerationPipeline {
         videoIdea: string,
         sceneRenderMethod?: "code" | "ai",
         seriesContext?: SeriesContext,
-        extra?: { creatorNotes?: string; retentionFeedback?: string; skipCritique?: boolean }
+        extra?: {
+            creatorNotes?: string;
+            retentionFeedback?: string;
+            format?: VideoFormat;
+            evidenceDossier?: EvidenceSource[];
+            curiosityAngle?: string;
+            suggestedAngles?: string[];
+            skipCritique?: boolean;
+        }
     ): Promise<VideoScript> {
         return await this.scriptService.generateScript(
             videoIdea,

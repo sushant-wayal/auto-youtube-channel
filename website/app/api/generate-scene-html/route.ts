@@ -1,5 +1,6 @@
 import { NextRequest, NextResponse } from "next/server";
 import SceneHtmlGenerationService, { type SceneStoryboard } from "@/lib/scene-html/scene-html-generation";
+import { normalizeVideoFormat } from "@/lib/pipeline/content-formats";
 
 // Each mode performs exactly ONE Gemini call so every step gets its own full 300s Vercel budget.
 export const maxDuration = 300;
@@ -47,6 +48,7 @@ export async function POST(request: NextRequest) {
       sceneTitle: typeof body.sceneTitle === "string" ? body.sceneTitle : undefined,
       duration: typeof body.duration === "number" ? body.duration : undefined,
       wordTimings: sanitizeWordTimings(body.wordTimings),
+      format: normalizeVideoFormat(typeof body.format === "string" ? body.format : undefined),
     };
     const runtimeErrors = Array.isArray(body.runtimeErrors)
       ? body.runtimeErrors.filter((e: unknown): e is string => typeof e === "string").slice(0, 10)

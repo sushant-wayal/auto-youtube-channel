@@ -2,6 +2,8 @@ import { NextRequest, NextResponse } from "next/server";
 import VideoGenerationPipeline from "@/lib/pipeline";
 import ScriptGenerationService from "@/lib/pipeline/script-generation";
 import type { ShortHookStyle, VideoScript } from "@/lib/pipeline/types";
+import type { EvidenceSource } from "@/lib/pipeline/content-formats";
+import { normalizeVideoFormat } from "@/lib/pipeline/content-formats";
 import { MOCK_SCRIPT } from "@/app/constants";
 
 // Each mode performs exactly ONE Gemini call so each step gets its own full 300s Vercel window.
@@ -10,7 +12,22 @@ export const maxDuration = 300;
 export async function POST(request: NextRequest) {
     try {
         const body = await request.json();
-        const { videoIdea, sceneRenderMethod, seriesContext, creatorNotes, retentionFeedback, mode, draft, hookStyles } = body;
+        const {
+            videoIdea,
+            sceneRenderMethod,
+            seriesContext,
+            creatorNotes,
+            retentionFeedback,
+            format,
+            evidenceDossier,
+            curiosityAngle,
+            suggestedAngles,
+            mode,
+            draft,
+            hookStyles,
+        } = body;
+        const normalizedFormat = normalizeVideoFormat(typeof format === "string" ? format : undefined);
+        const dossier = Array.isArray(evidenceDossier) ? (evidenceDossier as EvidenceSource[]) : undefined;
 
         if (!videoIdea || typeof videoIdea !== "string") {
             return NextResponse.json(
@@ -40,7 +57,8 @@ export async function POST(request: NextRequest) {
                 draft as VideoScript,
                 videoIdea,
                 styles,
-                sceneRenderMethod || "ai"
+                sceneRenderMethod || "ai",
+                { format: normalizedFormat, evidenceDossier: dossier }
             );
             return NextResponse.json({ script: rewritten });
         }
@@ -63,6 +81,10 @@ export async function POST(request: NextRequest) {
         const script = await pipeline.generateScriptOnly(videoIdea, sceneRenderMethod, seriesContext, {
             creatorNotes: typeof creatorNotes === "string" ? creatorNotes : undefined,
             retentionFeedback: typeof retentionFeedback === "string" ? retentionFeedback : undefined,
+            format: normalizedFormat,
+            evidenceDossier: dossier,
+            curiosityAngle: typeof curiosityAngle === "string" ? curiosityAngle : undefined,
+            suggestedAngles: Array.isArray(suggestedAngles) ? suggestedAngles.filter((s: unknown): s is string => typeof s === "string") : undefined,
             // Default to a single draft Gemini call to honor Vercel's 300s single-responsibility limit.
             skipCritique: mode !== "full",
         });

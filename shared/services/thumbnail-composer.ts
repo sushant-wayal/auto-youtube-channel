@@ -25,6 +25,7 @@ import path from 'path';
 import config from '../config';
 import CloudinaryService from './cloudinary-service';
 import { YouTubeDataService } from './youtube-data-service';
+import { getFormatDefinition, isSpecialFormat, normalizeVideoFormat, type VideoFormat } from './content-formats';
 import Redis from 'ioredis';
 
 export interface ThumbnailComposeProgressEvent {
@@ -46,6 +47,7 @@ export interface ThumbnailComposeOptions {
         narration?: string;
         actions?: any[];
     }>;
+    format?: VideoFormat;
     generateVariations?: boolean;
     onProgress?: (event: ThumbnailComposeProgressEvent) => void | Promise<void>;
 }
@@ -137,8 +139,10 @@ export class ThumbnailComposer {
      */
     async compose(options: ThumbnailComposeOptions): Promise<ThumbnailComposeResult> {
         const { videoId, title, description, narration, tags, scenes, generateVariations, onProgress } = options;
+        const format = normalizeVideoFormat(options.format);
+        const fmtDef = getFormatDefinition(format);
         console.error(`\n🎨 === YOUTUBE STUDIO "ASK STUDIO" THUMBNAIL COMPOSER ===`);
-        console.error(`📹 Video ID: ${videoId}`);
+        console.error(`📹 Video ID: ${videoId} | Format: ${format}`);
         console.error(`📝 Title: ${title}`);
 
         // 1. Gather Channel Intelligence (past videos & style patterns)
@@ -150,7 +154,7 @@ export class ThumbnailComposer {
 
         // 2. Synthesize Studio Design Metadata with Gemini
         await onProgress?.({ phase: 'gemini_design', verifiedPct: 10, spanPct: 20, activity: 'Synthesizing thumbnail layout with Gemini...' });
-        const design = await this.analyzeWithGemini(title, description, narration, tags, scenes, channelContext);
+        const design = await this.analyzeWithGemini(title, description, narration, tags, scenes, channelContext, format);
         console.error(`🎯 Archetype: [${design.archetype.toUpperCase()}] | Hook: "${design.hook}"`);
         console.error(`🏷️  Badge: "${design.badge}" | Accent: "${design.accentText}"`);
         console.error(`🎨 Theme Color: ${design.themeColor}`);
@@ -161,7 +165,7 @@ export class ThumbnailComposer {
 
         // 4. Render HTML canvas to JPEG via Puppeteer
         await onProgress?.({ phase: 'primary_render', verifiedPct: 45, spanPct: 15, activity: 'Rendering primary thumbnail via Puppeteer...' });
-        const html = this.buildHtml(design, bgImageUrl);
+        const html = this.buildHtml(design, bgImageUrl, format);
         const localPath = await this.renderToImage(videoId, html);
 
         // 5. Upload to Cloudinary
@@ -214,9 +218,9 @@ export class ThumbnailComposer {
                     const altDesign: DesignMetadata = {
                         ...design,
                         archetype: altArch,
-                        themeColor: i === 0 ? '#FF2A6D' : '#00FF66'
+                        themeColor: i === 0 ? fmtDef.thumbnail.secondaryHex : fmtDef.thumbnail.accentHex
                     };
-                    const altHtml = this.buildHtml(altDesign, bgImageUrl);
+                    const altHtml = this.buildHtml(altDesign, bgImageUrl, format);
                     const altLocalPath = await this.renderToImage(`${videoId}-var${i + 1}`, altHtml);
                     await onProgress?.({
                         phase: 'variation_upload',
@@ -321,8 +325,11 @@ export class ThumbnailComposer {
         narration?: string,
         tags?: string[],
         scenes?: Array<{ narration?: string; actions?: any[] }>,
-        channelTitles: string[] = []
+        channelTitles: string[] = [],
+        format: VideoFormat = 'standalone'
     ): Promise<DesignMetadata> {
+        const fmtDef = getFormatDefinition(format);
+        const special = isSpecialFormat(format);
         const candidateKeys = [
             config.gemini.apiKey1,
             config.gemini.apiKey2,
@@ -335,12 +342,12 @@ export class ThumbnailComposer {
 
         // Default heuristic design
         const defaultDesign: DesignMetadata = {
-            archetype: 'split_comparison',
+            archetype: special ? fmtDef.thumbnail.preferredArchetype : 'split_comparison',
             hook: this.cleanFallbackHook(title),
-            badge: (tags && tags[0]) ? tags[0].toUpperCase() : 'TECH',
-            accentText: 'DEEP DIVE',
+            badge: (tags && tags[0]) ? tags[0].toUpperCase() : (fmtDef.thumbnail.showTag || 'TECH'),
+            accentText: fmtDef.thumbnail.showTag || 'DEEP DIVE',
             highlightText: "DON'T MAKE THIS MISTAKE",
-            themeColor: '#00F0FF',
+            themeColor: fmtDef.thumbnail.accentHex,
             fluxPrompt: 'cinematic dark futuristic quantum server room glowing neon blue cables 8k octane render',
             pexelsQuery: 'dark tech server network',
             comparison: {
@@ -379,6 +386,7 @@ Tags: "${tags?.join(', ') || ''}"
 Key Visual Cues from Script: "${sceneExcerpts || narration?.slice(0, 350) || ''}"
 
 ${channelTitles.length > 0 ? `Channel Past Video Titles for tone consistency:\n${channelTitles.map(t => '- ' + t).join('\n')}\n` : ''}
+${special ? `SHOW FORMAT ART DIRECTION (${fmtDef.label} — keep the show tag subtle, NO giant episode numbers):\n${fmtDef.thumbnail.guidance}\nUse accentText="${fmtDef.thumbnail.showTag}" and themeColor="${fmtDef.thumbnail.accentHex}".\n` : ''}
 
 CRITICAL RULES:
 1. Select the BEST layout ARCHETYPE for this topic:
@@ -538,7 +546,39 @@ Return STRICT JSON only matching this schema:
     /**
      * Build the pixel-perfect HTML layout based on selected archetype
      */
-    private buildHtml(design: DesignMetadata, bgImageUrl: string): string {
+    private buildHtml(design: DesignMetadata, bgImageUrl: string, format: VideoFormat = 'standalone'): string {
+        const fmtThumb = getFormatDefinition(format).thumbnail;
+        const isLightTheme = fmtThumb.mode === 'light' || fmtThumb.mode === 'archival';
+        const lightCanvasCss = fmtThumb.mode === 'archival'
+            ? `
+            body { background: #F5F0E6; color: #1F1A17; }
+            .bg-container { filter: sepia(0.55) contrast(0.95) brightness(0.9); opacity: 0.22; }
+            .overlay { background: linear-gradient(90deg, rgba(245,240,230,0.97) 0%, rgba(245,240,230,0.90) 50%, rgba(237,228,211,0.72) 100%); }
+            .grid-lines { background-image: linear-gradient(to right, rgba(31,26,23,0.06) 1px, transparent 1px), linear-gradient(to bottom, rgba(31,26,23,0.06) 1px, transparent 1px); }
+            .frame-border { border-color: rgba(31,26,23,0.16); }
+            .pill-badge { color: #FFF; box-shadow: none; }
+            .sub-pill { background: rgba(31,26,23,0.08); border-color: rgba(31,26,23,0.22); color: #1F1A17; }
+            .headline { background: none; -webkit-text-fill-color: #1F1A17; color: #1F1A17; filter: none; }
+            .headline-glow { color: ${design.themeColor}; -webkit-text-fill-color: ${design.themeColor}; filter: none; }
+            .highlight-alert { background: rgba(180,83,9,0.12); border-color: ${design.themeColor}; box-shadow: none; }
+            .alert-text { color: #1F1A17; }
+            `
+            : fmtThumb.mode === 'light'
+                ? `
+            body { background: #F8FAFC; color: #0F172A; }
+            .bg-container { filter: grayscale(0.4) contrast(0.9) brightness(1.05); opacity: 0.16; }
+            .overlay { background: linear-gradient(90deg, rgba(248,250,252,0.98) 0%, rgba(248,250,252,0.92) 52%, rgba(238,242,246,0.76) 100%); }
+            .grid-lines { background-image: linear-gradient(to right, rgba(15,23,42,0.05) 1px, transparent 1px), linear-gradient(to bottom, rgba(15,23,42,0.05) 1px, transparent 1px); }
+            .frame-border { border-color: rgba(15,23,42,0.12); }
+            .pill-badge { color: #FFF; box-shadow: none; }
+            .sub-pill { background: rgba(15,23,42,0.07); border-color: rgba(15,23,42,0.18); color: #0F172A; }
+            .headline { background: none; -webkit-text-fill-color: #0F172A; color: #0F172A; filter: none; }
+            .headline-glow { color: ${design.themeColor}; -webkit-text-fill-color: ${design.themeColor}; filter: none; }
+            .highlight-alert { background: rgba(5,150,105,0.12); border-color: ${design.themeColor}; box-shadow: none; }
+            .alert-text { color: #0F172A; }
+            `
+                : '';
+        void isLightTheme;
         const words = design.hook.split(' ');
         let line1 = '';
         let line2 = '';
@@ -932,6 +972,7 @@ Return STRICT JSON only matching this schema:
     }
     .sat-top { top: 40px; right: 20px; border-color: ${design.themeColor}; color: ${design.themeColor}; }
     .sat-bottom { bottom: 40px; left: 20px; border-color: #FF2A6D; color: #FF2A6D; }
+    ${lightCanvasCss}
   </style>
 </head>
 <body>

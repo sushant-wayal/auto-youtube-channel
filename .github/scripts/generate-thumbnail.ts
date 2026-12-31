@@ -4,6 +4,7 @@
  */
 
 import { classifyPipelineError } from '../../shared/progress/error-classifier';
+import { normalizeVideoFormat, type VideoFormat } from '../../shared/services/content-formats';
 import {
     closeProgressTracker,
     getProgressTracker,
@@ -12,7 +13,9 @@ import {
 } from './utils/status-updater';
 
 interface ScriptData {
+    format?: VideoFormat;
     script: {
+        format?: VideoFormat;
         title: string;
         description: string;
         narration: string;
@@ -61,6 +64,7 @@ async function generateThumbnail(videoId: string, scriptData: string) {
             narration: data.script.narration,
             tags: data.script.tags || [],
             scenes: data.script.scenes || [],
+            format: normalizeVideoFormat(data.format || data.script.format),
             generateVariations: true,
             onProgress: async (ev) => {
                 if (!tracker) return;

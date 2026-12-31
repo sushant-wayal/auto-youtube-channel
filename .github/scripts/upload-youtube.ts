@@ -19,10 +19,29 @@ import {
     setMetadata,
 } from './utils/status-updater';
 import { SeriesManager } from '../../shared/services/series-manager';
+import {
+    ContentBucket,
+    EvidenceSource,
+    VideoFormat,
+    buildSourcesDescriptionBlock,
+    isSpecialFormat,
+    normalizeVideoFormat,
+} from '../../shared/services/content-formats';
+import {
+    BUCKET_HISTORY_LIST_KEY,
+    markResearchUsed,
+} from '../../workers/idea-selector/src/lib/research-grounder';
+import Redis from 'ioredis';
 import fs from 'fs';
 
 interface ScriptData {
+    format?: VideoFormat;
+    contentType?: ContentBucket;
+    sourceUrls?: string[];
+    evidenceDossier?: EvidenceSource[];
+    researchKeys?: string[];
     script: {
+        format?: VideoFormat;
         title: string;
         description: string;
         tags: string[];
@@ -168,7 +187,11 @@ async function uploadVideo(videoUrl: string, scriptData: string, thumbnailUrl?: 
             substeps: buildUploadSubsteps('init', existingCp?.youtubeId ? 85 : 0, hasThumb),
         }, { force: true });
 
-        const description = data.script.description;
+        const sourcesBlock = buildSourcesDescriptionBlock(data.evidenceDossier, data.sourceUrls);
+        const baseDescription = data.script.description || '';
+        const description = sourcesBlock
+            ? `${baseDescription}\n\n${sourcesBlock}`.slice(0, 4200)
+            : baseDescription;
         const hasIntro = config.branding.enableIntroOutro;
         const hasOutro = config.branding.enableIntroOutro;
         const result = await uploadToYouTube({
@@ -245,6 +268,37 @@ async function uploadVideo(videoUrl: string, scriptData: string, thumbnailUrl?: 
         });
 
         console.error(`✅ Uploaded to YouTube: ${result.videoId}`);
+
+        if (process.env.REDIS_URL) {
+            try {
+                const redis = new Redis(process.env.REDIS_URL);
+                const resolvedFormat = normalizeVideoFormat(data.format || data.script.format);
+                const resolvedBucket: ContentBucket = data.seriesContext
+                    ? 'series'
+                    : (data.contentType === 'format' || isSpecialFormat(resolvedFormat))
+                        ? 'format'
+                        : 'standalone';
+                const nowMs = Date.now();
+                await redis.rpush(
+                    BUCKET_HISTORY_LIST_KEY,
+                    JSON.stringify({ bucket: resolvedBucket, format: resolvedFormat, videoId: result.videoId, ts: nowMs })
+                );
+                await redis.ltrim(BUCKET_HISTORY_LIST_KEY, -30, -1);
+                // Refresh 14-day research cooldown from actual publish time.
+                const usedKeys = [
+                    ...(data.researchKeys || []),
+                    ...(data.sourceUrls || []),
+                    ...(data.evidenceDossier || []).map(s => s.url),
+                ].filter(Boolean);
+                if (usedKeys.length > 0) {
+                    await markResearchUsed(redis, usedKeys, nowMs);
+                }
+                await redis.quit();
+                console.error(`⚖️ Recorded publish bucket [${resolvedBucket}:${resolvedFormat}] & refreshed ${usedKeys.length} research cooldown key(s).`);
+            } catch (histErr) {
+                console.warn('⚠️ Failed to record bucket history / research cooldown (non-fatal):', histErr);
+            }
+        }
 
         if (data.seriesContext) {
             console.error(`📺 Video is part of series "${data.seriesContext.seriesTitle}". Completing episode...`);

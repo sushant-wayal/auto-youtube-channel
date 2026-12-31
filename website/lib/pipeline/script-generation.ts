@@ -1,6 +1,14 @@
 import { GeminiService } from "@/lib/ai";
 import { ScriptCritiqueSummary, ShortHookStyle, VideoScript } from "./types";
 import { SeriesContext, buildSeriesContextPrompt } from "./series-context";
+import {
+  EvidenceSource,
+  VideoFormat,
+  formatEvidenceDossierForPrompt,
+  getFormatDefinition,
+  isSpecialFormat,
+  normalizeVideoFormat,
+} from "./content-formats";
 import { formatYouTubeTitle } from "@/lib/title-formatter";
 import Redis from "ioredis";
 
@@ -75,7 +83,15 @@ class ScriptGenerationService {
     duration: number = 7,
     sceneRenderMethod?: "code" | "ai",
     seriesContext?: SeriesContext,
-    extra?: { creatorNotes?: string; retentionFeedback?: string; skipCritique?: boolean }
+    extra?: {
+      creatorNotes?: string;
+      retentionFeedback?: string;
+      format?: VideoFormat;
+      evidenceDossier?: EvidenceSource[];
+      curiosityAngle?: string;
+      suggestedAngles?: string[];
+      skipCritique?: boolean;
+    }
   ): Promise<VideoScript> {
     const renderMethod = sceneRenderMethod ?? this.getSceneRenderMethod();
 
@@ -127,10 +143,15 @@ class ScriptGenerationService {
       });
 
       const draft = this.parseScriptResponse(response, videoIdea, renderMethod, hookStyles);
+      const format = normalizeVideoFormat(extra?.format);
+      const draftWithFormat: VideoScript = { ...draft, format };
       if (renderMethod === "ai" && !extra?.skipCritique && process.env.DISABLE_SCRIPT_CRITIQUE !== "1") {
-        return await this.critiqueAndRewriteScript(draft, videoIdea, hookStyles, renderMethod);
+        return await this.critiqueAndRewriteScript(draftWithFormat, videoIdea, hookStyles, renderMethod, {
+          format,
+          evidenceDossier: extra?.evidenceDossier,
+        });
       }
-      return draft;
+      return draftWithFormat;
     } catch (error) {
       console.error("Error generating script:", error);
       throw new Error(`Failed to generate script: ${error}`);
@@ -146,18 +167,29 @@ class ScriptGenerationService {
     draft: VideoScript,
     videoIdea: string,
     hookStyles: ShortHookStyle[],
-    renderMethod: "code" | "ai" = "ai"
+    renderMethod: "code" | "ai" = "ai",
+    extra?: { format?: VideoFormat; evidenceDossier?: EvidenceSource[] }
   ): Promise<VideoScript> {
-    const prompt = `You are a ruthless YouTube retention editor reviewing a script draft about: "${videoIdea}".
+    const format = normalizeVideoFormat(extra?.format ?? draft.format);
+    const fmtDef = getFormatDefinition(format);
+    const dossierText = formatEvidenceDossierForPrompt(extra?.evidenceDossier, 4500);
+    const groundingRule = dossierText
+      ? `\nSOURCE VERIFICATION (CRITICAL): Cross-check EVERY date, quote, system name, commenter handle, and metric against the EVIDENCE DOSSIER below. Remove or qualify ANY number, outage detail, or claim not supported by the dossier.\nEVIDENCE DOSSIER:\n${dossierText}\n`
+      : "";
+    const pacingLine = isSpecialFormat(format)
+      ? `- pacing (${fmtDef.sceneCountMin}-${fmtDef.sceneCountMax} scenes, ${fmtDef.targetMinutes} total / MINIMUM ${fmtDef.minWords} spoken words at ~150 WPM, staying strictly true to the ${fmtDef.label} arc with no padding and no goodbye speech)`
+      : `- pacing (3-4 ~90s levels split into 6-9 scenes of ~55-85s each with payoff -> next question, no padding, no goodbye speech, 7-10 min total / MINIMUM 1,100 spoken words at ~150 WPM — NEVER collapse the video into 4 giant scenes)`;
 
+    const prompt = `You are a ruthless YouTube retention editor reviewing a script draft about: "${videoIdea}".${isSpecialFormat(format) ? `\nFormat: ${fmtDef.label}.` : ""}
+${groundingRule}
 Score each dimension 1-10:
 - hook (concrete 0-5s cold open, 5-15s clear viewer promise, first payoff by 45s)
 - clarity (jargon grounded, cause-and-effect unmistakable)
-- pacing (3-4 ~90s levels split into 6-9 scenes of ~55-85s each with payoff -> next question, no padding, no goodbye speech, 7-10 min total / MINIMUM 1,100 spoken words at ~150 WPM — NEVER collapse the video into 4 giant scenes)
-- originality (specific mechanisms, real trade-offs, zero generic fluff)
+${pacingLine}
+- originality (specific mechanisms, real trade-offs, competing perspectives, zero generic fluff, ZERO fabricated first-person war stories or "when I debugged this in production" anecdotes)
 - technicalAccuracy (verify exact syscall/flag/API names — e.g. eBPF vs classic BPF variants — no invented benchmarks or fake metrics, NO hardcoded runtime promises like "over the next 7 minutes" in narration)
 
-Identify the SINGLE weakest dimension and rewrite the script to fix it — especially tightening any slow opening, vague claim, missing payoff, or clunky Short loop. Preserve exact JSON shape for scenes (actions: []) and EXACTLY 2 Shorts (20-28s, ~65-80 words, single narrated "content" scene starting at 0.0s, last line loops into first line, keep each short's "hook" title and "hookStyle").
+Identify the SINGLE weakest dimension and rewrite the script to fix it — especially tightening any slow opening, vague claim, unsupported number, fake first-person story, missing payoff, or clunky Short loop. Preserve exact JSON shape for scenes (actions: []) and EXACTLY 2 Shorts (20-28s, ~65-80 words, single narrated "content" scene starting at 0.0s, last line loops into first line, keep each short's "hook" title and "hookStyle").
 
 Return ONLY valid JSON:
 {
@@ -195,6 +227,7 @@ ${JSON.stringify({ title: draft.title, description: draft.description, tags: dra
       if (rewritten.scenes.length === 0) return draft;
       return {
         ...rewritten,
+        format,
         critiqueSummary: parsed.critiqueSummary,
       };
     } catch (err) {
@@ -211,17 +244,45 @@ ${JSON.stringify({ title: draft.title, description: draft.description, tags: dra
     channelGenre?: string,
     channelGenrePrompt?: string,
     hookStyles: ShortHookStyle[] = pickShortHookStyles(0, 2),
-    extra?: { creatorNotes?: string; retentionFeedback?: string; skipCritique?: boolean }
+    extra?: {
+      creatorNotes?: string;
+      retentionFeedback?: string;
+      format?: VideoFormat;
+      evidenceDossier?: EvidenceSource[];
+      curiosityAngle?: string;
+      suggestedAngles?: string[];
+      skipCritique?: boolean;
+    }
   ): string {
     const storytellerPersona = getStorytellerPersona(channelGenre, channelGenrePrompt);
+    const format = normalizeVideoFormat(extra?.format);
+    const fmtDef = getFormatDefinition(format);
+    const special = isSpecialFormat(format);
 
     if (renderMethod === "ai") {
       const creatorNotesBlock = extra?.creatorNotes?.trim()
         ? `\n========================\nCREATOR NOTES (BUILD THE SCRIPT AROUND THIS FIRST-HAND PERSPECTIVE)\n========================\n${extra.creatorNotes.trim().slice(0, 1500)}\nWeave this opinion/experience directly into the cold open, trade-offs, and closing rule of thumb. Do NOT invent extra personal stories beyond what is written here.\n`
         : "";
+      const dossierText = formatEvidenceDossierForPrompt(extra?.evidenceDossier, 6000);
+      const evidenceBlock = dossierText
+        ? `\n========================\nEVIDENCE DOSSIER (REAL PRIMARY SOURCES — GROUND FACTS, DATES & DEBATE HERE)\n========================\n${dossierText}\nCite details, dates, quotes, and competing community viewpoints from these sources naturally (e.g., "According to the postmortem...", "Engineers debating this pointed out..."). Do NOT invent metrics, dates, quotes, or outages absent from this dossier.\n`
+        : "";
+      const angleBlock = (extra?.curiosityAngle || extra?.suggestedAngles?.length)
+        ? `\nEDITORIAL ANGLE: ${extra?.curiosityAngle || ""}${extra?.suggestedAngles?.length ? ` | Angles: ${extra.suggestedAngles.slice(0, 3).join("; ")}` : ""}\n`
+        : "";
       const retentionBlock = extra?.retentionFeedback?.trim()
         ? `\n========================\nRECENT RETENTION FEEDBACK (FIX WHAT LOST VIEWERS)\n========================\n${extra.retentionFeedback.trim().slice(0, 600)}\n`
         : "";
+      const formatBlock = special && fmtDef.scriptDirective
+        ? `\n========================\n${fmtDef.scriptDirective}\n========================\n`
+        : "";
+      const bodyStructureLine = special
+        ? `- Follow the ${fmtDef.label} arc above across **${fmtDef.sceneCountMin}-${fmtDef.sceneCountMax} total scenes**. Each scene advances the story with a payoff or turn leading into the next question.`
+        : `- Body = 3 or 4 "levels" (~90 s each) broken into **6-9 total scenes** (~55-85 s each). NEVER merge the entire video into 4 scenes. Each level ends with a clear payoff AND opens the next concrete question that pulls the viewer forward.`;
+      const lengthLine = special
+        ? `- Length follows the story: aim for **${fmtDef.targetMinutes} total** (MINIMUM **${fmtDef.minWords} words**, target **${fmtDef.targetWords} spoken words** at ~150 WPM). Set baseDuration = Math.round(wordCount / 2.5). ZERO padding, ZERO filler recaps, ZERO goodbye speech ("thanks for watching, like and subscribe"). End sharply on the final concrete takeaway.`
+        : `- Length follows the story: aim for **7-10 minutes total** (MINIMUM **1,100 words**, target **1,150-1,400 spoken words** at ~150 WPM; **~160-200 words per scene** across 7-8 scenes). Set baseDuration = Math.round(wordCount / 2.5). ZERO padding, ZERO filler recaps, ZERO goodbye speech ("thanks for watching, like and subscribe"). End sharply on the final concrete rule of thumb.`;
+      const defaultSceneTheme = fmtDef.sceneTheme;
 
       return `${storytellerPersona}
 
@@ -229,26 +290,28 @@ Write a retention-engineered YouTube script about:
 "${videoIdea}"
 
 Visuals are generated separately as custom AI HTML from each scene's narration. Do NOT output canvas "actions" arrays or drawing instructions. Return ONLY valid JSON matching the schema below.
-${creatorNotesBlock}${retentionBlock}${buildSeriesContextPrompt(seriesContext)}
+${formatBlock}${angleBlock}${evidenceBlock}${creatorNotesBlock}${retentionBlock}${buildSeriesContextPrompt(seriesContext)}
 
 ========================
-LONG-FORM STRUCTURE (7-10 MINUTES, 6-9 SCENES)
+LONG-FORM STRUCTURE (${fmtDef.targetMinutes.toUpperCase()}, ${fmtDef.sceneCountMin}-${fmtDef.sceneCountMax} SCENES)
 ========================
-- 0-5 s (cold open): Open directly on the concrete failure, outage, or surprising result in exact terms. NO greeting, NO channel intro, NO textbook definition.
-- 5-15 s (promise): Tell the viewer plainly what they will be able to spot, fix, or build by the end.
+- 0-5 s (cold open): Open directly on the concrete failure, outage, question, or surprising result in exact terms. NO greeting, NO channel intro, NO textbook definition.
+- 5-15 s (promise): Tell the viewer plainly what they will be able to spot, understand, or evaluate by the end.
 - First real payoff by 45 s: Do NOT stall or tease endlessly — deliver a real, usable insight inside the first 45 seconds.
-- Body = 3 or 4 "levels" (~90 s each) broken into **6-9 total scenes** (~55-85 s each). NEVER merge the entire video into 4 scenes. Each level ends with a clear payoff AND opens the next concrete question that pulls the viewer forward.
-- Length follows the story: aim for **7-10 minutes total** (MINIMUM **1,100 words**, target **1,150-1,400 spoken words** at ~150 WPM; **~160-200 words per scene** across 7-8 scenes). Set baseDuration = Math.round(wordCount / 2.5). ZERO padding, ZERO filler recaps, ZERO goodbye speech ("thanks for watching, like and subscribe"). End sharply on the final concrete rule of thumb.
+${bodyStructureLine}
+${lengthLine}
+- EDITORIAL HONESTY (MANDATORY): Sound like a sharp, honest researcher checking primary sources — NOT a fake eyewitness. Unless explicitly written in CREATOR NOTES, NEVER invent first-person stories ("last week in production I...", "when I debugged this outage..."). Highlight real trade-offs, dissenting takes, and uncertainty ("it depends", "the source doesn't measure X") instead of sounding like an omniscient textbook.
 - Never invent fake benchmarks, fabricated studies, or unverified latency numbers. Use sound reasoning or clearly labeled illustrative examples.
 - NEVER claim a specific video duration inside narration (no "over the next seven minutes", "in this 8-minute video", etc.) because actual TTS runtime varies. Say "in this video" or jump straight into the mechanism.
 - Give each scene a short "sceneTitle" (3-7 words, used for YouTube chapters).
+- Use "sceneTheme": "${defaultSceneTheme}" on every scene to match this show's visual identity.
 - Keep narration clean for TTS (avoid [PAUSE] tags, emojis, or stage directions).
 
 ========================
 SHORTS RULES (EXACTLY 2 SHORTS PER VIDEO)
 ========================
 - Generate EXACTLY 2 Shorts (20-28 seconds each, one crisp idea, ~65-80 spoken words at ~170 WPM — do NOT exceed 80 words).
-- Voice starts at 0.0 s — NO silent hook scene inside "scenes". Each Short has EXACTLY 1 scene: { "id": "content", "baseDuration": 20-28, "holdDuration": 0.3, "narration": "...", "sceneTheme": "dark" }.
+- Voice starts at 0.0 s — NO silent hook scene inside "scenes". Each Short has EXACTLY 1 scene: { "id": "content", "baseDuration": 20-28, "holdDuration": 0.3, "narration": "...", "sceneTheme": "${defaultSceneTheme}" }.
 - First frame is already composed and moving (voice opens immediately with tension).
 - The LAST spoken line MUST loop naturally and grammatically/conceptually back into the FIRST line so replays feel seamless.
 - Keep the "hook" field on each Short as its punchy YouTube title (<= 100 chars).
@@ -268,7 +331,7 @@ REQUIRED JSON SCHEMA
     {
       "id": "scene-1",
       "sceneTitle": "3-7 word chapter title",
-      "sceneTheme": "dark",
+      "sceneTheme": "${defaultSceneTheme}",
       "baseDuration": 45,
       "holdDuration": 0.5,
       "narration": "Cold open in 0-5s, promise in 5-15s, first payoff by 45s..."
@@ -283,7 +346,7 @@ REQUIRED JSON SCHEMA
       "scenes": [
         {
           "id": "content",
-          "sceneTheme": "dark",
+          "sceneTheme": "${defaultSceneTheme}",
           "baseDuration": 22,
           "holdDuration": 0.3,
           "narration": "Voice starts at 0.0s... last line loops naturally into the first line."

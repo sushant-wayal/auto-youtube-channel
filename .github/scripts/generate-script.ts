@@ -5,6 +5,14 @@
 
 import { classifyPipelineError } from '../../shared/progress/error-classifier';
 import { validateConfig } from '../../shared/config';
+import {
+    ContentBucket,
+    EvidenceSource,
+    VideoFormat,
+    classifyQueueBucket,
+    compactEvidenceDossier,
+    parseQueueIdeaItem,
+} from '../../shared/services/content-formats';
 import fs from 'fs';
 import Redis from 'ioredis';
 import {
@@ -55,7 +63,16 @@ interface VideoScript {
     }>;
 }
 
-async function generateScript(customIdea?: string): Promise<{ videoId: string; script: VideoScript; seriesContext?: any }> {
+async function generateScript(customIdea?: string): Promise<{
+    videoId: string;
+    script: VideoScript;
+    seriesContext?: any;
+    format: VideoFormat;
+    contentType: ContentBucket;
+    sourceUrls?: string[];
+    evidenceDossier?: EvidenceSource[];
+    researchKeys?: string[];
+}> {
     validateConfig(['website']);
     const sceneRenderMethod =
         process.env.SCENE_RENDER_METHOD?.toLowerCase() === 'code' ? 'code' : 'ai';
@@ -66,6 +83,13 @@ async function generateScript(customIdea?: string): Promise<{ videoId: string; s
     let creatorNotes: string | undefined = undefined;
     let retentionFeedback: string | undefined = undefined;
     let requireCreatorNotes = false;
+    let format: VideoFormat = 'standalone';
+    let contentType: ContentBucket = 'standalone';
+    let evidenceDossier: EvidenceSource[] | undefined = undefined;
+    let sourceUrls: string[] | undefined = undefined;
+    let researchKeys: string[] | undefined = undefined;
+    let curiosityAngle: string | undefined = undefined;
+    let suggestedAngles: string[] | undefined = undefined;
 
     if (customIdea) {
         // Use custom idea from workflow input
@@ -88,38 +112,24 @@ async function generateScript(customIdea?: string): Promise<{ videoId: string; s
             poppedIdeaRaw = ideaRaw || undefined;
 
             if (ideaRaw) {
-                try {
-                    const parsedIdea = JSON.parse(ideaRaw);
-                    if (parsedIdea && typeof parsedIdea === 'object' && parsedIdea.topic) {
-                        // It's a semantic learning queue item from series-manager
-                        videoIdea = parsedIdea.topic;
-                        if (typeof parsedIdea.creatorNotes === 'string' && parsedIdea.creatorNotes.trim()) {
-                            creatorNotes = parsedIdea.creatorNotes.trim();
-                        }
-                        
-                        if (parsedIdea.seriesContext) {
-                            seriesContext = parsedIdea.seriesContext;
-                            console.error(`📥 Series episode from Redis queue: "${videoIdea}" (Series: ${seriesContext.seriesTitle})`);
-                        } else {
-                            console.error(`📥 Structured video idea from Redis queue: "${videoIdea}"`);
-                        }
-                    } else if (parsedIdea && typeof parsedIdea === 'object' && parsedIdea.idea) {
-                        // Support legacy structured format
-                        videoIdea = parsedIdea.idea;
-                        seriesContext = parsedIdea.seriesContext;
-                        if (typeof parsedIdea.creatorNotes === 'string' && parsedIdea.creatorNotes.trim()) {
-                            creatorNotes = parsedIdea.creatorNotes.trim();
-                        }
-                        console.error(`📥 Structured video idea from Redis queue: "${videoIdea}"`);
-                    } else {
-                        // It's a JSON string but not our format, just use as string
-                        videoIdea = ideaRaw;
-                        console.error(`📥 Video idea from Redis queue: "${videoIdea}"`);
-                    }
-                } catch (e) {
-                    // Not JSON, use raw string
-                    videoIdea = ideaRaw;
-                    console.error(`📥 Plain video idea from Redis queue: "${videoIdea}"`);
+                const parsedIdea = parseQueueIdeaItem(ideaRaw);
+                videoIdea = parsedIdea.topic || ideaRaw;
+                seriesContext = parsedIdea.seriesContext;
+                creatorNotes = parsedIdea.creatorNotes;
+                format = parsedIdea.format || 'standalone';
+                contentType = classifyQueueBucket(parsedIdea);
+                evidenceDossier = parsedIdea.evidenceDossier;
+                sourceUrls = parsedIdea.sourceUrls;
+                researchKeys = parsedIdea.researchKeys;
+                curiosityAngle = parsedIdea.curiosityAngle;
+                suggestedAngles = parsedIdea.suggestedAngles;
+
+                if (seriesContext) {
+                    console.error(`📥 Series episode from Redis queue: "${videoIdea}" (Series: ${seriesContext.seriesTitle})`);
+                } else if (format !== 'standalone') {
+                    console.error(`📥 [${format.toUpperCase()}] idea from Redis queue: "${videoIdea}" (${evidenceDossier?.length || 0} sources)`);
+                } else {
+                    console.error(`📥 Standalone idea from Redis queue: "${videoIdea}" (${evidenceDossier?.length || 0} sources)`);
                 }
 
                 if (!creatorNotes) {
@@ -150,7 +160,11 @@ async function generateScript(customIdea?: string): Promise<{ videoId: string; s
             }
             throw new Error(`settings:require_creator_notes is enabled, but "${videoIdea}" has no creator notes.`);
         }
-        console.warn(`⚠️ No creator notes attached for "${videoIdea}" (warn-only mode). Add notes in dashboard/API for stronger originality.`);
+        if (evidenceDossier && evidenceDossier.length > 0) {
+            console.error(`📚 Research-grounded run: ${evidenceDossier.length} primary source(s) attached for "${videoIdea}".`);
+        } else {
+            console.warn(`⚠️ No creator notes or primary sources attached for "${videoIdea}".`);
+        }
     }
 
     try {
@@ -185,8 +199,12 @@ async function generateScript(customIdea?: string): Promise<{ videoId: string; s
                 videoIdea,
                 sceneRenderMethod,
                 seriesContext,
+                format,
                 ...(creatorNotes ? { creatorNotes } : {}),
                 ...(retentionFeedback ? { retentionFeedback } : {}),
+                ...(evidenceDossier?.length ? { evidenceDossier } : {}),
+                ...(curiosityAngle ? { curiosityAngle } : {}),
+                ...(suggestedAngles?.length ? { suggestedAngles } : {}),
             }),
             signal: AbortSignal.timeout(270_000),
         });
@@ -213,8 +231,10 @@ async function generateScript(customIdea?: string): Promise<{ videoId: string; s
                         mode: 'critique',
                         videoIdea,
                         sceneRenderMethod,
+                        format,
                         draft: data.script,
                         hookStyles: draftHookStyles,
+                        ...(evidenceDossier?.length ? { evidenceDossier } : {}),
                     }),
                     signal: AbortSignal.timeout(270_000),
                 });
@@ -253,6 +273,7 @@ async function generateScript(customIdea?: string): Promise<{ videoId: string; s
             }
         }
 
+        const compactDossier = compactEvidenceDossier(evidenceDossier);
         await setMetadata({
             videoId,
             videoTitle: data.script.title,
@@ -260,6 +281,8 @@ async function generateScript(customIdea?: string): Promise<{ videoId: string; s
             scriptData: JSON.stringify(data.script),
             expectedScenes: String(expectedScenes),
             expectedShorts: String(expectedShorts),
+            format,
+            contentType,
         });
         await setJobStatus('generateScript', 'success');
         await tracker?.updateStage('generateScript', {
@@ -269,11 +292,20 @@ async function generateScript(customIdea?: string): Promise<{ videoId: string; s
             completedUnits: 1,
             totalUnits: 1,
             currentPhase: 'complete',
-            currentActivity: `Generated "${data.script.title}" (${expectedScenes} scenes, ${expectedShorts} shorts)`,
+            currentActivity: `Generated [${format}] "${data.script.title}" (${expectedScenes} scenes, ${expectedShorts} shorts)`,
             staleAfterMs: 320_000,
         }, { force: true });
 
-        return { videoId, script: data.script, seriesContext };
+        return {
+            videoId,
+            script: data.script,
+            seriesContext,
+            format,
+            contentType,
+            ...(sourceUrls?.length ? { sourceUrls } : {}),
+            ...(compactDossier?.length ? { evidenceDossier: compactDossier } : {}),
+            ...(researchKeys?.length ? { researchKeys } : {}),
+        };
     } catch (error) {
         if (poppedIdeaRaw && !customIdea) {
             console.error(`🔄 Script generation failed. Rolling back idea to Redis queue...`);

@@ -12,8 +12,21 @@ function getRedisClient() {
 
 async function readQueueWithNotes(redis: Redis) {
     const ideas = await redis.lrange(QUEUE_KEY, 0, -1);
-    const notesMap = ideas.length > 0 ? await redis.hmget(NOTES_KEY, ...ideas.map(i => i.trim())) : [];
-    const notes = notesMap.map(n => n || '');
+    if (ideas.length === 0) return { ideas, notes: [], count: 0 };
+    const topicKeys = ideas.map(raw => {
+        try {
+            const p = JSON.parse(raw);
+            if (p && typeof p === 'object' && typeof p.topic === 'string' && p.topic.trim()) {
+                return p.topic.trim();
+            }
+        } catch {}
+        return raw.trim();
+    });
+    const [rawNotes, topicNotes] = await Promise.all([
+        redis.hmget(NOTES_KEY, ...ideas.map(i => i.trim())),
+        redis.hmget(NOTES_KEY, ...topicKeys),
+    ]);
+    const notes = ideas.map((_, idx) => rawNotes[idx] || topicNotes[idx] || '');
     return { ideas, notes, count: ideas.length };
 }
 

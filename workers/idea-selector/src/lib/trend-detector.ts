@@ -3,10 +3,14 @@ import { google, Auth } from 'googleapis';
 // ─── Public interfaces ────────────────────────────────────────────────────────
 
 export interface TrendingItem {
+    id?: string;          // HN objectID / Reddit post ID for research dedupe
     title: string;
     source: 'youtube' | 'hackernews' | 'reddit';
     score?: number;       // HN points / Reddit upvotes / YouTube view count (approx)
+    numComments?: number;
     url?: string;
+    permalink?: string;
+    selftext?: string;
     metadata?: string;    // category, subreddit, etc.
 }
 
@@ -70,7 +74,7 @@ async function fetchHackerNewsTrending(): Promise<TrendingItem[]> {
     }
 
     const data = await response.json() as {
-        hits: Array<{ title?: string; points?: number; url?: string; story_text?: string }>;
+        hits: Array<{ objectID?: string; title?: string; points?: number; num_comments?: number; url?: string; story_text?: string }>;
     };
 
     // Filter to tech-relevant stories
@@ -81,6 +85,7 @@ async function fetchHackerNewsTrending(): Promise<TrendingItem[]> {
         'database', 'api', 'framework', 'library', 'web', 'backend', 'frontend',
         'cloud', 'docker', 'kubernetes', 'devops', 'architecture',
         'startup', 'tech', 'coding', 'engineer', 'algorithm',
+        'linux', 'kernel', 'postgres', 'sqlite', 'redis', 'tcp', 'http', 'security', 'outage',
     ];
 
     return (data.hits || [])
@@ -91,10 +96,14 @@ async function fetchHackerNewsTrending(): Promise<TrendingItem[]> {
         })
         .slice(0, 15)
         .map(hit => ({
+            id: hit.objectID,
             source: 'hackernews' as const,
             title: hit.title || '',
             score: hit.points || 0,
+            numComments: hit.num_comments || 0,
             url: hit.url,
+            permalink: hit.objectID ? `https://news.ycombinator.com/item?id=${hit.objectID}` : undefined,
+            selftext: hit.story_text?.slice(0, 1000),
             metadata: 'source=HackerNews front_page',
         }));
 }
@@ -127,7 +136,7 @@ async function fetchRedditTrending(): Promise<TrendingItem[]> {
     }
 
     const data = await response.json() as {
-        data?: { children?: Array<{ data: { title?: string; score?: number; subreddit?: string; url?: string } }> };
+        data?: { children?: Array<{ data: { id?: string; title?: string; score?: number; num_comments?: number; subreddit?: string; url?: string; permalink?: string; selftext?: string } }> };
     };
 
     const posts = data.data?.children || [];
@@ -135,10 +144,14 @@ async function fetchRedditTrending(): Promise<TrendingItem[]> {
     return posts
         .filter(p => p.data.title)
         .map(p => ({
+            id: p.data.id,
             source: 'reddit' as const,
             title: p.data.title || '',
             score: p.data.score || 0,
+            numComments: p.data.num_comments || 0,
             url: p.data.url,
+            permalink: p.data.permalink ? `https://www.reddit.com${p.data.permalink}` : undefined,
+            selftext: p.data.selftext?.slice(0, 1000),
             metadata: `subreddit=r/${p.data.subreddit || ''}`,
         }));
 }

@@ -11,6 +11,7 @@ import {
 import { validateConfig } from '../../shared/config';
 import { classifyPipelineError } from '../../shared/progress/error-classifier';
 import type { UnitProgress } from '../../shared/progress/types';
+import { getFormatDefinition, type VideoFormat } from '../../shared/services/content-formats';
 import {
     clearList,
     closeProgressTracker,
@@ -20,12 +21,19 @@ import {
 import Redis from 'ioredis';
 
 interface ScriptData {
+    format?: VideoFormat;
     script: {
+        format?: VideoFormat;
         scenes: Array<{
             id?: string;
             narration: string;
         }>;
     };
+}
+
+function resolveFormatSpeed(data: ScriptData): number | undefined {
+    if (process.env.F5_FORMAT_SPEED_LOCK === '1') return undefined;
+    return getFormatDefinition(data.format || data.script.format).speedLong;
 }
 
 async function syncLegacyVoiceoverList(urlsByIndex: Map<number, string>): Promise<void> {
@@ -390,6 +398,7 @@ async function generateNarration(videoId: string, scriptData: string) {
             sceneIds,
             videoId,
             voice: 'Puck',
+            speed: resolveFormatSpeed(data),
             checkpoints,
             onProgress: handleProgress,
         });
@@ -444,6 +453,7 @@ async function runSingleSceneVoiceover(videoId: string, scriptData: string, scen
             sceneIds: [sceneId],
             videoId,
             voice: 'Puck',
+            speed: resolveFormatSpeed(data),
             onProgress: async (ev) => {
                 if (!tracker) return;
                 if (ev.type === 'scene_start') {

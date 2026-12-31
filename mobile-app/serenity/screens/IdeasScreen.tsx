@@ -18,6 +18,16 @@ import SkeletonLoader from '../components/SkeletonLoader';
 import CustomAlert, { CustomAlertConfig } from '../components/CustomAlert';
 import { colors, spacing, borderRadius, typography } from '../theme';
 
+const FORMAT_LABELS: Record<string, string> = {
+    postmortem: 'INCIDENT AUTOPSY',
+    origin_story: 'ORIGIN STORY',
+    field_notes: 'FIELD NOTES',
+    viewer_mailbag: 'VIEWER MAILBAG',
+};
+
+const isSpecialFormat = (format: unknown): format is string =>
+    typeof format === 'string' && format in FORMAT_LABELS;
+
 interface ParsedIdea {
     title: string;
     series: string;
@@ -25,6 +35,10 @@ interface ParsedIdea {
     learningGoal?: string;
     episodeId?: string;
     isSeries: boolean;
+    isFormat: boolean;
+    format: string;
+    contentType: 'standalone' | 'series' | 'format';
+    sourceCount: number;
     raw: string;
     originalIndex: number;
     originalObj?: any;
@@ -45,6 +59,10 @@ const parseIdea = (raw: any, index: number, seriesList?: SeriesState[]): ParsedI
             series: 'STANDALONE RELEASE',
             description: 'No detailed objective specified.',
             isSeries: false,
+            isFormat: false,
+            format: 'standalone',
+            contentType: 'standalone',
+            sourceCount: 0,
             raw: '',
             originalIndex: index,
         };
@@ -72,11 +90,28 @@ const parseIdea = (raw: any, index: number, seriesList?: SeriesState[]): ParsedI
         ).trim();
 
         const isSeries = Boolean(parsedObj.isSeries || parsedObj.seriesContext);
+        const rawFormat = typeof parsedObj.format === 'string' ? parsedObj.format.trim() : 'standalone';
+        const isFormat = !isSeries && (parsedObj.contentType === 'format' || isSpecialFormat(rawFormat));
+        const contentType: 'standalone' | 'series' | 'format' = isSeries
+            ? 'series'
+            : isFormat
+                ? 'format'
+                : 'standalone';
+        const format = isSpecialFormat(rawFormat) ? rawFormat : 'standalone';
+        const sourceCount = Array.isArray(parsedObj.evidenceDossier) && parsedObj.evidenceDossier.length > 0
+            ? parsedObj.evidenceDossier.length
+            : Array.isArray(parsedObj.sourceUrls)
+                ? parsedObj.sourceUrls.length
+                : 0;
 
         let seriesTitle = (
             parsedObj.seriesContext?.seriesTitle ||
             parsedObj.seriesTitle ||
-            (isSeries ? 'Series Track' : 'Standalone Release')
+            (isSeries
+                ? 'Series Track'
+                : isFormat
+                    ? (FORMAT_LABELS[format] || 'Format Show')
+                    : 'Standalone Release')
         ).trim();
 
         // If seriesContext provides seriesId or title, sync with canonical title from seriesList if present
@@ -93,6 +128,7 @@ const parseIdea = (raw: any, index: number, seriesList?: SeriesState[]): ParsedI
         const description = (
             parsedObj.seriesContext?.learningObjective ||
             parsedObj.description ||
+            parsedObj.reasoning ||
             parsedObj.seriesContext?.learningGoal ||
             parsedObj.learningGoal ||
             (title ? `Exploration of ${title}` : '')
@@ -108,6 +144,10 @@ const parseIdea = (raw: any, index: number, seriesList?: SeriesState[]): ParsedI
             learningGoal: learningGoal ? String(learningGoal).trim() : undefined,
             episodeId: episodeId ? String(episodeId).trim() : undefined,
             isSeries,
+            isFormat,
+            format,
+            contentType,
+            sourceCount,
             raw: typeof raw === 'string' ? raw : JSON.stringify(raw),
             originalIndex: index,
             originalObj: parsedObj,
@@ -134,6 +174,10 @@ const parseIdea = (raw: any, index: number, seriesList?: SeriesState[]): ParsedI
                 description: matchedSeries.learningGoal || `Series episode for ${matchedSeries.title}.`,
                 learningGoal: matchedSeries.learningGoal,
                 isSeries: true,
+                isFormat: false,
+                format: 'standalone',
+                contentType: 'series',
+                sourceCount: 0,
                 raw: str,
                 originalIndex: index,
             };
@@ -146,6 +190,10 @@ const parseIdea = (raw: any, index: number, seriesList?: SeriesState[]): ParsedI
         series: 'STANDALONE RELEASE',
         description: str ? `Production exploration of ${str}.` : 'No detailed objective specified.',
         isSeries: false,
+        isFormat: false,
+        format: 'standalone',
+        contentType: 'standalone',
+        sourceCount: 0,
         raw: str,
         originalIndex: index,
     };
@@ -156,7 +204,7 @@ export default function IdeasScreen() {
     const [seriesList, setSeriesList] = useState<SeriesState[]>([]);
     const [loading, setLoading] = useState(true);
     const [refreshing, setRefreshing] = useState(false);
-    const [activeFilter, setActiveFilter] = useState<'all' | 'series' | 'standalone'>('all');
+    const [activeFilter, setActiveFilter] = useState<'all' | 'series' | 'format' | 'standalone'>('all');
 
     // Add Modal State
     const [showAddModal, setShowAddModal] = useState(false);
@@ -327,26 +375,57 @@ export default function IdeasScreen() {
         if (editingIndex === null || !editTitle.trim()) return;
 
         setSavingEdit(true);
+        const existingParsed = parseIdea(ideas[editingIndex], editingIndex, seriesList);
+        const existingObj =
+            existingParsed.originalObj && typeof existingParsed.originalObj === 'object'
+                ? { ...existingParsed.originalObj }
+                : null;
         const selectedSeriesObj = seriesList.find(s => s.title === editSeries);
         let updatedPayload: string;
 
         if (selectedSeriesObj) {
+            const nextSeriesId = selectedSeriesObj.id || selectedSeriesObj.title.toLowerCase().replace(/[^a-z0-9]+/g, '-');
+            const keepEpisodeId =
+                existingObj?.seriesContext?.seriesId === nextSeriesId && existingObj?.seriesContext?.episodeId
+                    ? existingObj.seriesContext.episodeId
+                    : generateUUID();
+            // Preserve research metadata (evidenceDossier, sourceUrls, researchKeys, creatorNotes, etc.) when editing.
             updatedPayload = JSON.stringify({
+                ...(existingObj || {}),
                 topic: editTitle.trim(),
+                contentType: 'series',
                 isSeries: true,
+                format: 'standalone',
                 seriesContext: {
-                    seriesId: selectedSeriesObj.id || selectedSeriesObj.title.toLowerCase().replace(/[^a-z0-9]+/g, '-'),
+                    ...(existingObj?.seriesContext || {}),
+                    seriesId: nextSeriesId,
                     seriesTitle: selectedSeriesObj.title,
                     learningGoal: selectedSeriesObj.learningGoal || '',
-                    episodeId: generateUUID(),
+                    episodeId: keepEpisodeId,
                     topic: editTitle.trim(),
                     learningObjective: editDescription.trim() || editTitle.trim(),
                 },
             });
+        } else if (existingObj) {
+            // Preserve format, evidenceDossier, sourceUrls, researchKeys, reasoning, and creatorNotes on edit.
+            delete existingObj.seriesContext;
+            const nextFormat = isSpecialFormat(existingObj.format) ? existingObj.format : 'standalone';
+            const nextContentType = nextFormat !== 'standalone' ? 'format' : 'standalone';
+            const nextDescription = editDescription.trim();
+            updatedPayload = JSON.stringify({
+                ...existingObj,
+                topic: editTitle.trim(),
+                isSeries: false,
+                contentType: nextContentType,
+                format: nextFormat,
+                ...(nextDescription ? { description: nextDescription } : {}),
+            });
         } else if (editDescription.trim()) {
             updatedPayload = JSON.stringify({
                 topic: editTitle.trim(),
+                contentType: 'standalone',
                 isSeries: false,
+                format: 'standalone',
                 description: editDescription.trim(),
             });
         } else {
@@ -423,12 +502,14 @@ export default function IdeasScreen() {
 
     // Parse all ideas
     const parsedIdeas = ideas.map((raw, idx) => parseIdea(raw, idx, seriesList));
-    const seriesCount = parsedIdeas.filter(i => i.isSeries).length;
-    const standaloneCount = parsedIdeas.filter(i => !i.isSeries).length;
+    const seriesCount = parsedIdeas.filter(i => i.contentType === 'series').length;
+    const formatCount = parsedIdeas.filter(i => i.contentType === 'format').length;
+    const standaloneCount = parsedIdeas.filter(i => i.contentType === 'standalone').length;
 
     const filteredIdeas = parsedIdeas.filter(item => {
-        if (activeFilter === 'series') return item.isSeries;
-        if (activeFilter === 'standalone') return !item.isSeries;
+        if (activeFilter === 'series') return item.contentType === 'series';
+        if (activeFilter === 'format') return item.contentType === 'format';
+        if (activeFilter === 'standalone') return item.contentType === 'standalone';
         return true;
     });
 
@@ -512,7 +593,7 @@ export default function IdeasScreen() {
                 ) : (
                     <>
                         {/* ─── Spotlight Card: Next in Pipeline (Idea #1) ─── */}
-                        {spotlightIdea && (activeFilter === 'all' || (activeFilter === 'series' && spotlightIdea.isSeries) || (activeFilter === 'standalone' && !spotlightIdea.isSeries)) && (
+                        {spotlightIdea && (activeFilter === 'all' || activeFilter === spotlightIdea.contentType) && (
                             <View style={styles.spotlightCard}>
                                 <View style={styles.spotlightTopRow}>
                                     <View style={styles.spotlightBadge}>
@@ -540,20 +621,43 @@ export default function IdeasScreen() {
                                 <Text style={styles.spotlightTitle}>{spotlightIdea.title}</Text>
 
                                 <View style={styles.spotlightMetaRow}>
-                                    <View style={[styles.trackBadge, spotlightIdea.isSeries ? styles.trackSeries : styles.trackStandalone]}>
+                                    <View style={[
+                                        styles.trackBadge,
+                                        spotlightIdea.isSeries
+                                            ? styles.trackSeries
+                                            : spotlightIdea.isFormat
+                                                ? styles.trackFormat
+                                                : styles.trackStandalone,
+                                    ]}>
                                         <Ionicons
-                                            name={spotlightIdea.isSeries ? 'layers-outline' : 'disc-outline'}
+                                            name={spotlightIdea.isSeries ? 'layers-outline' : spotlightIdea.isFormat ? 'film-outline' : 'disc-outline'}
                                             size={11}
-                                            color={spotlightIdea.isSeries ? colors.sandstone : colors.bone.muted}
+                                            color={spotlightIdea.isSeries ? colors.sandstone : spotlightIdea.isFormat ? '#22D3EE' : colors.bone.muted}
                                         />
                                         <Text
-                                            style={[styles.trackBadgeText, spotlightIdea.isSeries ? styles.trackSeriesText : styles.trackStandaloneText]}
+                                            style={[
+                                                styles.trackBadgeText,
+                                                spotlightIdea.isSeries
+                                                    ? styles.trackSeriesText
+                                                    : spotlightIdea.isFormat
+                                                        ? styles.trackFormatText
+                                                        : styles.trackStandaloneText,
+                                            ]}
                                             numberOfLines={1}
                                             ellipsizeMode="tail"
                                         >
                                             {spotlightIdea.series}
                                         </Text>
                                     </View>
+
+                                    {spotlightIdea.sourceCount > 0 && (
+                                        <View style={styles.sourceCountBadge}>
+                                            <Ionicons name="document-text-outline" size={11} color="#22D3EE" />
+                                            <Text style={styles.sourceCountText}>
+                                                {spotlightIdea.sourceCount} src
+                                            </Text>
+                                        </View>
+                                    )}
 
                                     <View style={styles.readyBadge}>
                                         <Ionicons name="checkmark-circle-outline" size={12} color="#10B981" />
@@ -582,6 +686,16 @@ export default function IdeasScreen() {
                             >
                                 <Text style={[styles.filterTabText, activeFilter === 'series' && styles.filterTabTextActive]}>
                                     Series ({seriesCount})
+                                </Text>
+                            </TouchableOpacity>
+
+                            <TouchableOpacity
+                                style={[styles.filterTab, activeFilter === 'format' && styles.filterTabActive]}
+                                onPress={() => setActiveFilter('format')}
+                                activeOpacity={0.7}
+                            >
+                                <Text style={[styles.filterTabText, activeFilter === 'format' && styles.filterTabTextActive]}>
+                                    Formats ({formatCount})
                                 </Text>
                             </TouchableOpacity>
 
@@ -635,15 +749,36 @@ export default function IdeasScreen() {
                                                     </Text>
 
                                                     <View style={styles.queueCardMetaRow}>
-                                                        <View style={[styles.miniTrackBadge, item.isSeries ? styles.trackSeries : styles.trackStandalone]}>
+                                                        <View style={[
+                                                            styles.miniTrackBadge,
+                                                            item.isSeries
+                                                                ? styles.trackSeries
+                                                                : item.isFormat
+                                                                    ? styles.trackFormat
+                                                                    : styles.trackStandalone,
+                                                        ]}>
                                                             <Text
-                                                                style={[styles.miniTrackText, item.isSeries ? styles.trackSeriesText : styles.trackStandaloneText]}
+                                                                style={[
+                                                                    styles.miniTrackText,
+                                                                    item.isSeries
+                                                                        ? styles.trackSeriesText
+                                                                        : item.isFormat
+                                                                            ? styles.trackFormatText
+                                                                            : styles.trackStandaloneText,
+                                                                ]}
                                                                 numberOfLines={1}
                                                                 ellipsizeMode="tail"
                                                             >
                                                                 {item.series}
                                                             </Text>
                                                         </View>
+                                                        {item.sourceCount > 0 && (
+                                                            <View style={styles.sourceCountBadge}>
+                                                                <Text style={styles.sourceCountText}>
+                                                                    {item.sourceCount} src
+                                                                </Text>
+                                                            </View>
+                                                        )}
                                                     </View>
                                                 </View>
 
@@ -1047,21 +1182,47 @@ export default function IdeasScreen() {
                                             <View style={styles.rankPill}>
                                                 <Text style={styles.rankPillText}>{currentRankStr}</Text>
                                             </View>
-                                            <View style={[styles.previewTrackBadge, currentIdea.isSeries ? styles.trackSeries : styles.trackStandalone]}>
+                                            <View style={[
+                                                styles.previewTrackBadge,
+                                                currentIdea.isSeries
+                                                    ? styles.trackSeries
+                                                    : currentIdea.isFormat
+                                                        ? styles.trackFormat
+                                                        : styles.trackStandalone,
+                                            ]}>
                                                 <Ionicons
-                                                    name={currentIdea.isSeries ? 'layers-outline' : 'disc-outline'}
+                                                    name={currentIdea.isSeries ? 'layers-outline' : currentIdea.isFormat ? 'film-outline' : 'disc-outline'}
                                                     size={10}
-                                                    color={currentIdea.isSeries ? colors.sandstone : colors.bone.muted}
+                                                    color={currentIdea.isSeries ? colors.sandstone : currentIdea.isFormat ? '#22D3EE' : colors.bone.muted}
                                                 />
                                                 <Text
-                                                    style={[styles.previewTrackText, currentIdea.isSeries ? styles.trackSeriesText : styles.trackStandaloneText]}
+                                                    style={[
+                                                        styles.previewTrackText,
+                                                        currentIdea.isSeries
+                                                            ? styles.trackSeriesText
+                                                            : currentIdea.isFormat
+                                                                ? styles.trackFormatText
+                                                                : styles.trackStandaloneText,
+                                                    ]}
                                                     numberOfLines={1}
                                                     ellipsizeMode="tail"
                                                 >
                                                     {currentIdea.series}
                                                 </Text>
                                             </View>
+                                            {currentIdea.sourceCount > 0 && (
+                                                <View style={styles.sourceCountBadge}>
+                                                    <Text style={styles.sourceCountText}>
+                                                        {currentIdea.sourceCount} src
+                                                    </Text>
+                                                </View>
+                                            )}
                                         </View>
+                                        {currentIdea.description ? (
+                                            <Text style={{ fontSize: 11, color: colors.bone.muted, lineHeight: 16 }} numberOfLines={2}>
+                                                {currentIdea.description}
+                                            </Text>
+                                        ) : null}
                                     </View>
 
                                     {/* Reorder Controls (Only if queue has > 1 items) */}
@@ -1449,6 +1610,10 @@ const styles = StyleSheet.create({
         backgroundColor: 'rgba(200, 178, 155, 0.1)',
         borderColor: 'rgba(200, 178, 155, 0.25)',
     },
+    trackFormat: {
+        backgroundColor: 'rgba(6, 182, 212, 0.12)',
+        borderColor: 'rgba(34, 211, 238, 0.32)',
+    },
     trackStandalone: {
         backgroundColor: colors.obsidian[800],
         borderColor: colors.obsidian[700],
@@ -1462,8 +1627,28 @@ const styles = StyleSheet.create({
     trackSeriesText: {
         color: colors.sandstone,
     },
+    trackFormatText: {
+        color: '#22D3EE',
+    },
     trackStandaloneText: {
         color: colors.bone.muted,
+    },
+    sourceCountBadge: {
+        flexDirection: 'row',
+        alignItems: 'center',
+        gap: 3,
+        paddingHorizontal: 6,
+        paddingVertical: 2.5,
+        borderRadius: 6,
+        backgroundColor: 'rgba(6, 182, 212, 0.08)',
+        borderWidth: 1,
+        borderColor: 'rgba(34, 211, 238, 0.22)',
+        flexShrink: 0,
+    },
+    sourceCountText: {
+        fontSize: 9,
+        fontWeight: '700',
+        color: '#22D3EE',
     },
     readyBadge: {
         flexDirection: 'row',
@@ -1485,10 +1670,11 @@ const styles = StyleSheet.create({
     },
     filterRow: {
         flexDirection: 'row',
-        gap: 8,
+        flexWrap: 'wrap',
+        gap: 6,
     },
     filterTab: {
-        paddingHorizontal: 12,
+        paddingHorizontal: 10,
         paddingVertical: 6,
         borderRadius: 8,
         backgroundColor: colors.obsidian[900],
