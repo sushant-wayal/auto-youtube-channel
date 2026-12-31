@@ -252,9 +252,13 @@ function buildStageView(
     if (status === 'success') {
         verifiedPct = 100;
     } else if (totalUnits > 0 && mergedUnits && mergedUnits.length > 0 && (stageId === 'renderScenes' || stageId === 'generateVoiceover')) {
-        // Recompute from merged per-unit percentages (including Redis URL hashes) so reruns never regress to 2.5% when 3/4 are done.
-        const pctSum = mergedUnits.reduce((sum, u) => sum + Math.max(0, Math.min(100, u.verifiedPct || 0)), 0);
-        verifiedPct = Math.max(verifiedPct, Math.min(99, Math.round((pctSum / totalUnits) * 100) / 100));
+        // Only count completed (100%) and actively running/retrying units — failed units contribute 0% (never inflate 3/8 to 60%).
+        const pctSum = mergedUnits.reduce((sum, u) => {
+            if (u.status === 'success') return sum + 100;
+            if (u.status === 'running' || u.status === 'retrying') return sum + Math.max(0, Math.min(100, u.verifiedPct || 0));
+            return sum;
+        }, 0);
+        verifiedPct = Math.min(99, Math.round((pctSum / totalUnits) * 100) / 100);
     } else if (totalUnits > 0 && fallbackUnits.completed > 0) {
         const floorPct = Math.min(99, Math.round(((fallbackUnits.completed / totalUnits) * 100) * 100) / 100);
         verifiedPct = Math.max(verifiedPct, floorPct);

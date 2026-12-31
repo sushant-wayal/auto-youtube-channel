@@ -672,6 +672,51 @@ async function testParallelStageUnitMergesAndVoiceFirstOrder() {
     assert.strictEqual(recovered.stages.renderScenes.totalUnits, 4);
     assert.strictEqual(recovered.stages.renderScenes.verifiedPct, 77.5);
     assert.strictEqual(recovered.stages.renderScenes.currentActivity, 'Scenes 3/4 done (78%)');
+
+    // Regression: failed units holding partial % must contribute 0% (3/8 done + 5 failed != 60%).
+    const trackerInflate = new PipelineProgressTracker({ redis, runId: 'run-no-inflate', attempt: 1 });
+    for (const idx of [0, 1, 2]) {
+        await trackerInflate.updateStageUnit('renderScenes', 8, {
+            index: idx, id: `scene-${idx + 1}`, status: 'success', phase: 'complete', verifiedPct: 100, url: `https://cdn/s${idx}.mp4`,
+        }, { activityPrefix: 'Scenes', provider: 'ai', force: true });
+    }
+    for (const [idx, peak] of [[3, 10], [4, 30], [5, 75], [6, 50], [7, 15]] as const) {
+        await trackerInflate.updateStageUnit('renderScenes', 8, {
+            index: idx, id: `scene-${idx + 1}`, status: 'running', phase: 'frames', verifiedPct: peak,
+        }, { activityPrefix: 'Scenes', provider: 'ai', force: true });
+        await trackerInflate.updateStageUnit('renderScenes', 8, {
+            index: idx, id: `scene-${idx + 1}`, status: 'failure', phase: 'failed', verifiedPct: 0, error: '503',
+        }, { activityPrefix: 'Scenes', provider: 'ai', force: true });
+    }
+    const afterFails = await trackerInflate.getStageRecord('renderScenes');
+    assert.strictEqual(afterFails!.status, 'failure');
+    assert.strictEqual(afterFails!.completedUnits, 3);
+    assert.strictEqual(afterFails!.verifiedPct, 37.5, 'Failed units must drop back to 0%, never inflate 3/8 to 60%');
+
+    // Aggregator also corrects already-inflated raw Redis records (e.g. 7/8 done + 1 failed holding 76% -> 87.5%, not 97%).
+    const deflated = computePipelineProgress({
+        runId: 'run-deflate',
+        attempt: 4,
+        videoId: 'vid-deflate',
+        videoTitle: 'Deflate Old Record',
+        overallStatusRaw: 'failure',
+        expectedScenes: 8,
+        expectedShorts: 2,
+        stageRecords: {
+            renderScenes: {
+                stageId: 'renderScenes', runId: 'run-deflate', attempt: 4, seq: 9,
+                status: 'failure', measurability: 'direct', verifiedPct: 97,
+                completedUnits: 7, totalUnits: 8, currentActivity: 'Scenes 7/8 done, 1 failed',
+                units: [
+                    ...[0, 1, 2, 3, 4, 5, 6].map(i => ({ index: i, id: `scene-${i + 1}`, status: 'success' as const, phase: 'complete', verifiedPct: 100 })),
+                    { index: 7, id: 'scene-8', status: 'failure' as const, phase: 'failed', verifiedPct: 76 },
+                ],
+                heartbeatAt: nowIso, staleAfterMs: 180_000, updatedAt: nowIso,
+            },
+        },
+    });
+    assert.strictEqual(deflated.stages.renderScenes.verifiedPct, 87.5);
+    assert.strictEqual(deflated.stages.renderScenes.displayPct, 87.5);
 }
 
 async function main() {

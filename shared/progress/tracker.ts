@@ -182,18 +182,23 @@ if foundIdx then
     local prev = units[foundIdx]
     local prevPct = tonumber(prev.verifiedPct) or 0
     local nextPct = tonumber(unit.verifiedPct) or 0
-    if nextPct < prevPct then
-        unit.verifiedPct = prevPct
-    end
     if prev.status == 'success' then
         unit.status = 'success'
         unit.verifiedPct = 100
+    elseif unit.status == 'failure' then
+        -- Failed units contribute 0% so crashed partial work never inflates stage progress.
+        unit.verifiedPct = 0
+    elseif prev.status ~= 'failure' and nextPct < prevPct then
+        unit.verifiedPct = prevPct
     end
     if (not unit.url or unit.url == '') and prev.url then
         unit.url = prev.url
     end
     units[foundIdx] = unit
 else
+    if unit.status == 'failure' then
+        unit.verifiedPct = 0
+    end
     table.insert(units, unit)
 end
 
@@ -208,21 +213,19 @@ local failed = 0
 local pctSum = 0
 local anyRunning = false
 for _, u in ipairs(units) do
-    pctSum = pctSum + math.max(0, math.min(100, tonumber(u.verifiedPct) or 0))
     if u.status == 'success' then
         completed = completed + 1
+        pctSum = pctSum + 100
     elseif u.status == 'failure' then
         failed = failed + 1
     elseif u.status == 'running' or u.status == 'retrying' then
         anyRunning = true
+        pctSum = pctSum + math.max(0, math.min(100, tonumber(u.verifiedPct) or 0))
     end
 end
 
 local nextVerified = math.floor((pctSum / totalUnits) * 100 + 0.5) / 100
 if nextVerified > 100 then nextVerified = 100 end
-if nextVerified < (tonumber(stage.verifiedPct) or 0) then
-    nextVerified = tonumber(stage.verifiedPct) or 0
-end
 if completed < (tonumber(stage.completedUnits) or 0) then
     completed = tonumber(stage.completedUnits) or 0
 end
@@ -293,14 +296,18 @@ function mergeStageUnitFallback(
     const foundIdx = units.findIndex(u => u.index === safeUnit.index);
     if (foundIdx >= 0) {
         const prev = units[foundIdx];
-        if (safeUnit.verifiedPct < prev.verifiedPct) safeUnit.verifiedPct = prev.verifiedPct;
         if (prev.status === 'success') {
             safeUnit.status = 'success';
             safeUnit.verifiedPct = 100;
+        } else if (safeUnit.status === 'failure') {
+            safeUnit.verifiedPct = 0;
+        } else if (prev.status !== 'failure' && safeUnit.verifiedPct < prev.verifiedPct) {
+            safeUnit.verifiedPct = prev.verifiedPct;
         }
         if (!safeUnit.url && prev.url) safeUnit.url = prev.url;
         units[foundIdx] = safeUnit;
     } else {
+        if (safeUnit.status === 'failure') safeUnit.verifiedPct = 0;
         units.push(safeUnit);
     }
     units.sort((a, b) => a.index - b.index);
@@ -310,8 +317,12 @@ function mergeStageUnitFallback(
         stage?.completedUnits ?? 0,
         units.filter(u => u.status === 'success').length
     );
-    const rawPct = Math.min(100, Math.round((units.reduce((s, u) => s + Math.max(0, Math.min(100, u.verifiedPct)), 0) / safeTotal) * 100) / 100);
-    const verifiedPct = Math.max(stage?.verifiedPct ?? 0, rawPct);
+    const pctSum = units.reduce((s, u) => {
+        if (u.status === 'success') return s + 100;
+        if (u.status === 'running' || u.status === 'retrying') return s + Math.max(0, Math.min(100, u.verifiedPct));
+        return s;
+    }, 0);
+    const verifiedPct = Math.min(100, Math.round((pctSum / safeTotal) * 100) / 100);
     const failed = units.filter(u => u.status === 'failure').length;
     const anyRunning = units.some(u => u.status === 'running' || u.status === 'retrying');
     const stillWaitingForSiblings = units.length < safeTotal;
