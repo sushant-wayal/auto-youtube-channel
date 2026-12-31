@@ -121,7 +121,7 @@ class ScriptGenerationService {
         feature: "script_generation",
         temperature: 0.8,
         topP: 0.95,
-        maxAttempts: 3,
+        maxAttempts: 2,
         timeoutMs: 100_000,
         deadlineAt: Date.now() + 240_000,
       });
@@ -179,7 +179,7 @@ ${JSON.stringify({ title: draft.title, description: draft.description, tags: dra
         feature: "script_critique_rewrite",
         temperature: 0.45,
         topP: 0.9,
-        maxAttempts: 3,
+        maxAttempts: 2,
         timeoutMs: 100_000,
         deadlineAt: Date.now() + 240_000,
       });

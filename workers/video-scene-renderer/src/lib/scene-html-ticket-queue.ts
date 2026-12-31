@@ -9,6 +9,8 @@ const HEARTBEAT_PREFIX = "scene-html:ticket-heartbeat:v2:";
 // this lease; the longer expiry gives crashed workers a safe recovery window.
 const LEASE_MS = 330_000;
 const HEARTBEAT_MS = 30_000;
+const POLL_INTERVAL_MS = 10_000;
+const WAIT_HEARTBEAT_MS = 60_000;
 // Allow 2 concurrent in-flight Vercel calls by default; waitForGeminiProjectSlot
 // still paces every actual Gemini call by 21s globally per project.
 const DEFAULT_MAX_CONCURRENCY = 2;
@@ -114,6 +116,7 @@ export async function acquireSceneHtmlTicket(label: string): Promise<() => Promi
     );
     console.error(`[SceneQueue] Ticket ${ticket} queued for ${label} (sequence ${position}, maxConcurrency=${maxConcurrency}).`);
 
+    let lastHeartbeatAt = Date.now();
     while (!acquired) {
       const result = await redis.eval(
         ACQUIRE_SCRIPT,
@@ -129,15 +132,18 @@ export async function acquireSceneHtmlTicket(label: string): Promise<() => Promi
       acquired = Number(result) === 1;
       if (acquired) break;
 
-      await redis.eval(
-        HEARTBEAT_SCRIPT,
-        2,
-        ACTIVE_SET_KEY,
-        heartbeatKey,
-        ticket,
-        String(LEASE_MS),
-      );
-      await delay(1_000);
+      if (Date.now() - lastHeartbeatAt >= WAIT_HEARTBEAT_MS) {
+        await redis.eval(
+          HEARTBEAT_SCRIPT,
+          2,
+          ACTIVE_SET_KEY,
+          heartbeatKey,
+          ticket,
+          String(LEASE_MS),
+        );
+        lastHeartbeatAt = Date.now();
+      }
+      await delay(POLL_INTERVAL_MS);
     }
 
     console.error(`[SceneQueue] Ticket ${ticket} acquired for ${label}.`);

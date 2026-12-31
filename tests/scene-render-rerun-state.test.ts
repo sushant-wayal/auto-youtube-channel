@@ -145,13 +145,18 @@ async function runTests() {
     await proto.releaseVisualFixSlot.call(fixCtx, redis);
     assert.strictEqual(await proto.reserveVisualFixSlot.call(fixCtx, 2, redis), true, 'Released slot must be reusable');
 
-    // 8. Transient HTTP status classification and Shorts caption overlay injection
-    const { isTransientSceneStatus, injectShortsCaptionsOverlay } = await import('../workers/video-scene-renderer/src/lib/actios-to-clips');
+    // 8. Transient HTTP status classification, daily-quota fail-fast, cache keys, and Shorts caption overlay injection
+    const { isTransientSceneStatus, isDailyQuotaError, sceneHtmlCacheKey, injectShortsCaptionsOverlay } = await import('../workers/video-scene-renderer/src/lib/actios-to-clips');
     assert.strictEqual(isTransientSceneStatus(429), true);
     assert.strictEqual(isTransientSceneStatus(503), true);
     assert.strictEqual(isTransientSceneStatus(504), true);
     assert.strictEqual(isTransientSceneStatus(500), false);
     assert.strictEqual(isTransientSceneStatus(400), false);
+    assert.strictEqual(isDailyQuotaError(429, '{"code":"DAILY_QUOTA_EXHAUSTED"}'), true);
+    assert.strictEqual(isDailyQuotaError(429, 'GenerateRequestsPerDayPerProjectPerModel-FreeTier'), true);
+    assert.strictEqual(isDailyQuotaError(429, 'rate limit exceeded (RPM)'), false);
+    assert.strictEqual(isDailyQuotaError(503, 'DAILY_QUOTA_EXHAUSTED'), false);
+    assert.strictEqual(sceneHtmlCacheKey('vid-1', 'scene-2'), 'pipeline:html:v1:vid-1:scene-2');
 
     const baseHtml = '<!DOCTYPE html><html><body><div id="app"></div></body></html>';
     assert.strictEqual(injectShortsCaptionsOverlay(baseHtml, []), baseHtml);

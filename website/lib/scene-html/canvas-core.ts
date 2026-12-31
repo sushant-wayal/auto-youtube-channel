@@ -388,4 +388,14 @@ export const CANVAS_CORE_JS = `(function (global) {
   }
 
   global.makeCinema = makeCinema;
+  // Also expose pure math/color helpers on window so AI code omitting the "C." prefix never crashes.
+  var _helpers = {
+    clamp: clamp, lerp: lerp, invLerp: invLerp, seg: seg,
+    easeOutCubic: easeOutCubic, easeInCubic: easeInCubic, easeInOutCubic: easeInOutCubic,
+    easeOutQuart: easeOutQuart, easeOutExpo: easeOutExpo, easeOutBack: easeOutBack, easeSpring: easeSpring,
+    hash: hash, noise1: noise1, hexToRgb: hexToRgb, hexRgba: hexRgba, mixHex: mixHex, shadeHex: shadeHex
+  };
+  Object.keys(_helpers).forEach(function (k) {
+    if (global[k] === undefined) global[k] = _helpers[k];
+  });
 })(window);`;

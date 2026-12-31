@@ -54,6 +54,10 @@ fakeCtx.fillText();
 assert.deepEqual(shadowBlurLog, [0], "fillText must force shadowBlur=0");
 assert.equal(fakeCtx.shadowBlur, 40, "shadowBlur should restore after fillText");
 assert.ok(!("prism" in C) && !("floorGrid" in C), "canvas-core must stay free of shape templates");
+assert.equal(typeof sandbox.shadeHex, "function", "shadeHex must be exposed globally");
+assert.equal(typeof sandbox.clamp, "function", "clamp must be exposed globally");
+assert.equal(typeof sandbox.lerp, "function", "lerp must be exposed globally");
+assert.equal(typeof sandbox.hexRgba, "function", "hexRgba must be exposed globally");
 
 // Screen-space headline lock resets camera transform even inside C.withCamera.
 transforms.length = 0;

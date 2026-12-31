@@ -204,9 +204,9 @@ const DIRECT_HTML_SYSTEM_PROMPT = `You are a world-class motion-graphics directo
 ${CANVAS_CORE_API_DOC}
 
 ART DIRECTION:
-- Invent the single most iconic, non-boxy visual metaphor for the narration — zero filler dashboards, zero DOM <div> cards, zero hud-panel/metric-row/backdrop-filter, zero arbitrary containers holding text.
+- Internally brainstorm 3 radically different non-boxy visual metaphors for the narration, discard the 2 weaker or cliché ones, and commit to the 1 most iconic, intuitive concept so a muted viewer instantly gets it — zero filler dashboards, zero DOM <div> cards, zero hud-panel/metric-row/backdrop-filter, zero arbitrary containers holding text.
 - Render everything on ONE full-bleed <canvas width="W" height="H"> inside #app using C = window.makeCinema(ctx, canvas.width, canvas.height).
-- Matte editorial polish, razor-sharp text (zero text glow, zero neon haze), short 3–6 word headlines with 1–2 accent words, <=5-word micro-captions, readable labels (>=24px), continuous camera movement and physical cause-and-effect motion across the whole timeline (no slide resets, no dead holds).
+- Matte editorial polish, razor-sharp text (zero text glow, zero neon haze), short 3–6 word headlines with 1–2 accent words, <=5-word micro-captions, readable labels (>=24px), meaningful visual change every 3–5 seconds, continuous camera movement and physical cause-and-effect motion across the whole timeline (no slide resets, no dead holds).
 - Opening frame t=0 must already be composed. Measure text with ctx.measureText before sizing/placing near edges (safe margins x: 90..W-90, y: 70..H-70; for 9:16 Shorts active stage strictly inside x=90..960, y=320..1380 so bottom y=1380..1920 stays clear for burned-in captions + Shorts UI).
 - Set window.SOUND_EVENTS to a sparse array of {t,type,intensity,duration?} (never play audio in the page).
 
@@ -500,7 +500,7 @@ export class SceneHtmlGenerationService {
         temperature: 0.4,
         topP: 0.9,
         maxOutputTokens: 7000,
-        maxAttempts: 3,
+        maxAttempts: 2,
         timeoutMs: 100_000,
         deadlineAt,
       });
@@ -534,7 +534,7 @@ export class SceneHtmlGenerationService {
       feature: "scene_html",
       temperature: 0.7,
       topP: 0.92,
-      maxAttempts: 3,
+      maxAttempts: 2,
       timeoutMs: 100_000,
       deadlineAt,
     });
@@ -582,7 +582,7 @@ export class SceneHtmlGenerationService {
         feature: "scene_html_fallback",
         temperature: 0.7,
         topP: 0.92,
-        maxAttempts: 3,
+        maxAttempts: 2,
         timeoutMs: 100_000,
         deadlineAt,
       });
@@ -668,7 +668,7 @@ TASK: Fix EVERY runtime error, edge clip (keep ALL text strictly inside x: 90..$
       allowedModels: htmlModels,
       feature: "scene_html_fix",
       temperature: 0.55,
-      maxAttempts: 3,
+      maxAttempts: 2,
       timeoutMs: 100_000,
       deadlineAt,
       image,

@@ -70,9 +70,19 @@ export async function POST(request: NextRequest) {
         return NextResponse.json({ script });
     } catch (error) {
         console.error("Script generation error:", error);
+        const message = error instanceof Error ? error.message : "AI script generation failed";
+        const lower = message.toLowerCase();
+        const isDailyQuota =
+            lower.includes("daily_quota_exhausted") ||
+            ((/\b429\b|resource_exhausted/.test(lower)) && /perday|generaterequestsperday|requests per day/.test(lower));
+        const status = isDailyQuota || /\b429\b|quota|rate limit/.test(lower)
+            ? 429
+            : /\b(502|503|504)\b|unavailable|high demand|deadline|abort|timed out|timeout|overloaded/.test(lower)
+                ? 503
+                : 500;
         return NextResponse.json(
-            { error: "AI script generation failed" },
-            { status: 500 }
+            { error: message, ...(isDailyQuota ? { code: "DAILY_QUOTA_EXHAUSTED" } : {}) },
+            { status }
         );
     }
 }

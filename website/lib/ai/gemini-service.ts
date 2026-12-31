@@ -1,5 +1,10 @@
 import GeminiClient from "./gemini-client";
-import { waitForGeminiProjectSlot } from "./gemini-rate-limiter";
+import {
+    filterHealthyModels,
+    markModelCooldown,
+    markModelExhausted,
+    waitForGeminiProjectSlot,
+} from "./gemini-rate-limiter";
 import { recordLlmUsage } from "./llm-usage-tracker";
 import type { GoogleGenAI, GenerateContentResponse, Chat } from "@google/genai";
 import { GoogleGenAI as GoogleGenAIClient } from "@google/genai";
@@ -79,7 +84,7 @@ class GeminiService {
         const BASE_DELAY_MS = 1_500;
         const MAX_DELAY_MS = 20_000;
 
-        const candidateModels = Array.from(new Set(
+        const baseCandidates = Array.from(new Set(
             (config?.allowedModels?.length
                 ? config.allowedModels
                 : [config?.model, ...DEFAULT_CANDIDATE_MODELS]
@@ -88,7 +93,16 @@ class GeminiService {
                 .filter((model): model is string => Boolean(model)),
         ));
 
-        if (candidateModels.length === 0) candidateModels.push("gemini-3.8-flash");
+        if (baseCandidates.length === 0) baseCandidates.push("gemini-3.8-flash");
+
+        const health = await filterHealthyModels(this.rateLimitProjectId, baseCandidates);
+        if (health.allExhausted) {
+            throw new Error(
+                `DAILY_QUOTA_EXHAUSTED: All configured Gemini models (${baseCandidates.join(", ")}) hit their daily quota for project ${this.rateLimitProjectId}`
+            );
+        }
+        const candidateModels = health.healthy;
+        const triedModels = new Set<string>();
 
         let attempt = 0;
         let modelIndex = 0;
@@ -96,6 +110,7 @@ class GeminiService {
         while (attempt < maxAttempts) {
             attempt++;
             const modelName = candidateModels[modelIndex % candidateModels.length];
+            triedModels.add(modelName);
 
             // Gate every actual attempt, including retries and model fallbacks.
             // A scene deadline prevents a queued retry from outliving the renderer request.
@@ -219,15 +234,41 @@ class GeminiService {
                     errStr.includes("etimedout") ||
                     errStr.includes("econnreset");
 
-                if (!isRetryable || attempt >= maxAttempts) {
+                const isDailyQuota =
+                    (normalizedStatus === 429 || errStr.includes("resource_exhausted")) &&
+                    (errStr.includes("perday") || errStr.includes("generaterequestsperday") || errStr.includes("requests per day"));
+                const retryDelayMatch = errStr.match(/"retrydelay"\s*:\s*"(\d+)s"/i);
+                const retryDelaySec = retryDelayMatch ? Number(retryDelayMatch[1]) : undefined;
+                if (isDailyQuota) {
+                    await markModelExhausted(this.rateLimitProjectId, modelName, retryDelaySec);
+                } else if (
+                    normalizedStatus === 503 ||
+                    normalizedStatus === 504 ||
+                    statusText.includes("deadline_exceeded") ||
+                    message.includes("high demand") ||
+                    message.includes("unavailable") ||
+                    message.includes("overloaded")
+                ) {
+                    await markModelCooldown(modelName, 90);
+                }
+
+                // Never re-hit a model we already tried in this call if no untried healthy model remains.
+                const hasUntriedModel = candidateModels.some((m) => !triedModels.has(m));
+                if (!isRetryable || attempt >= maxAttempts || (!hasUntriedModel && (isDailyQuota || candidateModels.length > 1))) {
+                    const prefix = isDailyQuota && !hasUntriedModel ? "DAILY_QUOTA_EXHAUSTED: " : "";
                     console.error(`❌ Gemini text generation failed permanently on model ${modelName}:`, error);
                     throw new Error(
-                        `Failed to generate text with Gemini: ${error.message || error}`
+                        `${prefix}Failed to generate text with Gemini: ${error.message || error}`
                     );
                 }
 
-                // Rotate to next candidate model if available
-                modelIndex++;
+                // Rotate to next untried candidate model if available
+                if (hasUntriedModel) {
+                    const nextIdx = candidateModels.findIndex((m) => !triedModels.has(m));
+                    modelIndex = nextIdx >= 0 ? nextIdx : modelIndex + 1;
+                } else {
+                    modelIndex++;
+                }
                 const nextModel = candidateModels[modelIndex % candidateModels.length];
 
                 const delay =

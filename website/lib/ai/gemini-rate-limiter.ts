@@ -34,6 +34,71 @@ function getRedisClient(): Redis {
   return redisClient;
 }
 
+/** Seconds until the next midnight Pacific (America/Los_Angeles), minimum 300s. */
+export function secondsUntilNextPacificMidnight(nowMs: number = Date.now()): number {
+  const fmt = new Intl.DateTimeFormat("en-US", {
+    timeZone: "America/Los_Angeles",
+    hour12: false,
+    hour: "2-digit",
+    minute: "2-digit",
+    second: "2-digit",
+  });
+  const parts = Object.fromEntries(fmt.formatToParts(new Date(nowMs)).map((p) => [p.type, Number(p.value)]));
+  const hour = Number.isFinite(parts.hour) ? parts.hour % 24 : 0;
+  const minute = Number.isFinite(parts.minute) ? parts.minute : 0;
+  const second = Number.isFinite(parts.second) ? parts.second : 0;
+  const elapsed = hour * 3600 + minute * 60 + second;
+  return Math.max(300, Math.min(86_400, 86_400 - elapsed + 120));
+}
+
+function exhaustedKey(projectId: string, model: string): string {
+  return `gemini:exhausted:v1:${encodeURIComponent(projectId.trim() || "shared-default")}:${encodeURIComponent(model)}`;
+}
+
+function cooldownKey(model: string): string {
+  return `gemini:cooldown:v1:${encodeURIComponent(model)}`;
+}
+
+/** Filter out models that are daily-quota exhausted (until midnight PT) or on short 503 cooldown. */
+export async function filterHealthyModels(projectId: string, models: string[]): Promise<{
+  healthy: string[];
+  allExhausted: boolean;
+}> {
+  if (!process.env.REDIS_URL || models.length === 0) return { healthy: models, allExhausted: false };
+  try {
+    const redis = getRedisClient();
+    const keys = models.flatMap((m) => [exhaustedKey(projectId, m), cooldownKey(m)]);
+    const values = await redis.mget(...keys);
+    const healthy: string[] = [];
+    const nonExhausted: string[] = [];
+    for (let i = 0; i < models.length; i++) {
+      const isExhausted = Boolean(values[i * 2]);
+      const isCooling = Boolean(values[i * 2 + 1]);
+      if (!isExhausted) nonExhausted.push(models[i]);
+      if (!isExhausted && !isCooling) healthy.push(models[i]);
+    }
+    if (nonExhausted.length === 0) return { healthy: [], allExhausted: true };
+    // If every non-exhausted model is in short 503 cooldown, still return the non-exhausted list so caller picks one.
+    return { healthy: healthy.length > 0 ? healthy : nonExhausted, allExhausted: false };
+  } catch {
+    return { healthy: models, allExhausted: false };
+  }
+}
+
+export async function markModelExhausted(projectId: string, model: string, retryDelaySec?: number): Promise<void> {
+  if (!process.env.REDIS_URL) return;
+  const ttlSec = retryDelaySec && retryDelaySec > 120
+    ? Math.max(300, Math.min(86_400, Math.ceil(retryDelaySec)))
+    : secondsUntilNextPacificMidnight();
+  await getRedisClient().set(exhaustedKey(projectId, model), "1", "EX", ttlSec).catch(() => {});
+}
+
+export async function markModelCooldown(model: string, seconds = 90): Promise<void> {
+  if (!process.env.REDIS_URL) return;
+  const ttlSec = Math.max(30, Math.min(300, Math.floor(seconds)));
+  await getRedisClient().set(cooldownKey(model), "1", "EX", ttlSec).catch(() => {});
+}
+
 /**
  * Reserve a start time in a shared Redis queue for this Google Cloud project.
  * A 21-second interval stays below 3 requests in every rolling 60-second window.

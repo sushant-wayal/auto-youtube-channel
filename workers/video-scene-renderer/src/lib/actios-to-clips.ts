@@ -135,6 +135,23 @@ export function isTransientSceneStatus(status: number): boolean {
   return status === 429 || status === 502 || status === 503 || status === 504;
 }
 
+export function isDailyQuotaError(status: number, bodyText: string): boolean {
+  if (status !== 429) return false;
+  const lower = (bodyText || "").toLowerCase();
+  return (
+    lower.includes("daily_quota_exhausted") ||
+    lower.includes("generaterequestsperday") ||
+    lower.includes("perday") ||
+    lower.includes("requests per day")
+  );
+}
+
+const SCENE_HTML_CACHE_TTL_SEC = 60 * 60 * 24 * 7;
+
+export function sceneHtmlCacheKey(jobId: string, sceneId: string): string {
+  return `pipeline:html:v1:${jobId}:${sceneId}`;
+}
+
 export class ClipsRenderService {
   private htmlRenderer;
   private videoRenderer;
@@ -429,6 +446,38 @@ export class ClipsRenderService {
     await redis.expire(key, 86400 * 7);
   }
 
+  private async loadCachedSceneHtml(sceneId: string): Promise<{ html: string; soundEvents?: SoundEvent[] } | null> {
+    if (!process.env.REDIS_URL) return null;
+    const redis = new Redis(process.env.REDIS_URL);
+    try {
+      const raw = await redis.get(sceneHtmlCacheKey(this.jobId, sceneId));
+      if (!raw) return null;
+      const parsed = JSON.parse(raw) as { html?: string; soundEvents?: SoundEvent[] };
+      return parsed?.html ? { html: parsed.html, soundEvents: parsed.soundEvents } : null;
+    } catch {
+      return null;
+    } finally {
+      await redis.quit().catch(() => {});
+    }
+  }
+
+  private async saveCachedSceneHtml(sceneId: string, html: string, soundEvents?: SoundEvent[]): Promise<void> {
+    if (!process.env.REDIS_URL || !html) return;
+    const redis = new Redis(process.env.REDIS_URL);
+    try {
+      await redis.set(
+        sceneHtmlCacheKey(this.jobId, sceneId),
+        JSON.stringify({ html, soundEvents }),
+        "EX",
+        SCENE_HTML_CACHE_TTL_SEC,
+      );
+    } catch {
+      // Cache write failure is non-fatal.
+    } finally {
+      await redis.quit().catch(() => {});
+    }
+  }
+
   private async callSceneHtmlApi(ticketLabel: string, payload: Record<string, unknown>, maxTransientRetries = 0): Promise<Response> {
     let lastErr: unknown;
     for (let attempt = 0; attempt <= maxTransientRetries; attempt++) {
@@ -444,17 +493,19 @@ export class ClipsRenderService {
       } catch (err) {
         lastErr = err;
         if (attempt >= maxTransientRetries) throw err;
-        const waitMs = attempt === 0 ? 15_000 : 35_000;
+        const waitMs = 60_000;
         console.warn(`[SceneRender] Network error on ${ticketLabel}; retrying in ${waitMs / 1000}s (${attempt + 1}/${maxTransientRetries}).`);
         await new Promise((r) => setTimeout(r, waitMs));
         continue;
       } finally {
         await releaseTicket();
       }
-      if (resp.ok || !isTransientSceneStatus(resp.status) || attempt >= maxTransientRetries) {
-        return resp;
-      }
-      const waitMs = attempt === 0 ? 15_000 : 35_000;
+      if (resp.ok) return resp;
+      // Never retry daily-quota 429; fail fast so we stop burning RPD and queue time.
+      const errPreview = resp.status === 429 ? await resp.clone().text().catch(() => "") : "";
+      if (isDailyQuotaError(resp.status, errPreview)) return resp;
+      if (!isTransientSceneStatus(resp.status) || attempt >= maxTransientRetries) return resp;
+      const waitMs = 60_000;
       console.warn(`[SceneRender] Transient HTTP ${resp.status} on ${ticketLabel}; retrying in ${waitMs / 1000}s (${attempt + 1}/${maxTransientRetries}).`);
       await new Promise((r) => setTimeout(r, waitMs));
     }
@@ -466,8 +517,24 @@ export class ClipsRenderService {
     duration: number,
     sceneIndex: number
   ): Promise<{ html: string; animationStopTime: number; soundEvents?: SoundEvent[] }> {
+    // Reuse already-generated HTML from Redis so render/upload/critique errors never waste a Gemini call.
+    const cachedHtml = await this.loadCachedSceneHtml(scene.id);
+    if (cachedHtml) {
+      console.error(`♻️ [SceneRender] Reusing cached HTML for ${scene.id} (0 Gemini calls spent).`);
+      let finalHtml = cachedHtml.html;
+      if (process.env.SCENE_VISUAL_CRITIQUE !== "0") {
+        finalHtml = await this.runVisualCritiqueFix(scene, duration, finalHtml, cachedHtml.soundEvents);
+      }
+      return {
+        html: finalHtml,
+        soundEvents: cachedHtml.soundEvents,
+        animationStopTime: -1,
+      };
+    }
+
     // One Vercel request = one Gemini call (300s hard timeout per request).
-    // Ticket locks are acquired and released independently per call inside GH Actions.
+    // Default to 1-call direct-html to halve daily RPD usage; opt into 2-call storyboard with SCENE_USE_STORYBOARD=1.
+    const useStoryboard = process.env.SCENE_USE_STORYBOARD === "1";
     await this.onProgress?.({
       type: 'ticket_wait',
       sceneIndex,
@@ -492,62 +559,70 @@ export class ClipsRenderService {
     });
 
     let data: { html?: string; soundEvents?: SoundEvent[]; error?: string; generationMode?: "storyboard" | "direct-html-fallback" } | null = null;
-    let htmlTransientFailure: { status: number; body: string } | null = null;
+    let htmlFatalFailure: { status: number; body: string } | null = null;
     let storyboardReady = false;
-    try {
-      const sbResp = await this.callSceneHtmlApi(`${this.jobId}/${scene.id}/storyboard`, {
-        ...basePayload,
-        mode: "storyboard",
-      }, 1);
-      if (sbResp.ok) {
-        const sbData = await sbResp.json() as { storyboard?: Record<string, unknown> | null; reason?: string };
-        if (sbData.storyboard) {
-          storyboardReady = true;
-          const htmlResp = await this.callSceneHtmlApi(`${this.jobId}/${scene.id}/html`, {
-            ...basePayload,
-            mode: "html",
-            storyboard: sbData.storyboard,
-          }, 2);
-          if (htmlResp.ok) {
-            const candidate = await htmlResp.json() as typeof data;
-            if (candidate?.html) data = candidate;
-          } else if (isTransientSceneStatus(htmlResp.status)) {
-            // Skip direct-html fallback when Gemini itself is overloaded (avoids double-queueing behind the batch).
-            htmlTransientFailure = { status: htmlResp.status, body: await htmlResp.text().catch(() => "") };
+    if (useStoryboard) {
+      try {
+        const sbResp = await this.callSceneHtmlApi(`${this.jobId}/${scene.id}/storyboard`, {
+          ...basePayload,
+          mode: "storyboard",
+        }, 0);
+        if (sbResp.ok) {
+          const sbData = await sbResp.json() as { storyboard?: Record<string, unknown> | null; reason?: string };
+          if (sbData.storyboard) {
+            storyboardReady = true;
+            const htmlResp = await this.callSceneHtmlApi(`${this.jobId}/${scene.id}/html`, {
+              ...basePayload,
+              mode: "html",
+              storyboard: sbData.storyboard,
+            }, 1);
+            if (htmlResp.ok) {
+              const candidate = await htmlResp.json() as typeof data;
+              if (candidate?.html) data = candidate;
+            } else if (isTransientSceneStatus(htmlResp.status)) {
+              htmlFatalFailure = { status: htmlResp.status, body: await htmlResp.text().catch(() => "") };
+            } else {
+              console.warn(`[SceneRender] Storyboard HTML HTTP ${htmlResp.status} for ${scene.id}; trying direct-html.`);
+            }
           } else {
-            console.warn(`[SceneRender] Storyboard HTML HTTP ${htmlResp.status} for ${scene.id}; trying direct-html.`);
+            console.warn(`[SceneRender] Storyboard unusable for ${scene.id} (${sbData.reason || "invalid"}); trying direct-html.`);
           }
         } else {
-          console.warn(`[SceneRender] Storyboard unusable for ${scene.id} (${sbData.reason || "invalid"}); trying direct-html.`);
+          const sbBody = await sbResp.text().catch(() => "");
+          if (isDailyQuotaError(sbResp.status, sbBody)) {
+            htmlFatalFailure = { status: sbResp.status, body: sbBody };
+          } else {
+            console.warn(`[SceneRender] Storyboard HTTP ${sbResp.status} for ${scene.id}; trying direct-html.`);
+          }
         }
-      } else {
-        console.warn(`[SceneRender] Storyboard HTTP ${sbResp.status} for ${scene.id}; trying direct-html.`);
+      } catch (err) {
+        if (storyboardReady) throw err;
+        console.warn(`[SceneRender] Storyboard step failed for ${scene.id}; trying direct-html.`, err);
       }
-    } catch (err) {
-      if (storyboardReady) throw err;
-      console.warn(`[SceneRender] Storyboard step failed for ${scene.id}; trying direct-html.`, err);
     }
 
-    if (htmlTransientFailure) {
-      throw new Error(`AI scene HTML generation failed (${htmlTransientFailure.status}): ${htmlTransientFailure.body}`);
+    if (htmlFatalFailure) {
+      throw new Error(`AI scene HTML generation failed (${htmlFatalFailure.status}): ${htmlFatalFailure.body}`);
     }
 
     if (!data?.html) {
       const directResp = await this.callSceneHtmlApi(`${this.jobId}/${scene.id}/direct-html`, {
         ...basePayload,
         mode: "direct-html",
-      }, 2);
+      }, 1);
       if (!directResp.ok) {
         const errorBody = await directResp.text().catch(() => "");
         throw new Error(`AI scene HTML generation failed (${directResp.status}): ${errorBody || directResp.statusText}`);
       }
       data = await directResp.json() as typeof data;
-      console.warn(`[SceneRender] Scene ${scene.id} used Gemini's direct HTML fallback.`);
     }
 
     if (!data?.html) {
       throw new Error(data?.error || "AI scene HTML generation returned no HTML");
     }
+
+    // Persist HTML immediately before critique/render so no crash ever wastes a successful Gemini call.
+    await this.saveCachedSceneHtml(scene.id, data.html, data.soundEvents);
 
     let finalHtml = data.html;
     if (process.env.SCENE_VISUAL_CRITIQUE !== "0") {
@@ -639,35 +714,41 @@ export class ClipsRenderService {
         runtimeErrors: sheet.runtimeErrors,
       };
 
-      // Step 1: separate Flash-Lite critique call (does not consume a Flash fix slot).
-      const critiqueResp = await this.callSceneHtmlApi(`${this.jobId}/${scene.id}/critique`, {
-        ...basePayload,
-        mode: "critique",
-      });
-      if (!critiqueResp.ok) {
-        console.warn(`[SceneRender] Visual critique skipped for ${scene.id} (HTTP ${critiqueResp.status}); using initial HTML.`);
-        return initialHtml;
-      }
-      const critiqueData = await critiqueResp.json() as { critique?: string; needsFix?: boolean };
-      if (!critiqueData.needsFix || !critiqueData.critique) {
-        console.error(`ℹ️ Visual critique for scene ${scene.id}: passed, no Flash fix spent.`);
-        return initialHtml;
-      }
-
-      // Step 2: reserve a shared Flash fix slot only when critique actually requests a rewrite.
-      reserved = await this.reserveVisualFixSlot(maxFixes);
-      if (!reserved) {
-        console.error(`ℹ️ Visual critique for scene ${scene.id}: fix skipped (cap ${maxFixes} reached).`);
-        return initialHtml;
+      // Step 1: skip Flash-Lite critique when a runtime JS error already demands a direct repair.
+      const hasRuntimeError = sheet.runtimeErrors.length > 0;
+      let critiqueText = "";
+      if (hasRuntimeError) {
+        critiqueText = `Fix these runtime JS errors without changing the visual concept:\n${sheet.runtimeErrors.join("\n")}`;
+        console.warn(`[SceneRender] Runtime JS error detected for ${scene.id} (${sheet.runtimeErrors[0]}); bypassing critique and cosmetic fix cap.`);
+      } else {
+        const critiqueResp = await this.callSceneHtmlApi(`${this.jobId}/${scene.id}/critique`, {
+          ...basePayload,
+          mode: "critique",
+        }, 0);
+        if (!critiqueResp.ok) {
+          console.warn(`[SceneRender] Visual critique skipped for ${scene.id} (HTTP ${critiqueResp.status}); using initial HTML.`);
+          return initialHtml;
+        }
+        const critiqueData = await critiqueResp.json() as { critique?: string; needsFix?: boolean };
+        if (!critiqueData.needsFix || !critiqueData.critique) {
+          console.error(`ℹ️ Visual critique for scene ${scene.id}: passed, no Flash fix spent.`);
+          return initialHtml;
+        }
+        critiqueText = critiqueData.critique;
+        reserved = await this.reserveVisualFixSlot(maxFixes);
+        if (!reserved) {
+          console.error(`ℹ️ Visual critique for scene ${scene.id}: fix skipped (cap ${maxFixes} reached).`);
+          return initialHtml;
+        }
       }
 
       const fixResp = await this.callSceneHtmlApi(`${this.jobId}/${scene.id}/fix`, {
         ...basePayload,
         mode: "fix",
         html: initialHtml,
-        critique: critiqueData.critique,
+        critique: critiqueText,
         soundEvents,
-      });
+      }, 0);
       if (!fixResp.ok) {
         console.warn(`[SceneRender] Visual fix skipped for ${scene.id} (HTTP ${fixResp.status}); using initial HTML.`);
         return initialHtml;
@@ -688,6 +769,10 @@ export class ClipsRenderService {
         console.warn(`[SceneRender] Visual fix introduced JS error for ${scene.id} (${check.runtimeErrors[0]}); keeping initial HTML.`);
         return initialHtml;
       }
+      if (hasRuntimeError && check.runtimeErrors.length > 0) {
+        console.warn(`[SceneRender] Runtime JS error still present after fix for ${scene.id} (${check.runtimeErrors[0]}).`);
+      }
+      await this.saveCachedSceneHtml(scene.id, fixed.html, soundEvents);
       console.error(`✨ Visual critique + fix applied for scene ${scene.id}.`);
       return fixed.html;
     } catch (err) {
