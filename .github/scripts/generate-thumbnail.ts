@@ -5,6 +5,7 @@
 
 import { classifyPipelineError } from '../../shared/progress/error-classifier';
 import { normalizeVideoFormat, type VideoFormat } from '../../shared/services/content-formats';
+import Redis from 'ioredis';
 import {
     closeProgressTracker,
     getProgressTracker,
@@ -30,9 +31,40 @@ interface ScriptData {
 
 async function generateThumbnail(videoId: string, scriptData: string) {
     const data: ScriptData = JSON.parse(scriptData);
+    const tracker = getProgressTracker();
+
+    if (process.env.REUSE_RUN_ID && process.env.REDIS_URL) {
+        const reuseRunId = process.env.REUSE_RUN_ID.trim();
+        const redis = new Redis(process.env.REDIS_URL);
+        try {
+            const [savedVideoId, savedThumb] = await redis.hmget(
+                `pipeline:run:${reuseRunId}:meta`,
+                'videoId',
+                'thumbnailUrl'
+            );
+            if (savedThumb && (!savedVideoId || savedVideoId === videoId)) {
+                console.error(`♻️ Reusing saved thumbnail from run ${reuseRunId}: ${savedThumb}`);
+                await setMetadata({ thumbnailUrl: savedThumb });
+                await tracker?.saveCheckpoint('generateThumbnail', 'primary', { url: savedThumb });
+                await tracker?.updateStage('generateThumbnail', {
+                    status: 'success',
+                    measurability: 'partial',
+                    verifiedPct: 100,
+                    completedUnits: 6,
+                    totalUnits: 6,
+                    currentPhase: 'complete',
+                    currentActivity: `Reused thumbnail from run ${reuseRunId}`,
+                }, { force: true });
+                console.log(`thumbnail_url=${Buffer.from(savedThumb).toString('hex')}`);
+                return { thumbnailUrl: savedThumb };
+            }
+        } finally {
+            await redis.quit();
+        }
+    }
+
     console.error(`🖼️ Generating Ask Studio quality thumbnail for: ${data.script.title}`);
 
-    const tracker = getProgressTracker();
     let currentActivity = 'Preparing thumbnail composer...';
     const stopHeartbeat = tracker?.startStageHeartbeat('generateThumbnail', () => currentActivity);
     const stageStartMs = Date.now();

@@ -41,6 +41,7 @@ interface VideoScript {
     description: string;
     tags: string[];
     narration: string;
+    format?: VideoFormat;
     scenes: Array<{
         id: string;
         narration: string;
@@ -90,6 +91,67 @@ async function generateScript(customIdea?: string): Promise<{
     let researchKeys: string[] | undefined = undefined;
     let curiosityAngle: string | undefined = undefined;
     let suggestedAngles: string[] | undefined = undefined;
+
+    if (process.env.REUSE_RUN_ID && process.env.REDIS_URL) {
+        const reuseRunId = process.env.REUSE_RUN_ID.trim();
+        const redis = new Redis(process.env.REDIS_URL);
+        try {
+            const meta = await redis.hgetall(`pipeline:run:${reuseRunId}:meta`);
+            if (!meta?.videoId || !meta?.scriptData) {
+                throw new Error(`REUSE_RUN_ID=${reuseRunId} is missing videoId or scriptData in pipeline:run:${reuseRunId}:meta`);
+            }
+            const reusedScript = JSON.parse(meta.scriptData) as VideoScript;
+            const reusedFormat = (meta.format || reusedScript.format || 'standalone') as VideoFormat;
+            const reusedContentType = (meta.contentType === 'series' || meta.contentType === 'format' || meta.contentType === 'standalone'
+                ? meta.contentType
+                : 'standalone') as ContentBucket;
+            const reusedSeriesContext = process.env.REUSE_SERIES_CONTEXT?.trim()
+                ? JSON.parse(process.env.REUSE_SERIES_CONTEXT.trim())
+                : (meta.seriesContext ? JSON.parse(meta.seriesContext) : undefined);
+            const reusedSourceUrls = meta.sourceUrls ? JSON.parse(meta.sourceUrls) as string[] : undefined;
+            const reusedDossier = meta.evidenceDossier ? JSON.parse(meta.evidenceDossier) as EvidenceSource[] : undefined;
+            const reusedResearchKeys = meta.researchKeys ? JSON.parse(meta.researchKeys) as string[] : undefined;
+
+            await setMetadata({
+                videoId: meta.videoId,
+                videoTitle: reusedScript.title,
+                description: reusedScript.description || '',
+                scriptData: meta.scriptData,
+                expectedScenes: String(reusedScript.scenes?.length || 0),
+                expectedShorts: String(reusedScript.shorts?.length || 0),
+                format: reusedFormat,
+                contentType: reusedSeriesContext ? 'series' : reusedContentType,
+                ...(reusedSeriesContext ? { seriesContext: JSON.stringify(reusedSeriesContext) } : {}),
+                ...(reusedSourceUrls?.length ? { sourceUrls: JSON.stringify(reusedSourceUrls) } : {}),
+                ...(reusedDossier?.length ? { evidenceDossier: JSON.stringify(reusedDossier) } : {}),
+                ...(reusedResearchKeys?.length ? { researchKeys: JSON.stringify(reusedResearchKeys) } : {}),
+            });
+            await setJobStatus('generateScript', 'success');
+            await getProgressTracker()?.updateStage('generateScript', {
+                status: 'success',
+                measurability: 'opaque',
+                verifiedPct: 100,
+                completedUnits: 1,
+                totalUnits: 1,
+                currentPhase: 'complete',
+                currentActivity: `Reused script from run ${reuseRunId}: "${reusedScript.title}"`,
+                staleAfterMs: 320_000,
+            }, { force: true });
+            console.error(`♻️ Reused saved script from run ${reuseRunId} (${meta.videoId}): "${reusedScript.title}"`);
+            return {
+                videoId: meta.videoId,
+                script: reusedScript,
+                ...(reusedSeriesContext ? { seriesContext: reusedSeriesContext } : {}),
+                format: reusedFormat,
+                contentType: reusedSeriesContext ? 'series' : reusedContentType,
+                ...(reusedSourceUrls?.length ? { sourceUrls: reusedSourceUrls } : {}),
+                ...(reusedDossier?.length ? { evidenceDossier: reusedDossier } : {}),
+                ...(reusedResearchKeys?.length ? { researchKeys: reusedResearchKeys } : {}),
+            };
+        } finally {
+            await redis.quit();
+        }
+    }
 
     if (customIdea) {
         // Use custom idea from workflow input
@@ -283,6 +345,10 @@ async function generateScript(customIdea?: string): Promise<{
             expectedShorts: String(expectedShorts),
             format,
             contentType,
+            ...(seriesContext ? { seriesContext: JSON.stringify(seriesContext) } : {}),
+            ...(sourceUrls?.length ? { sourceUrls: JSON.stringify(sourceUrls) } : {}),
+            ...(compactDossier?.length ? { evidenceDossier: JSON.stringify(compactDossier) } : {}),
+            ...(researchKeys?.length ? { researchKeys: JSON.stringify(researchKeys) } : {}),
         });
         await setJobStatus('generateScript', 'success');
         await tracker?.updateStage('generateScript', {
