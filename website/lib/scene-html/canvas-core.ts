@@ -18,7 +18,7 @@ export const CANVAS_CORE_API_DOC = `Pre-existing globals in this blank Canvas 2D
   - C.finish(t, {vignette=0.38,grain=0.020}) — call LAST on every frame.
 Fonts embedded offline: "Inter" (400, 700) and "JetBrains Mono" (500).
 Typography is hard-locked matte (zero shadowBlur allowed on fillText/strokeText).
-Unit safety: never multiply pixel radii by a px/unit perspective scale factor.`;
+Unit safety: never multiply pixel radii by a px/unit perspective scale factor. Do NOT redefine hexToRgb, hexRgba, mixHex, shadeHex, clamp, lerp, or seg — use C.* directly.`;
 
 export const CANVAS_CORE_JS = `(function (global) {
   'use strict';
@@ -44,6 +44,57 @@ export const CANVAS_CORE_JS = `(function (global) {
       this.shadowBlur = sb;
       return r;
     };
+    // Guard floating-point negative radii (e.g. -1.77e-15) from aborting long renders.
+    if (typeof proto.arc === 'function') {
+      var origArc = proto.arc;
+      proto.arc = function (x, y, radius, startAngle, endAngle, ccw) {
+        if (!Number.isFinite(x) || !Number.isFinite(y)) return;
+        return origArc.call(this, x, y, Math.max(0, Number(radius) || 0), startAngle, endAngle, ccw);
+      };
+    }
+    if (typeof proto.ellipse === 'function') {
+      var origEllipse = proto.ellipse;
+      proto.ellipse = function (x, y, rx, ry, rot, startAngle, endAngle, ccw) {
+        if (!Number.isFinite(x) || !Number.isFinite(y)) return;
+        return origEllipse.call(this, x, y, Math.max(0, Number(rx) || 0), Math.max(0, Number(ry) || 0), rot, startAngle, endAngle, ccw);
+      };
+    }
+    if (typeof proto.roundRect === 'function') {
+      var origRoundRect = proto.roundRect;
+      proto.roundRect = function (x, y, w, h, radii) {
+        var safeRadii = Array.isArray(radii)
+          ? radii.map(function (v) { return typeof v === 'number' ? Math.max(0, v) : v; })
+          : typeof radii === 'number' ? Math.max(0, radii) : radii;
+        return origRoundRect.call(this, x, y, w, h, safeRadii);
+      };
+    }
+    if (typeof proto.createRadialGradient === 'function') {
+      var origRadial = proto.createRadialGradient;
+      proto.createRadialGradient = function (x0, y0, r0, x1, y1, r1) {
+        if (![x0, y0, r0, x1, y1, r1].every(Number.isFinite)) {
+          return { addColorStop: function () {} };
+        }
+        return origRadial.call(this, x0, y0, Math.max(0, r0), x1, y1, Math.max(0, r1));
+      };
+    }
+    if (typeof proto.createLinearGradient === 'function') {
+      var origLinear = proto.createLinearGradient;
+      proto.createLinearGradient = function (x0, y0, x1, y1) {
+        if (![x0, y0, x1, y1].every(Number.isFinite)) {
+          return { addColorStop: function () {} };
+        }
+        return origLinear.call(this, x0, y0, x1, y1);
+      };
+    }
+    if (typeof proto.setLineDash === 'function') {
+      var origSetLineDash = proto.setLineDash;
+      proto.setLineDash = function (segments) {
+        try {
+          var safe = Array.isArray(segments) ? segments.map(function (v) { return Math.max(0, Number(v) || 0); }) : segments;
+          return origSetLineDash.call(this, safe);
+        } catch (_) {}
+      };
+    }
   }
 
   var clamp = function (v, a, b) {

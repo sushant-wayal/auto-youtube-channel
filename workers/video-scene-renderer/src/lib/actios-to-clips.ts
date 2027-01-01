@@ -729,7 +729,7 @@ export class ClipsRenderService {
         const critiqueResp = await this.callSceneHtmlApi(`${this.jobId}/${scene.id}/critique`, {
           ...basePayload,
           mode: "critique",
-        }, 0);
+        }, 1);
         if (!critiqueResp.ok) {
           console.warn(`[SceneRender] Visual critique skipped for ${scene.id} (HTTP ${critiqueResp.status}); using initial HTML.`);
           return initialHtml;
@@ -753,7 +753,7 @@ export class ClipsRenderService {
         html: initialHtml,
         critique: critiqueText,
         soundEvents,
-      }, 0);
+      }, 1);
       if (!fixResp.ok) {
         console.warn(`[SceneRender] Visual fix skipped for ${scene.id} (HTTP ${fixResp.status}); using initial HTML.`);
         return initialHtml;

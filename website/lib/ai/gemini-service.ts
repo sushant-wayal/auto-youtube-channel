@@ -1,3 +1,4 @@
+import { createHash } from "crypto";
 import GeminiClient from "./gemini-client";
 import {
     filterHealthyModels,
@@ -49,10 +50,19 @@ const DEFAULT_CANDIDATE_MODELS = [
 class GeminiService {
     private genAI: GoogleGenAI;
     private rateLimitProjectId: string;
+    private quotaBucketId: string;
 
     constructor(options: GeminiServiceOptions = {}) {
+        let resolvedApiKey = options.apiKey || "";
+        if (!resolvedApiKey) {
+            try {
+                resolvedApiKey = GeminiClient.getInstance().getApiKey();
+            } catch {
+                resolvedApiKey = "";
+            }
+        }
         if (options.apiKey || options.manageRetriesExternally) {
-            const apiKey = options.apiKey || GeminiClient.getInstance().getApiKey();
+            const apiKey = resolvedApiKey || GeminiClient.getInstance().getApiKey();
             this.genAI = new GoogleGenAIClient({
                 apiKey,
                 apiVersion: "v1alpha",
@@ -70,6 +80,11 @@ class GeminiService {
             : process.env.GEMINI_PROJECT_ID;
 
         this.rateLimitProjectId = options.projectId || defaultProjectId || "shared-default";
+        // Fingerprint the active API key so rotating to a fresh project immediately gets a clean Redis quota bucket.
+        const keyFingerprint = resolvedApiKey
+            ? createHash("sha256").update(resolvedApiKey).digest("hex").slice(0, 12)
+            : "default";
+        this.quotaBucketId = `${this.rateLimitProjectId}:${keyFingerprint}`;
     }
 
     /**
@@ -95,7 +110,7 @@ class GeminiService {
 
         if (baseCandidates.length === 0) baseCandidates.push("gemini-3.8-flash");
 
-        const health = await filterHealthyModels(this.rateLimitProjectId, baseCandidates);
+        const health = await filterHealthyModels(this.quotaBucketId, baseCandidates);
         if (health.allExhausted) {
             throw new Error(
                 `DAILY_QUOTA_EXHAUSTED: All configured Gemini models (${baseCandidates.join(", ")}) hit their daily quota for project ${this.rateLimitProjectId}`
@@ -240,7 +255,7 @@ class GeminiService {
                 const retryDelayMatch = errStr.match(/"retrydelay"\s*:\s*"(\d+)s"/i);
                 const retryDelaySec = retryDelayMatch ? Number(retryDelayMatch[1]) : undefined;
                 if (isDailyQuota) {
-                    await markModelExhausted(this.rateLimitProjectId, modelName, retryDelaySec);
+                    await markModelExhausted(this.quotaBucketId, modelName, retryDelaySec);
                 } else if (
                     normalizedStatus === 503 ||
                     normalizedStatus === 504 ||

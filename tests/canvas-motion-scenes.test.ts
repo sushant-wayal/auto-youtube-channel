@@ -27,14 +27,23 @@ const fakeCtx = {
   fillText() { shadowBlurLog.push(this.shadowBlur); },
   strokeText() { shadowBlurLog.push(this.shadowBlur); },
   save() {}, restore() {}, translate() {}, rotate() {}, scale() {},
-  fillRect() {}, clearRect() {}, beginPath() {}, arc() {}, fill() {}, stroke() {}, moveTo() {}, lineTo() {},
-  createRadialGradient() { return { addColorStop() {} }; },
+  fillRect() {}, clearRect() {}, beginPath() {}, fill() {}, stroke() {}, moveTo() {}, lineTo() {},
+  arc(...args: any[]) { arcRadii.push(args[2]); },
+  ellipse(...args: any[]) { ellipseRadii.push([args[2], args[3]]); },
+  roundRect(...args: any[]) { roundRectRadii.push(args[4]); },
+  createRadialGradient(...args: any[]) { radialRadii.push([args[2], args[5]]); return { addColorStop() {} }; },
+  createLinearGradient() { return { addColorStop() {} }; },
+  setLineDash() {},
   createImageData(w: number, h: number) { return { data: new Uint8ClampedArray(w * h * 4) }; },
   putImageData() {}, drawImage() {}, createPattern() { return {}; },
   measureText(s: string) { return { width: s.length * 10 }; },
   setTransform(...args: number[]) { transforms.push(args); },
 };
 const transforms: number[][] = [];
+const arcRadii: number[] = [];
+const ellipseRadii: number[][] = [];
+const roundRectRadii: any[] = [];
+const radialRadii: number[][] = [];
 function FakeCtor() {}
 (FakeCtor as any).prototype = fakeCtx;
 const sandbox: any = {
@@ -58,6 +67,29 @@ assert.equal(typeof sandbox.shadeHex, "function", "shadeHex must be exposed glob
 assert.equal(typeof sandbox.clamp, "function", "clamp must be exposed globally");
 assert.equal(typeof sandbox.lerp, "function", "lerp must be exposed globally");
 assert.equal(typeof sandbox.hexRgba, "function", "hexRgba must be exposed globally");
+
+// Negative floating-point radii (e.g. -1.77e-15) must clamp to 0 instead of aborting long renders.
+(fakeCtx as any).arc(10, 10, -1.77636e-15, 0, Math.PI * 2);
+(fakeCtx as any).ellipse(10, 10, -0.5, 4, 0, 0, Math.PI * 2);
+(fakeCtx as any).roundRect(0, 0, 100, 50, [-2, 6, -0.01, 4]);
+assert.deepEqual(arcRadii, [0]);
+assert.deepEqual(ellipseRadii, [[0, 4]]);
+assert.deepEqual(roundRectRadii, [[0, 6, 0, 4]]);
+(fakeCtx as any).createRadialGradient(0, 0, -2, 0, 0, 10);
+const safeGrad = (fakeCtx as any).createRadialGradient(NaN, 0, 1, 0, 0, 10);
+assert.deepEqual(radialRadii, [[0, 10]]);
+assert.equal(typeof safeGrad.addColorStop, "function");
+
+// Inline AI hexToRgb(undefined) is null-guarded in sanitizeGeneratedHtml (and idempotent).
+const guardedOnce = sanitizeGeneratedHtml(`<!DOCTYPE html><html><body><script>function hexToRgb(h) { return h.replace('#',''); }</script></body></html>`, { isShort: false, duration: 5 });
+const guardedTwice = sanitizeGeneratedHtml(guardedOnce, { isShort: false, duration: 5 });
+const guardMatches = guardedTwice.match(/if \(h == null\)/g)?.length ?? 0;
+assert.equal(guardMatches, 1, "hexToRgb null-guard must be injected once (idempotent)");
+const hexMatch = guardedTwice.match(/function hexToRgb\(h\) \{[^}]*\}/);
+assert.ok(hexMatch);
+const hexSandbox: any = {};
+vm.runInNewContext(`${hexMatch[0]}; result = hexToRgb(undefined);`, hexSandbox);
+assert.equal(hexSandbox.result, "38bdf8");
 
 // Screen-space headline lock resets camera transform even inside C.withCamera.
 transforms.length = 0;

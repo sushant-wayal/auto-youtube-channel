@@ -866,6 +866,12 @@ export function sanitizeGeneratedHtml(
     .replace(/\bWebSocket\b/g, "BlockedWebSocket")
     .replace(/\bEventSource\b/g, "BlockedEventSource");
 
+  // Null-guard AI-defined hexToRgb/hexRgba helpers so undefined inputs never throw on .replace() (idempotent).
+  html = html.replace(
+    /\bfunction\s+(hexToRgb|hexRgba)\s*\(\s*([A-Za-z_$][\w$]*)([^)]*)\)\s*\{(?!\s*if\s*\(\s*\2\s*==\s*null\s*\))/g,
+    (m, _fn: string, param: string) => `${m} if (${param} == null) ${param} = "#38bdf8"; else ${param} = String(${param});`,
+  );
+
   // Ensure the body has a single root #app container so that multiple elements (header, center visual, footer)
   // are never orphaned, misaligned, or split when scaled.
   if (!/<div\b[^>]*id=["']app["']/i.test(html) && /<body\b[^>]*>([\s\S]*?)<\/body>/i.test(html)) {
