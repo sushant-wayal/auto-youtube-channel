@@ -225,7 +225,8 @@ Be specific and data-driven. Focus on actionable insights.`;
         analytics: YouTubeAnalytics[],
         count: number = 10,
         trendingSignals?: TrendingSignals,
-        historicalTitles?: string[]
+        historicalTitles?: string[],
+        feedbackContext?: string
     ): Promise<TopicIdea[]> {
         console.error(`🎯 Generating ${count} topic ideas with Gemini AI...`);
 
@@ -238,12 +239,16 @@ Be specific and data-driven. Focus on actionable insights.`;
             ? `\nEXTERNAL TRENDING SIGNALS (use these to make ideas timely and topical):\n${formatTrendingSignalsForPrompt(trendingSignals)}`
             : '';
 
+        const feedbackSection = feedbackContext?.trim()
+            ? `\nSELF-LEARNING FEEDBACK PLAYBOOK (lean into winning angles/formats and address viewer critiques):\n${feedbackContext.trim().slice(0, 900)}\n`
+            : '';
+
         const strategy = getGenreStrategy();
 
         const prompt = `${strategy.persona}
 
 CHANNEL INSIGHTS:
-${channelInsights}
+${channelInsights}${feedbackSection}
 
 ALL PREVIOUS VIDEOS PUBLISHED ON THIS CHANNEL (LAST 9-10 MONTHS - STRICTLY DO NOT REPEAT OR RESPIN ANY OF THESE TOPICS):
 ${allTitles.slice(0, 100).map((t, i) => `${i + 1}. ${t}`).join('\n')}${trendingSection}

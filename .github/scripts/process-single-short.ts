@@ -19,6 +19,7 @@ import {
 } from '../../shared/services/instagram-reels-service';
 import type { SubstepProgress } from '../../shared/progress/types';
 import { loadSceneTimings } from '../../shared/services/scene-timings-store';
+import { recordVideoFeedbackMeta } from '../../shared/services/feedback-loop';
 import { closeProgressTracker, getProgressTracker } from './utils/status-updater';
 
 function getPublishTimeFromISTTime(timeIST: string, dayOffset: number = 0): string {
@@ -555,8 +556,16 @@ async function processSingleShort(videoId: string, shortIndex: number, scriptDat
 
             Object.assign(result, instagramMeta);
             await saveOrUpdateShortInRedis(redis, videoId, result);
+            await recordVideoFeedbackMeta(redis, youtubeId, {
+                kind: 'short',
+                videoId,
+                shortId,
+                hookStyle: short.hookStyle || 'unknown',
+                hook,
+                ts: Date.now(),
+            });
             await redis.quit();
-            console.error(`✅ Short ${shortIndex} result stored in Redis`);
+            console.error(`✅ Short ${shortIndex} result & hook-style feedback meta stored in Redis`);
         } catch (redisErr) {
             console.error(`⚠️  Could not store short result or Instagram queue item in Redis (non-fatal):`, redisErr);
         }

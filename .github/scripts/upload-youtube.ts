@@ -31,12 +31,15 @@ import {
     BUCKET_HISTORY_LIST_KEY,
     markResearchUsed,
 } from '../../workers/idea-selector/src/lib/research-grounder';
+import { recordVideoFeedbackMeta } from '../../shared/services/feedback-loop';
 import Redis from 'ioredis';
 import fs from 'fs';
 
 interface ScriptData {
+    videoId?: string;
     format?: VideoFormat;
     contentType?: ContentBucket;
+    curiosityAngle?: string;
     sourceUrls?: string[];
     evidenceDossier?: EvidenceSource[];
     researchKeys?: string[];
@@ -45,6 +48,9 @@ interface ScriptData {
         title: string;
         description: string;
         tags: string[];
+        critiqueSummary?: {
+            weakest?: string;
+        };
         scenes: Array<{
             sceneTitle?: string;
             narration: string;
@@ -293,8 +299,20 @@ async function uploadVideo(videoUrl: string, scriptData: string, thumbnailUrl?: 
                 if (usedKeys.length > 0) {
                     await markResearchUsed(redis, usedKeys, nowMs);
                 }
+                await recordVideoFeedbackMeta(redis, result.videoId, {
+                    kind: 'long',
+                    videoId: data.videoId || result.videoId,
+                    format: resolvedFormat,
+                    contentType: resolvedBucket,
+                    ...(data.curiosityAngle ? { curiosityAngle: data.curiosityAngle } : {}),
+                    ...(sceneTitles?.length ? { sceneTitles } : {}),
+                    ...(sceneDurations?.length ? { sceneDurations } : {}),
+                    introDurationSec: hasIntro ? config.branding.introDurationSec : 0,
+                    ...(data.script.critiqueSummary?.weakest ? { weakestCritique: data.script.critiqueSummary.weakest } : {}),
+                    ts: nowMs,
+                });
                 await redis.quit();
-                console.error(`⚖️ Recorded publish bucket [${resolvedBucket}:${resolvedFormat}] & refreshed ${usedKeys.length} research cooldown key(s).`);
+                console.error(`⚖️ Recorded publish bucket [${resolvedBucket}:${resolvedFormat}], feedback meta & refreshed ${usedKeys.length} research cooldown key(s).`);
             } catch (histErr) {
                 console.warn('⚠️ Failed to record bucket history / research cooldown (non-fatal):', histErr);
             }

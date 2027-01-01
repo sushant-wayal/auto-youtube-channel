@@ -38,6 +38,18 @@ import {
     pickNextBalancedBucket,
 } from '../../shared/services/content-formats';
 import { SeriesManager } from '../../shared/services/series-manager';
+import {
+    FeedbackPlaybook,
+    buildScriptLessonsText,
+    buildVisualLessonsText,
+    composeCombinedScriptFeedback,
+    computeTrends,
+    loadSceneFeedbackEvents,
+    loadScriptCritiqueEvents,
+    loadVideoFeedbackMetaMap,
+    sanitizeViewerCritique,
+    saveFeedbackPlaybook,
+} from '../../shared/services/feedback-loop';
 import { classifyPipelineError } from '../../shared/progress/error-classifier';
 import {
     closeProgressTracker,
@@ -155,17 +167,23 @@ async function checkQueueAndPopulate(): Promise<void> {
             console.error(`⚠️ Series performance audit non-critical error:`, auditErr);
         }
 
-        // 1b. Refresh retention feedback summary + gather historical titles for dedupe (non-fatal)
+        // 1b. Refresh self-learning feedback playbook + gather historical titles for dedupe (non-fatal)
         let historicalTitles: string[] = [];
-        if (process.env.YT_REFRESH_TOKEN && process.env.YT_CLIENT_ID && process.env.YT_CLIENT_SECRET) {
-            try {
+        let feedbackContext = '';
+        try {
+            let retentionSummaryText = '';
+            let retentionSummary: ReturnType<typeof buildRetentionFeedbackSummary> | null = null;
+            if (process.env.YT_REFRESH_TOKEN && process.env.YT_CLIENT_ID && process.env.YT_CLIENT_SECRET) {
                 const yt = new YouTubeDataService();
                 const recent = await yt.fetchRecentVideos(120, 300);
                 historicalTitles = recent.filter(v => !v.isShort).map(v => v.title);
                 const stats = await yt.fetchVideoAnalytics(recent.slice(0, 30), 60);
+                const eligibleStats = stats.filter(st => st.views >= 50);
+                const metaMap = await loadVideoFeedbackMetaMap(redis, eligibleStats.map(s => s.videoId)).catch(() => ({}));
                 const inputs = [];
-                for (const s of stats.filter(st => st.views >= 50).slice(0, 10)) {
-                    const curve = await yt.fetchRetentionCurve(s.videoId, 60);
+                for (const s of eligibleStats.slice(0, 14)) {
+                    const meta = metaMap[s.videoId];
+                    const curve = s.isShort ? [] : await yt.fetchRetentionCurve(s.videoId, 60);
                     inputs.push({
                         videoId: s.videoId,
                         title: s.title,
@@ -173,16 +191,85 @@ async function checkQueueAndPopulate(): Promise<void> {
                         isShort: s.isShort,
                         averageViewPercentage: s.averageViewPercentage,
                         curve,
+                        hookStyle: meta?.hookStyle,
+                        format: meta?.format,
+                        curiosityAngle: meta?.curiosityAngle,
+                        sceneTitles: meta?.sceneTitles,
+                        sceneDurations: meta?.sceneDurations,
+                        introOffsetSec: meta?.introDurationSec,
+                        weakestCritique: meta?.weakestCritique,
                     });
                 }
-                const summary = buildRetentionFeedbackSummary(inputs, 50);
-                if (summary.text) {
-                    await redis.set('analytics:retention_feedback_summary', summary.text, 'EX', 60 * 60 * 24 * 7);
-                    console.error(`📈 Updated retention feedback summary (${summary.analyzedCount} videos, skipped ${summary.skippedLowViewsCount} low-view).`);
-                }
-            } catch (retErr) {
-                console.warn('⚠️ Retention feedback/history refresh skipped (non-fatal):', retErr);
+                // Preserve skipped low-view count by passing placeholders below threshold.
+                const lowViewSkipped = stats.filter(st => st.views < 50).map(s => ({
+                    videoId: s.videoId,
+                    title: s.title,
+                    views: s.views,
+                    isShort: s.isShort,
+                    averageViewPercentage: s.averageViewPercentage,
+                    curve: [],
+                }));
+                retentionSummary = buildRetentionFeedbackSummary([...inputs, ...lowViewSkipped], 50);
+                retentionSummaryText = retentionSummary.text;
             }
+
+            const [sceneEvents, scriptCritiques, rawComments] = await Promise.all([
+                loadSceneFeedbackEvents(redis, 120).catch(() => []),
+                loadScriptCritiqueEvents(redis, 30).catch(() => []),
+                redis.lrange('comments:reply_history', 0, 29).catch(() => [] as string[]),
+            ]);
+
+            const viewerCritiques: string[] = [];
+            for (const raw of rawComments) {
+                try {
+                    const entry = JSON.parse(raw);
+                    if (entry?.category === 'critique' && typeof entry.commentText === 'string') {
+                        const cleaned = sanitizeViewerCritique(entry.commentText);
+                        if (cleaned) viewerCritiques.push(cleaned);
+                    }
+                } catch {}
+                if (viewerCritiques.length >= 2) break;
+            }
+
+            const visualLessonsText = buildVisualLessonsText(sceneEvents, 650);
+            const scriptLessonsText = buildScriptLessonsText(scriptCritiques, 650);
+            const trends = computeTrends(sceneEvents, scriptCritiques);
+
+            const playbook: FeedbackPlaybook = {
+                updatedAt: new Date().toISOString(),
+                retentionSummaryText,
+                worstDropZone: retentionSummary?.worstDropZone,
+                worstScenePattern: retentionSummary?.worstScenePattern,
+                bestHookStyle: retentionSummary?.bestHookStyle,
+                worstHookStyle: retentionSummary?.worstHookStyle,
+                hookStyleStats: retentionSummary?.hookStyleStats,
+                bestFormat: retentionSummary?.bestFormat,
+                worstFormat: retentionSummary?.worstFormat,
+                formatStats: retentionSummary?.formatStats,
+                bestAngle: retentionSummary?.bestAngle,
+                worstAngle: retentionSummary?.worstAngle,
+                angleStats: retentionSummary?.angleStats,
+                scriptLessonsText,
+                visualLessonsText,
+                viewerCritiques,
+                trends,
+            };
+            await saveFeedbackPlaybook(redis, playbook);
+            feedbackContext = composeCombinedScriptFeedback({
+                retentionSummaryText,
+                scriptLessonsText,
+                viewerCritiques,
+                maxChars: 900,
+            });
+            console.error(
+                `🧠 [FeedbackLoop] Playbook updated: analyzed=${retentionSummary?.analyzedCount || 0} videos ` +
+                `(skipped ${retentionSummary?.skippedLowViewsCount || 0} low-view), ` +
+                `scenes=${trends.sceneSamples} (recent score=${trends.sceneAvgScoreRecent ?? 'n/a'} vs earlier=${trends.sceneAvgScoreEarlier ?? 'n/a'}, fixRate=${trends.sceneNeedsFixRateRecent ?? 'n/a'}), ` +
+                `scripts=${trends.scriptSamples} (recent=${trends.scriptAvgScoreRecent ?? 'n/a'} vs earlier=${trends.scriptAvgScoreEarlier ?? 'n/a'}), ` +
+                `viewerCritiques=${viewerCritiques.length}.`
+            );
+        } catch (retErr) {
+            console.warn('⚠️ Feedback playbook refresh skipped (non-fatal):', retErr);
         }
 
         // 2. Evaluate if a new series should be auto-initiated by AI Strategist (strictly throttled)
@@ -367,7 +454,7 @@ async function checkQueueAndPopulate(): Promise<void> {
 
             // bucket === 'standalone'
             const cleanQueueTopics = queuedItems.map(i => i.topic).filter(Boolean);
-            const result = await runIdeaSelector({ existingQueueIdeas: cleanQueueTopics });
+            const result = await runIdeaSelector({ existingQueueIdeas: cleanQueueTopics, feedbackContext });
             if (!result.success || !result.selectedTopic) {
                 console.error('⚠️ Idea selector did not return a valid topic, stopping replenishment');
                 exhaustedBuckets.add('standalone');

@@ -32,6 +32,7 @@ interface IdeaSelectorResult {
 
 interface IdeaSelectorOptions {
     existingQueueIdeas?: string[]; // Ideas already in the queue to avoid duplicates
+    feedbackContext?: string;      // Distilled self-learning playbook (retention, critiques, winning angles)
 }
 
 async function runIdeaSelector(options: IdeaSelectorOptions = {}): Promise<IdeaSelectorResult> {
@@ -100,7 +101,8 @@ async function runIdeaSelector(options: IdeaSelectorOptions = {}): Promise<IdeaS
             analytics,
             15,
             trendingSignals,
-            historicalLongFormTitles
+            historicalLongFormTitles,
+            options.feedbackContext
         );
 
         console.error(`   Generated ${rawIdeas.length} raw AI ideas`);

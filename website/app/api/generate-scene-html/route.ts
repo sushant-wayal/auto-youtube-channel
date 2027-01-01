@@ -49,6 +49,7 @@ export async function POST(request: NextRequest) {
       duration: typeof body.duration === "number" ? body.duration : undefined,
       wordTimings: sanitizeWordTimings(body.wordTimings),
       format: normalizeVideoFormat(typeof body.format === "string" ? body.format : undefined),
+      learnedLessons: typeof body.learnedLessons === "string" ? body.learnedLessons.slice(0, 800) : undefined,
     };
     const runtimeErrors = Array.isArray(body.runtimeErrors)
       ? body.runtimeErrors.filter((e: unknown): e is string => typeof e === "string").slice(0, 10)

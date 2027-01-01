@@ -11,8 +11,17 @@ import {
     VideoFormat,
     classifyQueueBucket,
     compactEvidenceDossier,
+    getFormatDefinition,
     parseQueueIdeaItem,
 } from '../../shared/services/content-formats';
+import {
+    FEEDBACK_KEYS,
+    buildScriptLessonsText,
+    composeCombinedScriptFeedback,
+    loadFeedbackPlaybook,
+    loadScriptCritiqueEvents,
+    recordScriptCritiqueEvent,
+} from '../../shared/services/feedback-loop';
 import fs from 'fs';
 import Redis from 'ioredis';
 import {
@@ -62,6 +71,17 @@ interface VideoScript {
             actions: any[];
         }>;
     }>;
+    critiqueSummary?: {
+        scores: {
+            hook: number;
+            clarity: number;
+            pacing: number;
+            originality: number;
+            technicalAccuracy: number;
+        };
+        weakest: string;
+        note: string;
+    };
 }
 
 async function generateScript(customIdea?: string): Promise<{
@@ -70,6 +90,7 @@ async function generateScript(customIdea?: string): Promise<{
     seriesContext?: any;
     format: VideoFormat;
     contentType: ContentBucket;
+    curiosityAngle?: string;
     sourceUrls?: string[];
     evidenceDossier?: EvidenceSource[];
     researchKeys?: string[];
@@ -164,13 +185,25 @@ async function generateScript(customIdea?: string): Promise<{
             
             const queueKey = 'video:ideas'; // TEST queue - separate from production
 
-            const [ideaRaw, reqNotesRaw, retentionRaw] = await Promise.all([
+            const [ideaRaw, reqNotesRaw, retentionRaw, pastCritiques, playbook] = await Promise.all([
                 redis.lpop(queueKey),
                 redis.get('settings:require_creator_notes'),
-                redis.get('analytics:retention_feedback_summary'),
+                redis.get(FEEDBACK_KEYS.LEGACY_RETENTION),
+                loadScriptCritiqueEvents(redis, 20).catch(() => []),
+                loadFeedbackPlaybook(redis).catch(() => null),
             ]);
             requireCreatorNotes = reqNotesRaw === 'true';
-            retentionFeedback = retentionRaw || undefined;
+            const scriptLessonsText = buildScriptLessonsText(pastCritiques, 650);
+            const combinedFeedback = composeCombinedScriptFeedback({
+                retentionSummaryText: playbook?.retentionSummaryText || retentionRaw || undefined,
+                scriptLessonsText: scriptLessonsText || playbook?.scriptLessonsText,
+                viewerCritiques: playbook?.viewerCritiques,
+                maxChars: 1500,
+            });
+            retentionFeedback = combinedFeedback || undefined;
+            if (combinedFeedback) {
+                console.error(`🧠 [FeedbackLoop] Injecting self-learning script feedback (${combinedFeedback.length} chars).`);
+            }
             poppedIdeaRaw = ideaRaw || undefined;
 
             if (ideaRaw) {
@@ -325,13 +358,31 @@ async function generateScript(customIdea?: string): Promise<{
         }));
         console.error(`✅ Generated ${sceneRenderMethod}-render script: "${data.script.title}" (${expectedScenes} scenes, ${expectedShorts} shorts)`);
 
-        if (process.env.REDIS_URL && hookStyles.length > 0) {
+        if (process.env.REDIS_URL && (hookStyles.length > 0 || data.script.critiqueSummary)) {
             try {
                 const redis = new Redis(process.env.REDIS_URL);
-                await redis.set(`pipeline:video:${videoId}:hook_styles`, JSON.stringify(hookStyles), 'EX', 60 * 60 * 24 * 30);
+                if (hookStyles.length > 0) {
+                    await redis.set(`pipeline:video:${videoId}:hook_styles`, JSON.stringify(hookStyles), 'EX', 60 * 60 * 24 * 30);
+                }
+                if (data.script.critiqueSummary?.scores) {
+                    const totalWords = (data.script.scenes || [])
+                        .map(s => (s.narration || '').trim().split(/\s+/).filter(Boolean).length)
+                        .reduce((a, b) => a + b, 0);
+                    await recordScriptCritiqueEvent(redis, {
+                        videoId,
+                        format,
+                        scores: data.script.critiqueSummary.scores,
+                        weakest: data.script.critiqueSummary.weakest || 'unknown',
+                        note: data.script.critiqueSummary.note || '',
+                        wordCount: totalWords,
+                        minWords: getFormatDefinition(format).minWords,
+                        ts: Date.now(),
+                    });
+                    console.error(`🧠 [FeedbackLoop] Logged script critique (weakest=${data.script.critiqueSummary.weakest}, words=${totalWords}/${getFormatDefinition(format).minWords}).`);
+                }
                 await redis.quit();
             } catch (err) {
-                console.warn('⚠️ Failed to store Shorts hook styles in Redis (non-fatal):', err);
+                console.warn('⚠️ Failed to store Shorts hook styles / script critique in Redis (non-fatal):', err);
             }
         }
 
@@ -368,6 +419,7 @@ async function generateScript(customIdea?: string): Promise<{
             seriesContext,
             format,
             contentType,
+            ...(curiosityAngle ? { curiosityAngle } : {}),
             ...(sourceUrls?.length ? { sourceUrls } : {}),
             ...(compactDossier?.length ? { evidenceDossier: compactDossier } : {}),
             ...(researchKeys?.length ? { researchKeys } : {}),

@@ -10,6 +10,14 @@ import CloudinaryService from '../../../../shared/services/cloudinary-service';
 import type { WordTiming } from '../../../../shared/services/scene-timings-store';
 import type { SoundEvent } from '../../../../workers/video-assembler/src/lib/assests/sfx-mixer';
 import type { VideoFormat } from '../../../../shared/services/content-formats';
+import {
+  buildVisualLessonsText,
+  extractSceneIssueTags,
+  loadSceneFeedbackEvents,
+  parseCritiqueMinScore,
+  recordSceneFeedbackEvent,
+  sanitizeErrorSignature,
+} from '../../../../shared/services/feedback-loop';
 
 export const SCENE_AUDIO_PAD_SECONDS = 0.05;
 
@@ -276,7 +284,7 @@ export class ClipsRenderService {
           let plannedSoundEvents: SoundEvent[] | undefined;
 
           if (this.renderMethod === "ai") {
-            const generated = await this.generateAiSceneHtml(scene, duration, i);
+            const generated = await this.generateAiSceneHtml(scene, duration, i, redis);
             html = this.isShort
               ? injectShortsCaptionsOverlay(generated.html, this.wordTimingsByScene?.[i])
               : generated.html;
@@ -519,7 +527,8 @@ export class ClipsRenderService {
   private async generateAiSceneHtml(
     scene: SceneIR,
     duration: number,
-    sceneIndex: number
+    sceneIndex: number,
+    redis?: Redis
   ): Promise<{ html: string; animationStopTime: number; soundEvents?: SoundEvent[] }> {
     // Reuse already-generated HTML from Redis so render/upload/critique errors never waste a Gemini call.
     const cachedHtml = await this.loadCachedSceneHtml(scene.id);
@@ -527,13 +536,26 @@ export class ClipsRenderService {
       console.error(`♻️ [SceneRender] Reusing cached HTML for ${scene.id} (0 Gemini calls spent).`);
       let finalHtml = cachedHtml.html;
       if (process.env.SCENE_VISUAL_CRITIQUE !== "0") {
-        finalHtml = await this.runVisualCritiqueFix(scene, duration, finalHtml, cachedHtml.soundEvents);
+        finalHtml = await this.runVisualCritiqueFix(scene, duration, finalHtml, cachedHtml.soundEvents, redis);
       }
       return {
         html: finalHtml,
         soundEvents: cachedHtml.soundEvents,
         animationStopTime: -1,
       };
+    }
+
+    let learnedLessons = "";
+    if (redis) {
+      try {
+        const pastEvents = await loadSceneFeedbackEvents(redis, 80);
+        learnedLessons = buildVisualLessonsText(pastEvents, 650);
+        if (learnedLessons) {
+          console.error(`🧠 [FeedbackLoop] Injecting ${learnedLessons.split('\n').length} learned visual rule(s) into ${scene.id}.`);
+        }
+      } catch {
+        // Non-fatal: proceed without learned lessons.
+      }
     }
 
     // One Vercel request = one Gemini call (300s hard timeout per request).
@@ -554,6 +576,7 @@ export class ClipsRenderService {
       isShort: this.isShort,
       allowEmptyNarration: true,
       ...(this.format ? { format: this.format } : {}),
+      ...(learnedLessons ? { learnedLessons } : {}),
     };
 
     await this.onProgress?.({
@@ -631,7 +654,7 @@ export class ClipsRenderService {
 
     let finalHtml = data.html;
     if (process.env.SCENE_VISUAL_CRITIQUE !== "0") {
-      finalHtml = await this.runVisualCritiqueFix(scene, duration, data.html, data.soundEvents);
+      finalHtml = await this.runVisualCritiqueFix(scene, duration, data.html, data.soundEvents, redis);
     }
 
     return {
@@ -690,12 +713,40 @@ export class ClipsRenderService {
     duration: number,
     initialHtml: string,
     soundEvents?: SoundEvent[],
+    redis?: Redis,
   ): Promise<string> {
     const width = this.isShort ? 1080 : 1920;
     const height = this.isShort ? 1920 : 1080;
     const parsedMax = Number(process.env.SCENE_MAX_VISUAL_FIXES);
     const maxFixes = Number.isFinite(parsedMax) && parsedMax >= 0 ? Math.floor(parsedMax) : 2;
     if (maxFixes <= 0) return initialHtml;
+
+    const recordEvent = async (opts: {
+      needsFix: boolean;
+      critique: string;
+      runtimeErrors: string[];
+      fixApplied: boolean;
+      fixReverted: boolean;
+    }) => {
+      if (!redis) return;
+      try {
+        await recordSceneFeedbackEvent(redis, {
+          videoId: this.jobId,
+          sceneId: scene.id,
+          isShort: this.isShort,
+          format: this.format,
+          needsFix: opts.needsFix,
+          minScore: parseCritiqueMinScore(opts.critique),
+          tags: extractSceneIssueTags(opts.critique, opts.runtimeErrors),
+          ...(opts.runtimeErrors[0] ? { runtimeError: sanitizeErrorSignature(opts.runtimeErrors[0]) } : {}),
+          fixApplied: opts.fixApplied,
+          fixReverted: opts.fixReverted,
+          ts: Date.now(),
+        });
+      } catch {
+        // Non-fatal: feedback telemetry must never fail rendering.
+      }
+    };
 
     let reserved = false;
     let keepSlot = false;
@@ -737,12 +788,14 @@ export class ClipsRenderService {
         const critiqueData = await critiqueResp.json() as { critique?: string; needsFix?: boolean };
         if (!critiqueData.needsFix || !critiqueData.critique) {
           console.error(`ℹ️ Visual critique for scene ${scene.id}: passed, no Flash fix spent.`);
+          await recordEvent({ needsFix: false, critique: critiqueData.critique || "", runtimeErrors: [], fixApplied: false, fixReverted: false });
           return initialHtml;
         }
         critiqueText = critiqueData.critique;
-        reserved = await this.reserveVisualFixSlot(maxFixes);
+        reserved = await this.reserveVisualFixSlot(maxFixes, redis);
         if (!reserved) {
           console.error(`ℹ️ Visual critique for scene ${scene.id}: fix skipped (cap ${maxFixes} reached).`);
+          await recordEvent({ needsFix: true, critique: critiqueText, runtimeErrors: [], fixApplied: false, fixReverted: false });
           return initialHtml;
         }
       }
@@ -756,10 +809,14 @@ export class ClipsRenderService {
       }, 1);
       if (!fixResp.ok) {
         console.warn(`[SceneRender] Visual fix skipped for ${scene.id} (HTTP ${fixResp.status}); using initial HTML.`);
+        await recordEvent({ needsFix: true, critique: critiqueText, runtimeErrors: sheet.runtimeErrors, fixApplied: false, fixReverted: false });
         return initialHtml;
       }
       const fixed = await fixResp.json() as { html?: string; fixed?: boolean };
-      if (!fixed.fixed || !fixed.html) return initialHtml;
+      if (!fixed.fixed || !fixed.html) {
+        await recordEvent({ needsFix: true, critique: critiqueText, runtimeErrors: sheet.runtimeErrors, fixApplied: false, fixReverted: false });
+        return initialHtml;
+      }
       keepSlot = true;
 
       // Keep the original HTML if the rewrite introduces runtime JS errors.
@@ -772,11 +829,13 @@ export class ClipsRenderService {
       });
       if (check.runtimeErrors.length > 0 && sheet.runtimeErrors.length === 0) {
         console.warn(`[SceneRender] Visual fix introduced JS error for ${scene.id} (${check.runtimeErrors[0]}); keeping initial HTML.`);
+        await recordEvent({ needsFix: true, critique: critiqueText, runtimeErrors: check.runtimeErrors, fixApplied: false, fixReverted: true });
         return initialHtml;
       }
       if (hasRuntimeError && check.runtimeErrors.length > 0) {
         console.warn(`[SceneRender] Runtime JS error still present after fix for ${scene.id} (${check.runtimeErrors[0]}).`);
       }
+      await recordEvent({ needsFix: true, critique: critiqueText, runtimeErrors: sheet.runtimeErrors, fixApplied: true, fixReverted: false });
       await this.saveCachedSceneHtml(scene.id, fixed.html, soundEvents);
       console.error(`✨ Visual critique + fix applied for scene ${scene.id}.`);
       return fixed.html;
@@ -784,7 +843,7 @@ export class ClipsRenderService {
       console.warn(`[SceneRender] Visual critique/fix failed for ${scene.id}; keeping initial HTML.`, err);
       return initialHtml;
     } finally {
-      if (reserved && !keepSlot) await this.releaseVisualFixSlot().catch(() => {});
+      if (reserved && !keepSlot) await this.releaseVisualFixSlot(redis).catch(() => {});
     }
   }
 

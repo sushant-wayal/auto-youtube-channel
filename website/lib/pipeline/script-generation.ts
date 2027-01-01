@@ -35,6 +35,53 @@ export function pickShortHookStyles(startCursor: number, count: number = 2): Sho
   return Array.from({ length: Math.min(count, n) }, (_, i) => SHORT_HOOK_STYLES[(start + i) % n]);
 }
 
+/**
+ * Explore-exploit Shorts hook style picker backed by real YouTube retention stats.
+ * Falls back to round-robin until >= 2 styles have >= 2 sufficiently viewed videos.
+ */
+export function pickLearnedHookStyles(
+  startCursor: number,
+  count: number = 2,
+  hookStyleStats?: Record<string, { avgRetention: number; count: number }>,
+  rng: () => number = Math.random,
+): ShortHookStyle[] {
+  const fallback = pickShortHookStyles(startCursor, count);
+  if (!hookStyleStats || count <= 0) return fallback;
+
+  const qualified = SHORT_HOOK_STYLES
+    .map(style => ({ style, stat: hookStyleStats[style] }))
+    .filter((item): item is { style: ShortHookStyle; stat: { avgRetention: number; count: number } } =>
+      Boolean(item.stat && Number.isFinite(item.stat.avgRetention) && item.stat.count >= 2)
+    )
+    .sort((a, b) => b.stat.avgRetention - a.stat.avgRetention);
+
+  if (qualified.length < 2) return fallback;
+
+  const exploit = rng() < 0.75;
+  const first: ShortHookStyle = exploit ? qualified[0].style : fallback[0];
+  const picked: ShortHookStyle[] = [first];
+
+  // Fill remaining slots prioritizing under-sampled styles (count < 2) for continuous exploration,
+  // then highest-performing remaining styles, never duplicating within one video.
+  const underSampled = SHORT_HOOK_STYLES
+    .filter(s => !picked.includes(s) && ((hookStyleStats[s]?.count || 0) < 2));
+  const rotationStart = Math.abs(Math.floor(startCursor));
+  if (underSampled.length > 0 && picked.length < count) {
+    for (let i = 0; i < underSampled.length && picked.length < count; i++) {
+      picked.push(underSampled[(rotationStart + i) % underSampled.length]);
+    }
+  }
+  for (const item of qualified) {
+    if (picked.length >= count) break;
+    if (!picked.includes(item.style)) picked.push(item.style);
+  }
+  for (const s of fallback) {
+    if (picked.length >= count) break;
+    if (!picked.includes(s)) picked.push(s);
+  }
+  return picked.slice(0, count);
+}
+
 function getStorytellerPersona(genre?: string, customPrompt?: string): string {
   if (customPrompt && customPrompt.trim()) {
     return customPrompt.trim();
@@ -98,14 +145,16 @@ class ScriptGenerationService {
     let channelGenre = process.env.CHANNEL_GENRE || "tech";
     let channelGenrePrompt = process.env.CHANNEL_GENRE_PROMPT || "";
     let hookCursor = Math.floor(Date.now() / 60_000);
+    let hookStyleStats: Record<string, { avgRetention: number; count: number }> | undefined;
 
     if (process.env.REDIS_URL) {
       try {
         const redis = new Redis(process.env.REDIS_URL);
-        const [storedGenre, storedPrompt, nextCursor] = await Promise.all([
+        const [storedGenre, storedPrompt, nextCursor, playbookRaw] = await Promise.all([
           redis.get("settings:channel_genre"),
           redis.get("settings:channel_genre_prompt"),
           redis.incrby("pipeline:shorts:hook_style_cursor", 2),
+          redis.get("feedback:playbook"),
         ]);
         await redis.quit();
         if (storedGenre) channelGenre = storedGenre;
@@ -113,12 +162,16 @@ class ScriptGenerationService {
         if (typeof nextCursor === "number" && Number.isFinite(nextCursor)) {
           hookCursor = nextCursor - 2;
         }
+        if (playbookRaw) {
+          const parsed = JSON.parse(playbookRaw) as { hookStyleStats?: Record<string, { avgRetention: number; count: number }> };
+          if (parsed?.hookStyleStats) hookStyleStats = parsed.hookStyleStats;
+        }
       } catch (e) {
         // Fallback to defaults
       }
     }
 
-    const hookStyles = pickShortHookStyles(hookCursor, 2);
+    const hookStyles = pickLearnedHookStyles(hookCursor, 2, hookStyleStats);
     const prompt = this.buildScriptPrompt(
       videoIdea,
       duration,
@@ -271,7 +324,7 @@ ${JSON.stringify({ title: draft.title, description: draft.description, tags: dra
         ? `\nEDITORIAL ANGLE: ${extra?.curiosityAngle || ""}${extra?.suggestedAngles?.length ? ` | Angles: ${extra.suggestedAngles.slice(0, 3).join("; ")}` : ""}\n`
         : "";
       const retentionBlock = extra?.retentionFeedback?.trim()
-        ? `\n========================\nRECENT RETENTION FEEDBACK (FIX WHAT LOST VIEWERS)\n========================\n${extra.retentionFeedback.trim().slice(0, 600)}\n`
+        ? `\n========================\nSELF-LEARNING FEEDBACK (AUDIENCE RETENTION, PAST CRITIQUE PATTERNS & VIEWER NOTES)\n========================\n${extra.retentionFeedback.trim().slice(0, 1500)}\n`
         : "";
       const formatBlock = special && fmtDef.scriptDirective
         ? `\n========================\n${fmtDef.scriptDirective}\n========================\n`

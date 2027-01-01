@@ -17,11 +17,19 @@ export interface SceneHtmlGenerationInput {
   duration?: number;
   wordTimings?: WordTimingSpan[];
   format?: VideoFormat;
+  learnedLessons?: string;
 }
 
 function getFormatVisualBlock(format?: VideoFormat): string {
   const directive = getFormatDefinition(format).visualDirective;
   return directive ? `\n\n${directive}` : "";
+}
+
+function getLearnedLessonsBlock(learnedLessons?: string): string {
+  const cleaned = typeof learnedLessons === "string" ? learnedLessons.trim().slice(0, 800) : "";
+  return cleaned
+    ? `\n\nLEARNED FROM PAST SCENES (DO NOT REPEAT THESE RECURRING MISTAKES):\n${cleaned}`
+    : "";
 }
 
 /** Group word timings into compact phrase lines so Gemini syncs beats & SFX without bloating prompts. */
@@ -734,7 +742,7 @@ TASK: Fix EVERY runtime error, edge clip (keep ALL text strictly inside x: 90..$
   private buildStoryboardPrompt(input: SceneHtmlGenerationInput): string {
     const duration = Math.min(Math.max(input.duration ?? 30, 1), 120);
     const timedBlock = formatTimedTranscript(input.wordTimings);
-    return `${STORYBOARD_SYSTEM_PROMPT}${getFormatVisualBlock(input.format)}
+    return `${STORYBOARD_SYSTEM_PROMPT}${getFormatVisualBlock(input.format)}${getLearnedLessonsBlock(input.learnedLessons)}
 
 SCENE CONTEXT:
 - Video scene title: ${input.sceneTitle?.trim() || input.sceneId || 'Unspecified scene'}
@@ -755,7 +763,7 @@ ${input.narration || '(silent visual hook; create a visual question without inve
     const maxDuration = Math.min(Math.max(input.duration ?? 30, 1), 120);
     const timedBlock = formatTimedTranscript(input.wordTimings);
 
-    return `${HTML_SYSTEM_PROMPT}${getFormatVisualBlock(input.format)}
+    return `${HTML_SYSTEM_PROMPT}${getFormatVisualBlock(input.format)}${getLearnedLessonsBlock(input.learnedLessons)}
 
 SCENE CONTEXT:
 - Scene title: ${input.sceneTitle?.trim() || input.sceneId || 'Unspecified scene'}
@@ -810,7 +818,7 @@ SOUND EVENTS:
     const duration = Math.min(Math.max(input.duration ?? 30, 1), 120);
     const timedBlock = formatTimedTranscript(input.wordTimings);
 
-    return `${DIRECT_HTML_SYSTEM_PROMPT}${getFormatVisualBlock(input.format)}
+    return `${DIRECT_HTML_SYSTEM_PROMPT}${getFormatVisualBlock(input.format)}${getLearnedLessonsBlock(input.learnedLessons)}
 
 SCENE CONTEXT:
 - Scene title: ${input.sceneTitle?.trim() || input.sceneId || "Unspecified scene"}
