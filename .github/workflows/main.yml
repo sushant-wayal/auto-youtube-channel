@@ -61,6 +61,7 @@ jobs:
   populate-ideas:
     name: Populate Ideas Queue
     needs: [pipeline-settings]
+    if: github.event.inputs.reuse_run_id == ''
     runs-on: ubuntu-latest
     timeout-minutes: 15
     outputs:
@@ -98,6 +99,7 @@ jobs:
   generate-script:
     name: Generate Script
     needs: [populate-ideas, pipeline-settings]
+    if: always() && needs.pipeline-settings.result == 'success' && (needs.populate-ideas.result == 'success' || needs.populate-ideas.result == 'skipped')
     runs-on: ubuntu-latest
     timeout-minutes: 10
     outputs:
