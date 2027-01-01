@@ -396,6 +396,7 @@ export class VideoAssemblyService {
                     "-ar", "48000",
                     "-ac", "2",
                     "-b:a", "192k",
+                    "-movflags", "+faststart",
                 ],
             });
         } else {
@@ -605,6 +606,7 @@ export class VideoAssemblyService {
                 '-threads', '1',
                 '-vf', vf,
                 '-c:v', 'libx264',
+                '-pix_fmt', 'yuv420p',
                 '-x264-params', 'threads=1',
                 '-preset', 'medium',
                 '-crf', '18',
@@ -622,6 +624,7 @@ export class VideoAssemblyService {
                 '-threads', '1',
                 '-vf', 'scale=1920:1080:force_original_aspect_ratio=decrease,pad=1920:1080:(ow-iw)/2:(oh-ih)/2:black,fps=30',
                 '-c:v', 'libx264',
+                '-pix_fmt', 'yuv420p',
                 '-x264-params', 'threads=1',
                 '-preset', 'medium',
                 '-crf', '18',
@@ -1069,6 +1072,7 @@ export class VideoAssemblyService {
                 '-filter_complex',
                 '[1:v]scale=120:-1[logo];[0:v][logo]overlay=W-w-20:20',
                 '-c:v', 'libx264',
+                '-pix_fmt', 'yuv420p',
                 '-x264-params', 'threads=1',
                 '-preset', 'medium',
                 '-crf', '18',

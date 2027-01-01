@@ -9,6 +9,11 @@ export interface ShortEntry {
     hook?: string;
     status?: string;
     error?: string;
+    instagramStatus?: 'queued' | 'publishing' | 'published' | 'failed';
+    instagramMediaId?: string;
+    instagramPermalink?: string;
+    instagramPublishedAt?: string;
+    instagramError?: string;
     [key: string]: any;
 }
 

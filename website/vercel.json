@@ -10,6 +10,11 @@
       "path": "/api/cron/auto-comment-reply",
       "schedule": "0 12 * * *",
       "requestMethod": "GET"
+    },
+    "publish-instagram": {
+      "path": "/api/cron/publish-instagram",
+      "schedule": "*/15 * * * *",
+      "requestMethod": "GET"
     }
   }
 }

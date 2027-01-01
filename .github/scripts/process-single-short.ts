@@ -12,6 +12,11 @@ import { validateConfig } from '../../shared/config';
 import { getShortsPublishTimeByRank } from '../../shared/services/shorts-publish-time-service';
 import CloudinaryService from '../../shared/services/cloudinary-service';
 import { classifyPipelineError } from '../../shared/progress/error-classifier';
+import {
+    INSTAGRAM_REEL_QUEUE_KEY,
+    InstagramReelQueueItem,
+    normalizeCaptionForInstagram,
+} from '../../shared/services/instagram-reels-service';
 import type { SubstepProgress } from '../../shared/progress/types';
 import { loadSceneTimings } from '../../shared/services/scene-timings-store';
 import { closeProgressTracker, getProgressTracker } from './utils/status-updater';
@@ -507,11 +512,53 @@ async function processSingleShort(videoId: string, shortIndex: number, scriptDat
 
         try {
             const redis = new Redis(process.env.REDIS_URL!);
+            let instagramMeta: {
+                instagramStatus: 'queued' | 'published';
+                instagramMediaId?: string;
+                instagramPermalink?: string;
+                instagramPublishedAt?: string;
+            } = { instagramStatus: 'queued' };
+
+            const existingQueueRaw = await redis.hget(INSTAGRAM_REEL_QUEUE_KEY, shortId);
+            let existingQueue: InstagramReelQueueItem | null = null;
+            if (existingQueueRaw) {
+                try {
+                    existingQueue = JSON.parse(existingQueueRaw);
+                } catch {}
+            }
+
+            if (existingQueue?.status === 'published') {
+                instagramMeta = {
+                    instagramStatus: 'published',
+                    instagramMediaId: existingQueue.mediaId,
+                    instagramPermalink: existingQueue.permalink,
+                    instagramPublishedAt: existingQueue.publishedAt,
+                };
+                console.error(`📸 Short ${shortIndex} already published as Instagram Reel (${existingQueue.mediaId || 'unknown'}); skipping re-enqueue.`);
+            } else {
+                const queueItem: InstagramReelQueueItem = {
+                    shortId,
+                    videoId,
+                    shortIndex,
+                    videoUrl: assembledUrl,
+                    caption: normalizeCaptionForInstagram(caption),
+                    scheduledPublishTime,
+                    shareToFeed: process.env.IG_SHARE_TO_FEED !== 'false',
+                    status: 'pending',
+                    attempts: 0,
+                    enqueuedAt: new Date().toISOString(),
+                };
+                await redis.hset(INSTAGRAM_REEL_QUEUE_KEY, shortId, JSON.stringify(queueItem));
+                await redis.expire(INSTAGRAM_REEL_QUEUE_KEY, 60 * 60 * 24 * 30);
+                console.error(`📸 Queued short ${shortIndex} for Instagram Reel publish at ${scheduledPublishTime}`);
+            }
+
+            Object.assign(result, instagramMeta);
             await saveOrUpdateShortInRedis(redis, videoId, result);
             await redis.quit();
             console.error(`✅ Short ${shortIndex} result stored in Redis`);
         } catch (redisErr) {
-            console.error(`⚠️  Could not store short result in Redis (non-fatal):`, redisErr);
+            console.error(`⚠️  Could not store short result or Instagram queue item in Redis (non-fatal):`, redisErr);
         }
 
         try {

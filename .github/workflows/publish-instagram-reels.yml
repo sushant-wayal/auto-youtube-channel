@@ -1,0 +1,54 @@
+name: Publish Instagram Reels
+
+on:
+  workflow_dispatch:
+    inputs:
+      short_id:
+        description: 'Optional specific shortId to publish immediately from Redis queue'
+        required: false
+        type: string
+      video_url:
+        description: 'Optional public MP4 URL for a one-off smoke test (bypasses queue)'
+        required: false
+        type: string
+      caption:
+        description: 'Optional caption for one-off smoke test'
+        required: false
+        type: string
+      dry_run:
+        description: 'Dry run mode (validate queue and credentials without publishing)'
+        required: false
+        type: boolean
+        default: false
+
+jobs:
+  publish-reels:
+    name: Publish Due Instagram Reels
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: 'npm'
+
+      - name: Install dependencies
+        run: npm install
+
+      - name: Publish Instagram Reels
+        env:
+          REDIS_URL: ${{ secrets.REDIS_URL }}
+          IG_USER_ID: ${{ secrets.IG_USER_ID }}
+          IG_ACCESS_TOKEN: ${{ secrets.IG_ACCESS_TOKEN }}
+          IG_SHARE_TO_FEED: ${{ vars.IG_SHARE_TO_FEED }}
+          SHORT_ID: ${{ github.event.inputs.short_id }}
+          TEST_VIDEO_URL: ${{ github.event.inputs.video_url }}
+          TEST_CAPTION: ${{ github.event.inputs.caption }}
+          DRY_RUN: ${{ github.event.inputs.dry_run }}
+        run: |
+          npx tsx .github/scripts/publish-instagram-reels.ts

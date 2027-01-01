@@ -41,6 +41,15 @@ export const config = {
         clientSecret: process.env.YT_CLIENT_SECRET || '',
         refreshToken: process.env.YT_REFRESH_TOKEN || '',
     },
+    instagram: {
+        appId: process.env.META_APP_ID || '',
+        appSecret: process.env.META_APP_SECRET || '',
+        configId: process.env.IG_CONFIG_ID || '',
+        redirectUri: process.env.IG_REDIRECT_URI || '',
+        userId: process.env.IG_USER_ID || '',
+        accessToken: process.env.IG_ACCESS_TOKEN || '',
+        shareToFeed: process.env.IG_SHARE_TO_FEED !== 'false',
+    },
     website: {
         domain: process.env.WEBSITE_DOMAIN || 'http://localhost:3000',
     },
@@ -136,6 +145,15 @@ export function validateConfig(required: string[] = []): void {
             if (!config.youtube.clientId) errors.push('YT_CLIENT_ID is required');
             if (!config.youtube.clientSecret) errors.push('YT_CLIENT_SECRET is required');
             if (!config.youtube.refreshToken) errors.push('YT_REFRESH_TOKEN is required');
+        }
+    }
+
+    if (required.includes('instagram')) {
+        if (isDryRun) {
+            console.error('🧪 [DRY RUN] Skipping Instagram credential check (uploads disabled)');
+        } else {
+            if (!config.instagram.userId) errors.push('IG_USER_ID is required');
+            if (!config.instagram.accessToken) errors.push('IG_ACCESS_TOKEN is required');
         }
     }
 
